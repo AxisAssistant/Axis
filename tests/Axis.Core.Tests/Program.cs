@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Axis.Core.Application;
 using Axis.Core.Contracts;
+using Axis.Core.Contracts.Platform;
 using Axis.Core.Infrastructure;
 using Axis.Core.Infrastructure.Models;
 using Axis.Core.Infrastructure.Memory;
@@ -36,7 +37,8 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Open-Meteo provider geocodes a place and parses the selected local day", OpenMeteoWeatherProviderReadsForecast),
     ("SearXNG endpoint is restricted to loopback", SearXngEndpointRequiresLoopback),
     ("SearXNG HTTP failures are surfaced", SearXngHttpFailuresAreSurfaced),
-    ("external tool calls stop at a per-turn limit", ToolCallBudgetIsEnforced)
+    ("external tool calls stop at a per-turn limit", ToolCallBudgetIsEnforced),
+    ("platform capability availability reports OS status cleanly", PlatformCapabilityAvailabilityReportsStatus)
 };
 
 var failures = 0;
@@ -490,6 +492,27 @@ static async Task ToolCallBudgetIsEnforced()
     {
         Equal(0, tool.InvocationCount);
     }
+}
+
+static Task PlatformCapabilityAvailabilityReportsStatus()
+{
+    var available = PlatformCapabilityAvailability.Available();
+    True(available.IsAvailable);
+    Equal(PlatformCapabilityStatus.Available, available.Status);
+
+    var permissionRequired = PlatformCapabilityAvailability.PermissionRequired("macOS Accessibility permission required.");
+    True(!permissionRequired.IsAvailable);
+    Equal(PlatformCapabilityStatus.PermissionRequired, permissionRequired.Status);
+    Equal("macOS Accessibility permission required.", permissionRequired.Reason);
+
+    var unavailable = PlatformCapabilityAvailability.Unavailable("Wayland restricts global pointer control.");
+    True(!unavailable.IsAvailable);
+    Equal(PlatformCapabilityStatus.Unavailable, unavailable.Status);
+
+    var notImplemented = PlatformCapabilityAvailability.NotImplemented();
+    True(!notImplemented.IsAvailable);
+    Equal(PlatformCapabilityStatus.NotImplemented, notImplemented.Status);
+    return Task.CompletedTask;
 }
 
 static string NewDatabasePath() => Path.Combine(Path.GetTempPath(), $"axis-memory-{Guid.NewGuid():N}.db");
