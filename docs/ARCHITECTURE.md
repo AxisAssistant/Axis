@@ -18,9 +18,11 @@ Target platform order: **Windows first**, then **macOS**; **Linux is deferred** 
 
 ```text
 src/
-  Axis.Core/                 ← Shared (net10.0), no OS-specific implementation
+  Axis.Security/             ← Isolated permission gateway, policy, and tool-risk contracts (net10.0)
+  Axis.Core/                 ← Shared (net10.0), no OS-specific implementation; references Axis.Security
     Contracts/Platform/      ← OS capability interfaces and availability contracts
-  Axis.Platform.Windows/     ← net10.0-windows (planned)
+    Contracts/Plugins/       ← Out-of-process plugin contracts and declared permission evaluation
+  Axis.Platform.Windows/     ← net10.0-windows
   Axis.Platform.MacOS/       ← net10.0 / P/Invoke (planned)
   Axis.Desktop/              ← Avalonia UI (planned)
   Axis.Cli/                  ← Detects OS at startup and registers the matching Platform adapter

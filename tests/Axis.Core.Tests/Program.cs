@@ -42,7 +42,8 @@ var tests = new (string Name, Func<Task> Run)[]
     ("platform capability availability reports OS status cleanly", PlatformCapabilityAvailabilityReportsStatus),
     ("plugins without new permissions install autonomously", PluginInstallAutonomousWhenCovered),
     ("plugins requesting new permissions require approval", PluginInstallRequiresApprovalForNewPermissions),
-    ("plugins requesting prohibited risks are rejected even if granted", PluginInstallRejectsProhibitedRisks)
+    ("plugins requesting prohibited risks are rejected even if granted", PluginInstallRejectsProhibitedRisks),
+    ("permission gateway and policy are isolated in Axis.Security", PermissionSystemIsIsolatedInSecurityAssembly)
 };
 
 var failures = 0;
@@ -568,6 +569,25 @@ static Task PluginInstallRejectsProhibitedRisks()
         True(!decision.RequiresUserApproval);
         Equal(1, decision.UncoveredPermissions.Count);
     }
+    return Task.CompletedTask;
+}
+
+static Task PermissionSystemIsIsolatedInSecurityAssembly()
+{
+    var securityTypes = new[]
+    {
+        typeof(ExecutionGateway),
+        typeof(DefaultPermissionPolicy),
+        typeof(ExternalDataSensitivity),
+        typeof(ToolRisk),
+        typeof(PolicyOutcome),
+        typeof(IPermissionPolicy),
+        typeof(IUserApproval),
+        typeof(IExecutionGateway)
+    };
+    foreach (var type in securityTypes)
+        Equal("Axis.Security", type.Assembly.GetName().Name);
+    Equal("Axis.Core", typeof(AssistantOrchestrator).Assembly.GetName().Name);
     return Task.CompletedTask;
 }
 
