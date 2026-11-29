@@ -123,7 +123,7 @@ Dependency rule: Layer 1 depends on public application contracts; Layer 2 depend
 5. [x] **Permission isolation:** Separate `ExecutionGateway`, `PermissionPolicy`, `ExternalDataSensitivity`, and permission contracts into `Axis.Security` (`src/Axis.Security/`) outside assistant-modifiable scope *(approved by user)*.
 6. [x] **Platform.Windows & DI registration:** Create `Axis.Platform.Windows` (`net10.0-windows`) and register the active platform adapter in `Axis.Cli` based on OS detection.
 7. [x] **CI:** Run build and tests on both Windows and macOS via `.github/workflows/ci.yml`.
-8. [ ] **macOS launch scripts:** Add `run-axis.sh` and `searxng/start.sh` / `searxng/stop.sh`.
+8. [x] **macOS launch scripts:** Add `run-axis.sh` and `searxng/start.sh` / `searxng/stop.sh`.
 
 ### Stage 4 — Desktop and voice
 

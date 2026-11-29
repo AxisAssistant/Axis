@@ -18,13 +18,19 @@ The system SDK is .NET 9, which reached end of support on 2026-11-10. A .NET 10.
 
 ## Run Axis
 
-From PowerShell in the project folder, run:
+From PowerShell on Windows:
 
 ```powershell
 .\run-axis.ps1
 ```
 
-The launcher checks that Ollama and Docker Desktop are running and the model is installed, starts the local SearXNG and Valkey containers, builds Axis, then starts the CLI. It defaults to `qwen3.5:4b`; override with `.\run-axis.ps1 -ModelName <installed-model>`. SearXNG is bound to `127.0.0.1:8888`; Docker generates a private instance secret in the ignored `searxng/.env` file. Stop the containers with `.\searxng\stop.ps1`; persistent container volumes are preserved.
+From a shell on macOS:
+
+```bash
+./run-axis.sh
+```
+
+The launcher checks that Ollama and Docker Desktop are running and the model is installed, starts the local SearXNG and Valkey containers, builds Axis, then starts the CLI. It defaults to `qwen3.5:4b`; override with `.\run-axis.ps1 -ModelName <installed-model>` (Windows) or `./run-axis.sh --model <installed-model>` (macOS). SearXNG is bound to `127.0.0.1:8888`; Docker generates a private instance secret in the ignored `searxng/.env` file. Stop the containers with `.\searxng\stop.ps1` (Windows) or `./searxng/stop.sh` (macOS); persistent container volumes are preserved.
 
 The manual configuration below is also available if you prefer to launch Axis directly.
 
