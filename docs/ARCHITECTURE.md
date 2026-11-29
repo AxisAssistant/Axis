@@ -1,0 +1,68 @@
+# Architecture and invariants
+
+This document describes the Stage 1 core. It is an implementation of the first small part of the primary specification, not evidence that the remaining assistant capabilities exist.
+
+## Three layers
+
+1. **Input/output and desktop experience (Layer 1):** a minimal text CLI exists. Voice, background operation, tray and dedicated dashboard are not implemented. Interaction surfaces call application contracts and do not own tool permissions.
+2. **Local AI orchestrator (Layer 2):** `AssistantOrchestrator` accepts a local-model interface, supplies registered tool descriptions, processes bounded tool rounds and returns a transcript. `OpenAiCompatibleLocalModel` implements a loopback HTTP adapter; no inference runtime/model is installed or configured.
+3. **Plugins and execution (Layer 3):** `ITool` and `IToolRegistry` describe callable capabilities. `ReadTextFileTool`, `WebSearchTool`, `NewsSearchTool` and `WeatherForecastTool` are read-only adapters; `ExecutionGateway` is the sole invocation path.
+
+Shared policy, typed contracts and `IMemoryStore` live in `Axis.Core`. The CLI uses `SqliteMemoryStore`; future task, configuration and logging services should remain behind replaceable interfaces.
+
+## Execution path
+
+```text
+User/channel → AssistantOrchestrator → ILocalModel
+                       ↑                   │ tool call
+                       │                   ↓
+                  tool result ← ExecutionGateway
+                                   │
+                  lookup → argument validation → policy → approval (if needed) → tool
+```
+
+### Security invariants
+
+- A model returns intent and arguments; it does not grant permission.
+- All tool invocation goes through `ExecutionGateway`, which validates the declared input shape and applies deterministic policy first.
+- Unknown tools, malformed arguments, unknown risk classes and self-granted permission escalation fail closed. Permission-system changes require user confirmation.
+- Confirmation is requested for permanent deletion, financial transactions, sensitive communications, significant system changes, permission-system changes and external disclosure of sensitive data.
+- Self-granted permission escalation is denied, including when an approval adapter would otherwise approve.
+- Cancellation is checked before authorization and again before invoking a tool.
+- Tool schemas in this stage are a deliberately small typed-object contract, not a full JSON Schema implementation. Bounds, formats, string constraints and nested property schemas remain future work.
+- Tool failures are represented as structured results in the model transcript (`succeeded`, `content`, `errorCode`). User-facing claims still need a verification/provenance layer in a later increment.
+
+## Scope and known gaps
+
+The current policy maps action risk classes to allow/confirm/deny. The first file tool is limited to configured roots, rejects reparse points, and caps reads at 256 KB; future file/terminal/computer tools need their own path and command boundaries. Search queries that match common identifiers or personal/sensitive keywords require confirmation before external transmission. This heuristic cannot detect every private detail. Local SearXNG depends on Docker Desktop and outbound network access to its configured upstream search engines. The system does not yet verify user identity, inspect tool implementation integrity, provide a general audit log, persist approval records or stop an already-running tool on emergency stop. Those are required before enabling powerful real-world computer control. Automated checks cover the file reader and web adapter using temporary files and fake HTTP; the user has separately confirmed the local model works through the CLI.
+
+### Memory behavior
+
+- Memory is stored as explicit user-authored notes categorized as fact, preference, routine or procedure. The CLI supports add, list/search, edit and delete.
+- The SQLite database defaults to `%LOCALAPPDATA%\Axis\data\memory.db`; `AXIS_DATA_DIR` overrides the directory.
+- Before each model call, up to eight notes with punctuation-normalized word/substring matches are added as contextual data. Notes are not commands and do not override the current user request.
+- Conversation transcripts are not persisted. The current search is lexical, not semantic. Encryption, backups, retention schedules and cross-process write coordination are not implemented. Do not put credentials in memory.
+
+## Local development
+
+The selected SDK is pinned in `global.json`; `.tools/` is intentionally ignored because it contains a workspace-local SDK install and caches. The test harness has no third-party test framework dependency so it can run in a restricted environment.
+
+```powershell
+$env:DOTNET_CLI_HOME = Join-Path (Get-Location) '.tools/dotnet-home'
+$env:NUGET_PACKAGES = Join-Path (Get-Location) '.tools/nuget'
+\.tools\dotnet\dotnet.exe restore Axis.sln
+\.tools\dotnet\dotnet.exe build Axis.sln -m:1 -p:UseSharedCompilation=false
+\.tools\dotnet\dotnet.exe run --project tests/Axis.Core.Tests
+```
+
+To start the text host, first set `AXIS_MODEL_ENDPOINT` to a loopback OpenAI-compatible chat-completions URL and `AXIS_MODEL_NAME` to a model served there, then run `\.tools\dotnet\dotnet.exe run --project src/Axis.Cli`.
+
+The file reader defaults to the current working directory. Set `AXIS_FILE_ROOTS` to a semicolon-separated list of existing folders to allow additional roots. It reads UTF-8 text files up to 256 KB, rejects paths outside configured roots, and refuses symbolic links/junctions.
+
+## Optional web search
+
+`WebSearchTool` and `NewsSearchTool` are provider-neutral; `SearXngWebSearchProvider` calls a local SearXNG instance at `http://127.0.0.1:8888`. Axis accepts only loopback endpoints. The news tool restricts searches to the news category and the last 24 hours, retries an empty query with a concise subject query, and requests at most two results with 350-character snippets per call to stay within the local model context; the general search remains unfiltered. For news tool calls, the CLI presents the returned titles, snippets and URLs directly instead of relying on the small local model to paraphrase them. Search rank alone does not establish which story is biggest. `WeatherForecastTool` geocodes a requested place and fetches its local-day forecast from Open-Meteo; location names and forecast requests leave the machine. The CLI displays the forecast result directly. The orchestrator reports each tool name and argument object to the CLI before execution. The SearXNG container is published on `127.0.0.1:8888` only; Valkey has no host port. JSON output is enabled in `searxng/core-config/settings.yml`, and the local API returns at most five results. The `run-axis.ps1` launcher starts the SearXNG and Valkey Compose services before building Axis. The generated `searxng/.env` contains a random SearXNG signing secret and is ignored by Git. `searxng/stop.ps1` stops the containers without deleting persistent volumes. The bot limiter is disabled only because the port is loopback-bound; do not publish it to a LAN or the Internet without revisiting authentication, rate limiting and threat protections.
+
+The UI and search adapter communicate with SearXNG locally, but SearXNG still sends searches to whichever upstream engines are enabled by its default configuration. Those engines can receive the query and may apply their own policies. Local hosting removes the public SearXNG instance operator from the path; it does not make web searches offline or prevent upstream disclosure. The local instance requires Docker Desktop, and search requires outbound Internet access. The Docker Compose structure follows the [official SearXNG container guide](https://docs.searxng.org/admin/installation-docker); Axis uses the documented [`/search` JSON API](https://docs.searxng.org/dev/search_api.html).
+
+The core references `Microsoft.Data.Sqlite` 10.0.12, a lightweight ADO.NET SQLite provider. Restore requires NuGet access. In this restricted environment the package restored from cache, but vulnerability metadata could not be refreshed (NU1900); rerun restore in a network-enabled environment to get a current audit. See [Microsoft.Data.Sqlite documentation](https://learn.microsoft.com/en-us/dotnet/standard/data/sqlite/).

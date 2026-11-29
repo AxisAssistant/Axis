@@ -1,0 +1,34 @@
+# Local-only Axis SearXNG instance.
+use_default_settings: true
+
+general:
+  debug: false
+  instance_name: "Axis Local Search"
+
+search:
+  formats:
+    - html
+    - json
+
+# These optional engines need an instance contact address or are unavailable in this image.
+engines:
+  - name: wikipedia
+    disabled: true
+  - name: wikidata
+    disabled: true
+  - name: openstreetmap
+    disabled: true
+  - name: ahmia
+    disabled: true
+  - name: torch
+    disabled: true
+
+server:
+  # Overridden by the generated SEARXNG_SECRET in .env.
+  secret_key: "replace-on-first-launch"
+  # The host port is bound to 127.0.0.1 only; public bot limiting is not needed here.
+  limiter: false
+  image_proxy: true
+
+valkey:
+  url: valkey://valkey:6379/0

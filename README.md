@@ -1,0 +1,39 @@
+# Axis — Local-first Personal AI Assistant
+
+This repository is starting from the requirements in [AI_ASSISTANT_SPEC.md](AI_ASSISTANT_SPEC.md). The specification remains authoritative. Requirements marked **Required** and the approved autonomy policy are binding; items marked **Desired** describe goals; **Proposed** items and all stack decisions below remain recommendations until accepted.
+
+## Current status
+
+- Specification reviewed in full.
+- Environment inspected: Windows host, Node.js 24, system .NET SDK 9.0.321. Python launcher is inaccessible; WMI/CIM hardware queries are denied. No local model runtime was found on PATH.
+- Architecture and staged plan: [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md); core invariants and limits: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+- Core contracts, orchestrator shell, deterministic execution gateway, OpenAI-compatible local HTTP adapter and text CLI are implemented. Explicitly saved memories persist in SQLite; the model can also call a read-only text-file tool and a locally hosted SearXNG search service. The automated checks cover these components.
+- Ollama and `qwen3.5:4b` have been confirmed by the user as working with Axis. Voice, real plugins, desktop UI and computer control are not implemented yet.
+
+## Recommended direction (proposed)
+
+Use a modular C#/.NET 10 LTS core for the Windows-first desktop agent, with independently replaceable model, plugin, memory, speech and UI adapters. Keep interaction, orchestration and execution as separate processes/modules. Start with a text interface, a local-model adapter boundary, tool/plugin contracts, and an independent permission gate before enabling computer control or external side effects.
+
+The system SDK is .NET 9, which reached end of support on 2026-11-10. A .NET 10.0.404 SDK was installed under the ignored workspace `.tools/dotnet` directory for this project; system-wide SDK state was not changed. See Microsoft's [official .NET support policy](https://dotnet.microsoft.com/en-us/platform/support/policy).
+
+## Run Axis
+
+From PowerShell in the project folder, run:
+
+```powershell
+.\run-axis.ps1
+```
+
+The launcher checks that Ollama and Docker Desktop are running and the model is installed, starts the local SearXNG and Valkey containers, builds Axis, then starts the CLI. It defaults to `qwen3.5:4b`; override with `.\run-axis.ps1 -ModelName <installed-model>`. SearXNG is bound to `127.0.0.1:8888`; Docker generates a private instance secret in the ignored `searxng/.env` file. Stop the containers with `.\searxng\stop.ps1`; persistent container volumes are preserved.
+
+The manual configuration below is also available if you prefer to launch Axis directly.
+
+The CLI needs `AXIS_MODEL_ENDPOINT` and `AXIS_MODEL_NAME`; it accepts only loopback HTTP endpoints and therefore cannot send conversation text to a remote host. The user confirmed the Ollama + Qwen3.5 4B setup works. File reading defaults to the process working directory; set `AXIS_FILE_ROOTS` to a semicolon-separated list of allowed directories. It reads UTF-8 files up to 256 KB and rejects paths outside those roots and paths through symlinks/junctions. Search uses local SearXNG at `http://127.0.0.1:8888`; its container port is loopback-only, and Axis rejects non-loopback search endpoints. Current-news questions use a dedicated search restricted to the news category and the last 24 hours; current-weather questions use Open-Meteo geocoding and forecast APIs, which receive the requested location. Axis prints each tool name and its arguments before running it, then displays weather data directly. SearXNG sends queries to its configured upstream engines, so search terms still leave the machine for those engines. Sensitive-looking queries require confirmation. Memories are stored at `%LOCALAPPDATA%\Axis\data\memory.db`; set `AXIS_DATA_DIR` to choose a different folder. Memory commands are `/remember [category] <text>`, `/memories [search]`, `/edit <id> <text>` and `/forget <id>`. Only explicit notes are persisted; full conversation turns are not. The existing `.git` path is read-only in this environment, so Git metadata could not be initialized.
+
+```powershell
+$env:DOTNET_CLI_HOME = Join-Path (Get-Location) '.tools/dotnet-home'
+$env:NUGET_PACKAGES = Join-Path (Get-Location) '.tools/nuget'
+$env:AXIS_MODEL_ENDPOINT = 'http://127.0.0.1:11434/v1/chat/completions'
+$env:AXIS_MODEL_NAME = '<installed-model-name>'
+.\.tools\dotnet\dotnet.exe run --project src/Axis.Cli
+```

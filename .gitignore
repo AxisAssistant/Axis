@@ -1,0 +1,8 @@
+.tools/
+**/bin/
+**/obj/
+.vs/
+TestResults/
+*.user
+*.suo
+searxng/.env

@@ -1,0 +1,568 @@
+using System.Text.Json;
+using Axis.Core.Application;
+using Axis.Core.Contracts;
+using Axis.Core.Infrastructure;
+using Axis.Core.Infrastructure.Models;
+using Axis.Core.Infrastructure.Memory;
+using Axis.Core.Infrastructure.Files;
+using Axis.Core.Infrastructure.Web;
+using Axis.Core.Infrastructure.Weather;
+using Axis.Core.Models;
+
+var tests = new (string Name, Func<Task> Run)[]
+{
+    ("read-only actions are allowed", ReadOnlyAllowed),
+    ("sensitive communication requires confirmation", SensitiveCommunicationRequiresApproval),
+    ("self-granted permissions are denied", PermissionChangesDenied),
+    ("permission system changes require confirmation", PermissionSystemChangeRequiresApproval),
+    ("invalid arguments never reach a tool", InvalidArgumentsRejected),
+    ("orchestrator routes tool calls through execution gateway", OrchestratorUsesGateway),
+    ("terminal tool failures return without model-generated fallback", TerminalToolFailureStopsTurn),
+    ("local HTTP adapter parses calls and preserves protocol IDs", LocalModelAdapterRoundTripsToolCalls),
+    ("memories persist and remain editable/deletable", MemoryPersistenceAndControls),
+    ("memory search treats input as data", MemorySearchIsParameterized),
+    ("memory search matches punctuated natural questions", MemorySearchMatchesNaturalQuestion),
+    ("file tool reads UTF-8 within allowed roots", FileToolReadsAllowedFile),
+    ("file tool rejects paths outside allowed roots", FileToolRejectsTraversal),
+    ("file tool enforces a size limit", FileToolEnforcesSizeLimit),
+    ("personal web searches require confirmation before sending", SensitiveSearchRequiresApproval),
+    ("ordinary public web searches remain autonomous", OrdinarySearchIsAutonomous),
+    ("SearXNG adapter sends a bounded JSON query and parses results", SearXngSearchParsesResults),
+    ("SearXNG news search requests news from the last day", SearXngNewsSearchFiltersRecentNews),
+    ("SearXNG news snippets are bounded for the local context window", SearXngNewsSearchBoundsSnippets),
+    ("SearXNG retries an empty news search with a concise query", SearXngNewsSearchRetriesConciseQuery),
+    ("Open-Meteo provider geocodes a place and parses the selected local day", OpenMeteoWeatherProviderReadsForecast),
+    ("SearXNG endpoint is restricted to loopback", SearXngEndpointRequiresLoopback),
+    ("SearXNG HTTP failures are surfaced", SearXngHttpFailuresAreSurfaced),
+    ("external tool calls stop at a per-turn limit", ToolCallBudgetIsEnforced)
+};
+
+var failures = 0;
+foreach (var (name, run) in tests)
+{
+    try
+    {
+        await run();
+        Console.WriteLine($"PASS {name}");
+    }
+    catch (Exception exception)
+    {
+        failures++;
+        Console.WriteLine($"FAIL {name}: {exception.Message}");
+    }
+}
+
+Console.WriteLine($"{tests.Length - failures}/{tests.Length} checks passed.");
+return failures == 0 ? 0 : 1;
+
+static Task ReadOnlyAllowed()
+{
+    var policy = new DefaultPermissionPolicy();
+    using var arguments = JsonDocument.Parse("{}");
+    Equal(PolicyOutcome.Allow, policy.Evaluate(Definition(ToolRisk.ReadOnly), arguments.RootElement).Outcome);
+    return Task.CompletedTask;
+}
+
+static async Task SensitiveCommunicationRequiresApproval()
+{
+    var tool = new FakeTool(Definition(ToolRisk.SensitiveCommunication));
+    var approval = new FakeApproval(approved: false);
+    var gateway = Gateway(tool, approval);
+    var result = await gateway.ExecuteAsync(new(tool.Definition.Name, Arguments("{\"text\":\"hello\"}")), default);
+    Equal("approval_denied", result.ErrorCode);
+    Equal(0, tool.InvocationCount);
+    Equal(1, approval.RequestCount);
+}
+
+static async Task PermissionChangesDenied()
+{
+    var tool = new FakeTool(Definition(ToolRisk.SelfPermissionEscalation));
+    var approval = new FakeApproval(approved: true);
+    var result = await Gateway(tool, approval).ExecuteAsync(
+        new(tool.Definition.Name, Arguments("{\"text\":\"grant admin\"}")), default);
+    Equal("policy_denied", result.ErrorCode);
+    Equal(0, approval.RequestCount);
+    Equal(0, tool.InvocationCount);
+}
+
+static async Task PermissionSystemChangeRequiresApproval()
+{
+    var tool = new FakeTool(Definition(ToolRisk.PermissionSystemChange));
+    var approval = new FakeApproval(approved: false);
+    var result = await Gateway(tool, approval).ExecuteAsync(
+        new(tool.Definition.Name, Arguments("{\"text\":\"change policy\"}")), default);
+    Equal("approval_denied", result.ErrorCode);
+    Equal(1, approval.RequestCount);
+    Equal(0, tool.InvocationCount);
+}
+
+static async Task InvalidArgumentsRejected()
+{
+    var tool = new FakeTool(Definition(ToolRisk.ReadOnly));
+    var result = await Gateway(tool, new FakeApproval(approved: true)).ExecuteAsync(
+        new(tool.Definition.Name, Arguments("{\"text\":3,\"extra\":true}")), default);
+    Equal("invalid_arguments", result.ErrorCode);
+    Equal(0, tool.InvocationCount);
+}
+
+static async Task OrchestratorUsesGateway()
+{
+    var tool = new FakeTool(Definition(ToolRisk.ReadOnly));
+    var model = new ScriptedModel(
+        new ModelTurn(null, [new ModelToolCall("call-1", tool.Definition.Name, Arguments("{\"text\":\"search\"}"))]),
+        ModelTurn.Reply("Done."));
+    ToolCall? observedCall = null;
+    var orchestrator = new AssistantOrchestrator(model, [tool], Gateway(tool, new FakeApproval(true)),
+        onToolCall: call => observedCall = call);
+    var reply = await orchestrator.RespondAsync([], "Find something", default);
+    Equal("Done.", reply.Content);
+    Equal(1, tool.InvocationCount);
+    Equal(2, model.RequestCount);
+    Equal(tool.Definition.Name, observedCall?.Name);
+    True(reply.Transcript.Any(message => message.Role == "tool" && message.Content.Contains("\"succeeded\":true", StringComparison.Ordinal)));
+}
+
+static async Task TerminalToolFailureStopsTurn()
+{
+    var tool = new FakeTool(Definition(ToolRisk.ReadOnly), ToolResult.Failure(
+        "search_provider_error", "Ollama returned HTTP 402.", stopTurn: true));
+    var model = new ScriptedModel(new ModelTurn(null,
+        [new ModelToolCall("call-1", tool.Definition.Name, Arguments("{\"text\":\"search\"}"))]));
+    var reply = await new AssistantOrchestrator(model, [tool], Gateway(tool, new FakeApproval(true)))
+        .RespondAsync([], "Search the web", default);
+    Equal("sample failed: Ollama returned HTTP 402.", reply.Content);
+    Equal(1, model.RequestCount);
+}
+
+static async Task LocalModelAdapterRoundTripsToolCalls()
+{
+    const string responseJson = """
+        {"choices":[{"message":{"content":null,"tool_calls":[{"id":"call-2","type":"function","function":{"name":"sample","arguments":"{\"text\":\"hello\"}"}}]}}]}
+        """;
+    var handler = new StubHttpHandler(responseJson);
+    using var client = new HttpClient(handler);
+    var model = new OpenAiCompatibleLocalModel(client, new Uri("http://127.0.0.1:11434/v1/chat/completions"), "local-test");
+    var previousCall = new ModelToolCall("call-1", "sample", Arguments("{\"text\":\"hello\"}"));
+    var result = await model.GenerateAsync(new(
+        [
+            new("user", "Search"),
+            new("assistant", "", ToolCalls: [previousCall]),
+            new("tool", "{\"succeeded\":true}", "sample", "call-1")
+        ],
+        [Definition(ToolRisk.ReadOnly)]), default);
+
+    Equal("call-2", result.ToolCalls.Single().Id);
+    Equal("sample", result.ToolCalls.Single().Name);
+    Equal("hello", result.ToolCalls.Single().Arguments.GetProperty("text").GetString());
+    using var request = JsonDocument.Parse(handler.RequestBody!);
+    Equal("call-1", request.RootElement.GetProperty("messages")[1].GetProperty("tool_calls")[0].GetProperty("id").GetString());
+    Equal("call-1", request.RootElement.GetProperty("messages")[2].GetProperty("tool_call_id").GetString());
+}
+
+static Task MemoryPersistenceAndControls()
+{
+    var path = NewDatabasePath();
+    try
+    {
+        var added = new SqliteMemoryStore(path).Add(MemoryCategory.Preference, "Reply in Japanese by default.");
+        var restarted = new SqliteMemoryStore(path);
+        Equal(added.Id, restarted.Search("Japanese").Single().Id);
+        var edited = restarted.Update(added.Id, "Reply in English by default.");
+        Equal(MemoryCategory.Preference, edited!.Category);
+        Equal("Reply in English by default.", edited.Content);
+        True(restarted.Delete(added.Id));
+        Equal(0, new SqliteMemoryStore(path).List().Count);
+    }
+    finally
+    {
+        RemoveDatabase(path);
+    }
+    return Task.CompletedTask;
+}
+
+static Task MemorySearchIsParameterized()
+{
+    var path = NewDatabasePath();
+    try
+    {
+        var store = new SqliteMemoryStore(path);
+        store.Add(MemoryCategory.Fact, "Likes green tea.");
+        Equal(0, store.Search("' OR 1=1 --").Count);
+        Equal(1, store.Search("green tea").Count);
+    }
+    finally
+    {
+        RemoveDatabase(path);
+    }
+    return Task.CompletedTask;
+}
+
+static Task MemorySearchMatchesNaturalQuestion()
+{
+    var path = NewDatabasePath();
+    try
+    {
+        var store = new SqliteMemoryStore(path);
+        store.Add(MemoryCategory.Preference, "I prefer concise replies.");
+        var matches = store.Search("What reply style do I prefer?");
+        Equal(1, matches.Count);
+        Equal("I prefer concise replies.", matches[0].Content);
+    }
+    finally
+    {
+        RemoveDatabase(path);
+    }
+    return Task.CompletedTask;
+}
+
+static async Task FileToolReadsAllowedFile()
+{
+    var root = NewDirectory();
+    try
+    {
+        await File.WriteAllTextAsync(Path.Combine(root, "notes.txt"), "Local project notes.", System.Text.Encoding.UTF8);
+        var tool = new ReadTextFileTool([root]);
+        var approval = new FakeApproval(approved: false);
+        var result = await Gateway(tool, approval).ExecuteAsync(
+            new(tool.Definition.Name, Arguments("{\"path\":\"notes.txt\"}")), default);
+        True(result.Succeeded);
+        True(result.Content.Contains("Local project notes.", StringComparison.Ordinal));
+        Equal(0, approval.RequestCount);
+    }
+    finally
+    {
+        Directory.Delete(root, recursive: true);
+    }
+}
+
+static async Task FileToolRejectsTraversal()
+{
+    var root = NewDirectory();
+    try
+    {
+        var outside = Path.Combine(Directory.GetParent(root)!.FullName, $"{Path.GetFileName(root)}-outside.txt");
+        await File.WriteAllTextAsync(outside, "not allowed");
+        try
+        {
+            var tool = new ReadTextFileTool([root]);
+            var result = await tool.InvokeAsync(Arguments($"{{\"path\":\"{JsonSerializer.Serialize(outside).Trim('"')}\"}}"), default);
+            Equal("path_not_allowed", result.ErrorCode);
+        }
+        finally
+        {
+            File.Delete(outside);
+        }
+    }
+    finally
+    {
+        Directory.Delete(root, recursive: true);
+    }
+}
+
+static async Task FileToolEnforcesSizeLimit()
+{
+    var root = NewDirectory();
+    try
+    {
+        await File.WriteAllBytesAsync(Path.Combine(root, "large.txt"), new byte[256 * 1024 + 1]);
+        var tool = new ReadTextFileTool([root]);
+        var result = await tool.InvokeAsync(Arguments("{\"path\":\"large.txt\"}"), default);
+        Equal("file_too_large", result.ErrorCode);
+    }
+    finally
+    {
+        Directory.Delete(root, recursive: true);
+    }
+}
+
+static async Task SensitiveSearchRequiresApproval()
+{
+    var tool = new FakeTool(new ToolDefinition(
+        "web_search", "Search", new ToolInputSchema(
+            new Dictionary<string, ToolValueType> { ["query"] = ToolValueType.String },
+            new HashSet<string>(["query"], StringComparer.Ordinal)), ToolRisk.ReadOnly,
+        new HashSet<string>(["query"], StringComparer.Ordinal)));
+    var approval = new FakeApproval(approved: false);
+    var result = await Gateway(tool, approval).ExecuteAsync(
+        new(tool.Definition.Name, Arguments("{\"query\":\"What are my symptoms and diagnosis?\"}")), default);
+    Equal("approval_denied", result.ErrorCode);
+    Equal(1, approval.RequestCount);
+    Equal(0, tool.InvocationCount);
+}
+
+static async Task OrdinarySearchIsAutonomous()
+{
+    var tool = new FakeTool(new ToolDefinition(
+        "web_search", "Search", new ToolInputSchema(
+            new Dictionary<string, ToolValueType> { ["query"] = ToolValueType.String },
+            new HashSet<string>(["query"], StringComparer.Ordinal)), ToolRisk.ReadOnly,
+        new HashSet<string>(["query"], StringComparer.Ordinal)));
+    var approval = new FakeApproval(approved: false);
+    var result = await Gateway(tool, approval).ExecuteAsync(
+        new(tool.Definition.Name, Arguments("{\"query\":\"best hiking trails in Tokyo\"}")), default);
+    True(result.Succeeded);
+    Equal(0, approval.RequestCount);
+    Equal(1, tool.InvocationCount);
+}
+
+static async Task SearXngSearchParsesResults()
+{
+    const string response = """
+        {"results":[{"title":"Example result","url":"https://example.com/page","content":"Example snippet."},{"title":"Unsafe","url":"javascript:alert(1)","content":"Ignore this."}]}
+        """;
+    var handler = new StubHttpHandler(response);
+    using var client = new HttpClient(handler);
+    var provider = new SearXngWebSearchProvider(client, new Uri("http://127.0.0.1:8888/"));
+    var tool = new WebSearchTool(provider);
+    var result = await tool.InvokeAsync(Arguments("{\"query\":\"Axis assistant\"}"), default);
+    True(result.Succeeded);
+    using var results = JsonDocument.Parse(result.Content);
+    Equal(1, results.RootElement.GetArrayLength());
+    Equal("Example result", results.RootElement[0].GetProperty("Title").GetString());
+    Equal("GET", handler.Method);
+    True(handler.RequestUri!.AbsoluteUri.StartsWith("http://127.0.0.1:8888/search?", StringComparison.Ordinal));
+    True(handler.RequestUri.Query.Contains("format=json", StringComparison.Ordinal));
+    True(Uri.UnescapeDataString(handler.RequestUri.Query).Contains("q=Axis assistant", StringComparison.Ordinal));
+    Equal<string?>(null, handler.AuthorizationHeader);
+}
+
+static async Task SearXngNewsSearchFiltersRecentNews()
+{
+    const string response = """
+        {"results":[{"title":"Today's story","url":"https://example.com/news","content":"A recent headline."}]}
+        """;
+    var handler = new StubHttpHandler(response);
+    using var client = new HttpClient(handler);
+    var provider = new SearXngWebSearchProvider(client);
+    var tool = new NewsSearchTool(provider);
+    var result = await tool.InvokeAsync(Arguments("{\"query\":\"Japan top stories\"}"), default);
+    True(result.Succeeded);
+    True(handler.RequestUri!.Query.Contains("categories=news", StringComparison.Ordinal));
+    True(handler.RequestUri.Query.Contains("time_range=day", StringComparison.Ordinal));
+}
+
+static async Task SearXngNewsSearchBoundsSnippets()
+{
+    var response = JsonSerializer.Serialize(new
+    {
+        results = new[] { new { title = "Headline", url = "https://example.com/news", content = new string('x', 1_000) } }
+    });
+    var handler = new StubHttpHandler(response);
+    using var client = new HttpClient(handler);
+    var results = await new SearXngWebSearchProvider(client).SearchNewsAsync("Japan economy", 2, default);
+    Equal(1, results.Count);
+    Equal(350, results[0].Description.Length);
+}
+
+static async Task SearXngNewsSearchRetriesConciseQuery()
+{
+    var handler = new EmptyThenResultHttpHandler();
+    using var client = new HttpClient(handler);
+    var provider = new SearXngWebSearchProvider(client);
+    var results = await provider.SearchNewsAsync("What is the biggest news in Japan today? November 29 2026", 5, default);
+    Equal(1, results.Count);
+    Equal(2, handler.RequestUris.Count);
+    True(Uri.UnescapeDataString(handler.RequestUris[1].Query).Contains("q=Japan news today", StringComparison.Ordinal));
+}
+
+static async Task OpenMeteoWeatherProviderReadsForecast()
+{
+    var handler = new OpenMeteoStubHandler();
+    using var client = new HttpClient(handler);
+    var provider = new OpenMeteoWeatherProvider(client);
+    var forecast = await provider.GetDailyForecastAsync("Hachioji", 1, default);
+    Equal("Hachioji, Tokyo, Japan", forecast.Location);
+    Equal(new DateOnly(2026, 11, 30), forecast.Date);
+    Equal("Clear sky", forecast.Condition);
+    Equal(13.6, forecast.MaximumTemperatureCelsius);
+    Equal(0, forecast.MaximumPrecipitationProbabilityPercent);
+    Equal(2, handler.RequestUris.Count);
+    True(handler.RequestUris[0].AbsoluteUri.StartsWith("https://geocoding-api.open-meteo.com/", StringComparison.Ordinal));
+    True(handler.RequestUris[1].Query.Contains("timezone=auto", StringComparison.Ordinal));
+}
+
+static Task SearXngEndpointRequiresLoopback()
+{
+    try
+    {
+        _ = SearXngWebSearchProvider.ParseEndpoint("https://searx.example.org/");
+        throw new InvalidOperationException("Expected a public endpoint to be rejected.");
+    }
+    catch (ArgumentException exception) when (exception.Message.Contains("loopback", StringComparison.Ordinal))
+    {
+        Equal(SearXngWebSearchProvider.DefaultEndpoint, SearXngWebSearchProvider.ParseEndpoint(null));
+    }
+    return Task.CompletedTask;
+}
+
+static async Task SearXngHttpFailuresAreSurfaced()
+{
+    var handler = new StubHttpHandler("Forbidden", System.Net.HttpStatusCode.Forbidden);
+    using var client = new HttpClient(handler);
+    var provider = new SearXngWebSearchProvider(client);
+    try
+    {
+        await provider.SearchAsync("test query", 5, default);
+        throw new InvalidOperationException("Expected a local SearXNG HTTP error.");
+    }
+    catch (SearchProviderException exception) when (exception.Message.Contains("HTTP 403", StringComparison.Ordinal))
+    {
+        True(handler.RequestUri!.IsLoopback);
+    }
+}
+
+static async Task ToolCallBudgetIsEnforced()
+{
+    var tool = new FakeTool(Definition(ToolRisk.ReadOnly));
+    var model = new ScriptedModel(new ModelTurn(null,
+    [
+        new ModelToolCall("call-1", tool.Definition.Name, Arguments("{\"text\":\"one\"}")),
+        new ModelToolCall("call-2", tool.Definition.Name, Arguments("{\"text\":\"two\"}"))
+    ]));
+    var orchestrator = new AssistantOrchestrator(model, [tool], Gateway(tool, new FakeApproval(true)), maxToolCallsPerTurn: 1);
+    try
+    {
+        await orchestrator.RespondAsync([], "Run tools", default);
+        throw new InvalidOperationException("Expected the tool-call limit to reject the model turn.");
+    }
+    catch (ModelProtocolException exception) when (exception.Message.Contains("tool calls", StringComparison.Ordinal))
+    {
+        Equal(0, tool.InvocationCount);
+    }
+}
+
+static string NewDatabasePath() => Path.Combine(Path.GetTempPath(), $"axis-memory-{Guid.NewGuid():N}.db");
+static string NewDirectory()
+{
+    var path = Path.Combine(Path.GetTempPath(), $"axis-file-{Guid.NewGuid():N}");
+    Directory.CreateDirectory(path);
+    return path;
+}
+
+static void RemoveDatabase(string path)
+{
+    foreach (var suffix in new[] { string.Empty, "-wal", "-shm" })
+        if (File.Exists(path + suffix))
+            File.Delete(path + suffix);
+}
+
+static ExecutionGateway Gateway(ITool tool, IUserApproval approval) => new(
+    new ToolRegistry([tool]), new DefaultPermissionPolicy(), approval);
+
+static ToolDefinition Definition(ToolRisk risk) => new(
+    "sample", "Test tool", new ToolInputSchema(
+        new Dictionary<string, ToolValueType> { ["text"] = ToolValueType.String },
+        new HashSet<string> { "text" }), risk);
+
+static JsonElement Arguments(string json)
+{
+    using var document = JsonDocument.Parse(json);
+    return document.RootElement.Clone();
+}
+
+static void Equal<T>(T expected, T actual)
+{
+    if (!EqualityComparer<T>.Default.Equals(expected, actual))
+        throw new InvalidOperationException($"Expected '{expected}', got '{actual}'.");
+}
+
+static void True(bool value)
+{
+    if (!value)
+        throw new InvalidOperationException("Expected condition to be true.");
+}
+
+sealed class FakeApproval(bool approved) : IUserApproval
+{
+    public int RequestCount { get; private set; }
+
+    public Task<bool> RequestAsync(ToolDefinition tool, JsonElement arguments, string reason, CancellationToken cancellationToken)
+    {
+        RequestCount++;
+        return Task.FromResult(approved);
+    }
+}
+
+sealed class FakeTool(ToolDefinition definition, ToolResult? response = null) : ITool
+{
+    public ToolDefinition Definition { get; } = definition;
+    public int InvocationCount { get; private set; }
+
+    public Task<ToolResult> InvokeAsync(JsonElement arguments, CancellationToken cancellationToken)
+    {
+        InvocationCount++;
+        return Task.FromResult(response ?? ToolResult.Success("Tool completed."));
+    }
+}
+
+sealed class ScriptedModel(params ModelTurn[] turns) : ILocalModel
+{
+    private readonly Queue<ModelTurn> _turns = new(turns);
+    public int RequestCount { get; private set; }
+
+    public Task<ModelTurn> GenerateAsync(ModelRequest request, CancellationToken cancellationToken)
+    {
+        RequestCount++;
+        return Task.FromResult(_turns.Dequeue());
+    }
+}
+
+sealed class StubHttpHandler(string responseJson, System.Net.HttpStatusCode statusCode = System.Net.HttpStatusCode.OK) : HttpMessageHandler
+{
+    public string? RequestBody { get; private set; }
+    public Uri? RequestUri { get; private set; }
+    public string? AuthorizationHeader { get; private set; }
+    public string? Method { get; private set; }
+
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        RequestUri = request.RequestUri;
+        AuthorizationHeader = request.Headers.Authorization?.ToString();
+        Method = request.Method.Method;
+        RequestBody = request.Content is null ? null : await request.Content.ReadAsStringAsync(cancellationToken);
+        return new HttpResponseMessage(statusCode)
+        {
+            Content = new StringContent(responseJson, System.Text.Encoding.UTF8, "application/json")
+        };
+    }
+}
+
+sealed class EmptyThenResultHttpHandler : HttpMessageHandler
+{
+    public List<Uri> RequestUris { get; } = [];
+
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        RequestUris.Add(request.RequestUri!);
+        var response = RequestUris.Count == 1
+            ? "{\"results\":[]}"
+            : "{\"results\":[{\"title\":\"Current headline\",\"url\":\"https://example.com/news\",\"content\":\"Verified snippet\"}]}";
+        return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        {
+            Content = new StringContent(response, System.Text.Encoding.UTF8, "application/json")
+        });
+    }
+}
+
+sealed class OpenMeteoStubHandler : HttpMessageHandler
+{
+    public List<Uri> RequestUris { get; } = [];
+
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        var uri = request.RequestUri!;
+        RequestUris.Add(uri);
+        var json = uri.Host == "geocoding-api.open-meteo.com"
+            ? """
+              {"results":[{"name":"Hachioji","admin1":"Tokyo","country":"Japan","latitude":35.66,"longitude":139.32}]}
+              """
+            : """
+              {"daily":{"time":["2026-11-29","2026-11-30"],"weather_code":[1,0],"temperature_2m_min":[4.0,3.5],"temperature_2m_max":[14.0,13.6],"precipitation_probability_max":[10,0],"precipitation_sum":[0.2,0.0],"wind_speed_10m_max":[8.0,5.8]}}
+              """;
+        return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        {
+            Content = new StringContent(json, System.Text.Encoding.UTF8, "application/json")
+        });
+    }
+}
+
