@@ -117,7 +117,7 @@ Dependency rule: Layer 1 depends on public application contracts; Layer 2 depend
 ### Multi-platform & plugin foundation tracker
 
 1. [x] **Documentation update:** Align `docs/IMPLEMENTATION_PLAN.md`, `docs/ARCHITECTURE.md`, and `README.md` with the shared-core + per-OS adapter architecture (Windows first, then macOS, Linux deferred), Avalonia UI, and Issue #2 decisions recorded in `AI_ASSISTANT_SPEC.md`.
-2. [ ] **Existing code fixes for macOS/Linux:** Create `SqliteMemoryStore` data directories with owner-only (`0700`) permissions on macOS/Linux; verify target is a regular file before reading in `ReadTextFileTool`.
+2. [x] **Existing code fixes for macOS/Linux:** Create `SqliteMemoryStore` data directories with owner-only (`0700`) permissions on macOS/Linux; verify target is a regular file before reading in `ReadTextFileTool`.
 3. [ ] **Platform interfaces:** Define OS-touching interfaces and capability-availability reporting under `Axis.Core/Contracts/Platform/`.
 4. [ ] **Plugin contracts:** Define out-of-process plugin contracts including declared permission manifests in `Axis.Core`.
 5. [ ] **Permission isolation:** Separate `ExecutionGateway`, `PermissionPolicy`, and approval contracts/implementations into a dedicated project outside assistant-modifiable scope *(requires explicit human approval before starting)*.

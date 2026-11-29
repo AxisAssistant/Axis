@@ -22,9 +22,11 @@ var tests = new (string Name, Func<Task> Run)[]
     ("memories persist and remain editable/deletable", MemoryPersistenceAndControls),
     ("memory search treats input as data", MemorySearchIsParameterized),
     ("memory search matches punctuated natural questions", MemorySearchMatchesNaturalQuestion),
+    ("memory store creates owner-only data directory on Unix", MemoryStoreCreatesOwnerOnlyDirectoryOnUnix),
     ("file tool reads UTF-8 within allowed roots", FileToolReadsAllowedFile),
     ("file tool rejects paths outside allowed roots", FileToolRejectsTraversal),
     ("file tool enforces a size limit", FileToolEnforcesSizeLimit),
+    ("file tool rejects non-regular files such as named pipes", FileToolRejectsNonRegularFiles),
     ("personal web searches require confirmation before sending", SensitiveSearchRequiresApproval),
     ("ordinary public web searches remain autonomous", OrdinarySearchIsAutonomous),
     ("SearXNG adapter sends a bounded JSON query and parses results", SearXngSearchParsesResults),
@@ -215,6 +217,29 @@ static Task MemorySearchMatchesNaturalQuestion()
     return Task.CompletedTask;
 }
 
+static Task MemoryStoreCreatesOwnerOnlyDirectoryOnUnix()
+{
+    var root = Path.Combine(Path.GetTempPath(), $"axis-memdir-{Guid.NewGuid():N}");
+    var dataDir = Path.Combine(root, "data");
+    var dbPath = Path.Combine(dataDir, "memory.db");
+    try
+    {
+        _ = new SqliteMemoryStore(dbPath);
+        True(Directory.Exists(dataDir));
+        if (!OperatingSystem.IsWindows())
+        {
+            const UnixFileMode expected = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+            Equal(expected, File.GetUnixFileMode(dataDir));
+        }
+    }
+    finally
+    {
+        if (Directory.Exists(root))
+            Directory.Delete(root, recursive: true);
+    }
+    return Task.CompletedTask;
+}
+
 static async Task FileToolReadsAllowedFile()
 {
     var root = NewDirectory();
@@ -268,6 +293,42 @@ static async Task FileToolEnforcesSizeLimit()
         var tool = new ReadTextFileTool([root]);
         var result = await tool.InvokeAsync(Arguments("{\"path\":\"large.txt\"}"), default);
         Equal("file_too_large", result.ErrorCode);
+    }
+    finally
+    {
+        Directory.Delete(root, recursive: true);
+    }
+}
+
+static async Task FileToolRejectsNonRegularFiles()
+{
+    var root = NewDirectory();
+    try
+    {
+        var tool = new ReadTextFileTool([root]);
+        var subDir = Path.Combine(root, "subdir");
+        Directory.CreateDirectory(subDir);
+        var dirResult = await tool.InvokeAsync(Arguments("{\"path\":\"subdir\"}"), default);
+        True(!dirResult.Succeeded);
+
+        if (!OperatingSystem.IsWindows())
+        {
+            var fifoPath = Path.Combine(root, "named.pipe");
+            using var mkfifo = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "mkfifo",
+                ArgumentList = { fifoPath },
+                UseShellExecute = false,
+                CreateNoWindow = true
+            })!;
+            await mkfifo.WaitForExitAsync();
+            Equal(0, mkfifo.ExitCode);
+
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var fifoResult = await tool.InvokeAsync(Arguments("{\"path\":\"named.pipe\"}"), timeout.Token);
+            True(!fifoResult.Succeeded);
+            Equal("not_regular_file", fifoResult.ErrorCode);
+        }
     }
     finally
     {

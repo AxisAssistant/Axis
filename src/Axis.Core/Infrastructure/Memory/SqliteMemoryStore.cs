@@ -9,6 +9,8 @@ public sealed class SqliteMemoryStore : IMemoryStore
 {
     private const int CurrentSchemaVersion = 1;
     private const int MaxContentLength = 4_000;
+    private const UnixFileMode OwnerOnlyDirectoryMode =
+        UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
     private static readonly HashSet<string> CommonQueryWords = new(StringComparer.OrdinalIgnoreCase)
     {
         "a", "am", "an", "and", "are", "at", "can", "could", "for", "how", "i", "in", "is", "it",
@@ -22,7 +24,7 @@ public sealed class SqliteMemoryStore : IMemoryStore
         var fullPath = Path.GetFullPath(databasePath);
         var parent = Path.GetDirectoryName(fullPath);
         if (parent is not null)
-            Directory.CreateDirectory(parent);
+            EnsureDirectory(parent);
         _connectionString = new SqliteConnectionStringBuilder
         {
             DataSource = fullPath,
@@ -132,6 +134,14 @@ public sealed class SqliteMemoryStore : IMemoryStore
         command.CommandText = "DELETE FROM memories WHERE id = $id;";
         command.Parameters.AddWithValue("$id", id);
         return command.ExecuteNonQuery() > 0;
+    }
+
+    private static void EnsureDirectory(string directory)
+    {
+        if (OperatingSystem.IsWindows())
+            Directory.CreateDirectory(directory);
+        else
+            Directory.CreateDirectory(directory, OwnerOnlyDirectoryMode);
     }
 
     private SqliteConnection Open()

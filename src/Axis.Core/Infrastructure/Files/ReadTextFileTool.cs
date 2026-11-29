@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using Axis.Core.Contracts;
@@ -61,9 +62,14 @@ public sealed class ReadTextFileTool : ITool
 
         try
         {
+            if (!IsRegularFile(candidate))
+                return ToolResult.Failure("not_regular_file", "Only regular files can be read by this tool.");
+
             await using var stream = new FileStream(
                 candidate, FileMode.Open, FileAccess.Read, FileShare.Read, 16 * 1024,
                 FileOptions.Asynchronous | FileOptions.SequentialScan);
+            if (!stream.CanSeek)
+                return ToolResult.Failure("not_regular_file", "Only regular files can be read by this tool.");
             if (stream.Length > MaxBytes)
                 return ToolResult.Failure("file_too_large", $"Files larger than {MaxBytes} bytes are not read.");
 
@@ -111,6 +117,42 @@ public sealed class ReadTextFileTool : ITool
             return true;
         var prefix = Path.EndsInDirectorySeparator(root) ? root : root + Path.DirectorySeparatorChar;
         return candidate.StartsWith(prefix, PathComparison);
+    }
+
+    private static bool IsRegularFile(string path)
+    {
+        var attributes = File.GetAttributes(path);
+        if ((attributes & (FileAttributes.Directory | FileAttributes.Device | FileAttributes.ReparsePoint)) != 0)
+            return false;
+
+        if (OperatingSystem.IsWindows())
+            return true;
+
+        // On Unix, .NET File.GetAttributes does not distinguish FIFOs, sockets, or device nodes from regular files.
+        // Use POSIX `test -f` (stat without opening) so named pipes do not block on open.
+        var testExecutable = File.Exists("/bin/test") ? "/bin/test"
+            : File.Exists("/usr/bin/test") ? "/usr/bin/test"
+            : "test";
+
+        using var process = new Process
+        {
+            StartInfo = new ProcessStartInfo
+            {
+                FileName = testExecutable,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            }
+        };
+        process.StartInfo.ArgumentList.Add("-f");
+        process.StartInfo.ArgumentList.Add(path);
+        if (!process.Start())
+            return false;
+        if (!process.WaitForExit(5_000))
+        {
+            try { process.Kill(entireProcessTree: true); } catch { }
+            return false;
+        }
+        return process.ExitCode == 0;
     }
 
     private static bool HasReparsePoint(string root, string candidate)
