@@ -7,6 +7,7 @@ using Axis.Core.Infrastructure;
 using Axis.Core.Infrastructure.Models;
 using Axis.Core.Infrastructure.Memory;
 using Axis.Core.Infrastructure.Files;
+using Axis.Core.Infrastructure.Platform;
 using Axis.Core.Infrastructure.Web;
 using Axis.Core.Infrastructure.Weather;
 using Axis.Core.Models;
@@ -43,7 +44,8 @@ var tests = new (string Name, Func<Task> Run)[]
     ("plugins without new permissions install autonomously", PluginInstallAutonomousWhenCovered),
     ("plugins requesting new permissions require approval", PluginInstallRequiresApprovalForNewPermissions),
     ("plugins requesting prohibited risks are rejected even if granted", PluginInstallRejectsProhibitedRisks),
-    ("permission gateway and policy are isolated in Axis.Security", PermissionSystemIsIsolatedInSecurityAssembly)
+    ("permission gateway and policy are isolated in Axis.Security", PermissionSystemIsIsolatedInSecurityAssembly),
+    ("null platform adapter reports capabilities as not implemented", NullPlatformAdapterReportsNotImplemented)
 };
 
 var failures = 0;
@@ -588,6 +590,21 @@ static Task PermissionSystemIsIsolatedInSecurityAssembly()
     foreach (var type in securityTypes)
         Equal("Axis.Security", type.Assembly.GetName().Name);
     Equal("Axis.Core", typeof(AssistantOrchestrator).Assembly.GetName().Name);
+    return Task.CompletedTask;
+}
+
+static Task NullPlatformAdapterReportsNotImplemented()
+{
+    IPlatformAdapter adapter = new NullPlatformAdapter("macOS");
+    Equal("macOS", adapter.PlatformName);
+    var capabilities = adapter.GetCapabilities();
+    Equal(6, capabilities.Count);
+    foreach (var capability in capabilities)
+    {
+        var availability = capability.GetAvailability();
+        True(!availability.IsAvailable);
+        Equal(PlatformCapabilityStatus.NotImplemented, availability.Status);
+    }
     return Task.CompletedTask;
 }
 

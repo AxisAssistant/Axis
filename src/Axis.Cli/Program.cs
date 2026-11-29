@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Axis.Cli;
 using Axis.Core.Application;
 using Axis.Core.Contracts;
 using Axis.Core.Infrastructure;
@@ -24,6 +25,7 @@ if (!Uri.TryCreate(endpointText, UriKind.Absolute, out var endpoint) ||
 
 using var httpClient = new HttpClient();
 var model = new OpenAiCompatibleLocalModel(httpClient, endpoint, modelName);
+var platform = PlatformRegistration.CreateForCurrentOs();
 var configuredRoots = Environment.GetEnvironmentVariable("AXIS_FILE_ROOTS");
 var fileRoots = string.IsNullOrWhiteSpace(configuredRoots)
     ? [Directory.GetCurrentDirectory()]
@@ -63,7 +65,7 @@ Console.CancelKeyPress += (_, eventArgs) =>
     activeTurn.Cancel();
 };
 
-Console.WriteLine($"Axis text session — local model '{modelName}'. Commands: /remember, /memories, /edit, /forget, /clear, /exit.");
+Console.WriteLine($"Axis text session — local model '{modelName}', platform '{platform.PlatformName}'. Commands: /remember, /memories, /edit, /forget, /clear, /exit.");
 Console.WriteLine($"Local SearXNG web search enabled at {searchEndpoint}. Queries may be forwarded to configured upstream search engines.");
 while (true)
 {
