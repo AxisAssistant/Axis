@@ -2,6 +2,7 @@ using System.Text.Json;
 using Axis.Core.Application;
 using Axis.Core.Contracts;
 using Axis.Core.Contracts.Platform;
+using Axis.Core.Contracts.Plugins;
 using Axis.Core.Infrastructure;
 using Axis.Core.Infrastructure.Models;
 using Axis.Core.Infrastructure.Memory;
@@ -38,7 +39,10 @@ var tests = new (string Name, Func<Task> Run)[]
     ("SearXNG endpoint is restricted to loopback", SearXngEndpointRequiresLoopback),
     ("SearXNG HTTP failures are surfaced", SearXngHttpFailuresAreSurfaced),
     ("external tool calls stop at a per-turn limit", ToolCallBudgetIsEnforced),
-    ("platform capability availability reports OS status cleanly", PlatformCapabilityAvailabilityReportsStatus)
+    ("platform capability availability reports OS status cleanly", PlatformCapabilityAvailabilityReportsStatus),
+    ("plugins without new permissions install autonomously", PluginInstallAutonomousWhenCovered),
+    ("plugins requesting new permissions require approval", PluginInstallRequiresApprovalForNewPermissions),
+    ("plugins requesting prohibited risks are rejected even if granted", PluginInstallRejectsProhibitedRisks)
 };
 
 var failures = 0;
@@ -514,6 +518,68 @@ static Task PlatformCapabilityAvailabilityReportsStatus()
     Equal(PlatformCapabilityStatus.NotImplemented, notImplemented.Status);
     return Task.CompletedTask;
 }
+
+static Task PluginInstallAutonomousWhenCovered()
+{
+    var manifest = SamplePluginManifest([
+        new PluginPermission("files:read", ToolRisk.ReadOnly, Target: "notes"),
+        new PluginPermission("web:search", ToolRisk.ReadOnly)
+    ]);
+    var grants = new[]
+    {
+        new PluginPermissionGrant("files:read", ToolRisk.ReversibleWrite, Target: "notes"),
+        new PluginPermissionGrant("web:search", ToolRisk.ReadOnly)
+    };
+
+    var decision = PluginPermissionEvaluator.EvaluateInstallation(manifest, grants);
+    True(!decision.IsProhibited);
+    True(!decision.RequiresUserApproval);
+    Equal(0, decision.UncoveredPermissions.Count);
+    return Task.CompletedTask;
+}
+
+static Task PluginInstallRequiresApprovalForNewPermissions()
+{
+    var manifest = SamplePluginManifest([
+        new PluginPermission("files:read", ToolRisk.ReadOnly, Target: "notes"),
+        new PluginPermission("email:send", ToolRisk.SensitiveCommunication, Target: "gmail"),
+        new PluginPermission("files:read", ToolRisk.ReadOnly, Target: null)
+    ]);
+    var grants = new[]
+    {
+        new PluginPermissionGrant("files:read", ToolRisk.ReadOnly, Target: "notes")
+    };
+
+    var decision = PluginPermissionEvaluator.EvaluateInstallation(manifest, grants);
+    True(!decision.IsProhibited);
+    True(decision.RequiresUserApproval);
+    Equal(2, decision.UncoveredPermissions.Count);
+    return Task.CompletedTask;
+}
+
+static Task PluginInstallRejectsProhibitedRisks()
+{
+    foreach (var prohibitedRisk in new[] { ToolRisk.SelfPermissionEscalation, ToolRisk.PermissionSystemChange, ToolRisk.Unknown })
+    {
+        var manifest = SamplePluginManifest([new PluginPermission("core:policy", prohibitedRisk)]);
+        var grants = new[] { new PluginPermissionGrant("core:policy", prohibitedRisk) };
+        var decision = PluginPermissionEvaluator.EvaluateInstallation(manifest, grants);
+        True(decision.IsProhibited);
+        True(!decision.RequiresUserApproval);
+        Equal(1, decision.UncoveredPermissions.Count);
+    }
+    return Task.CompletedTask;
+}
+
+static PluginManifest SamplePluginManifest(IReadOnlyList<PluginPermission> permissions) => new(
+    Id: "axis.plugin.sample",
+    Name: "Sample Plugin",
+    Version: "0.1.0",
+    Description: "Test out-of-process plugin.",
+    Launch: new PluginProcessLaunchSpec("sample-plugin", ["--stdio"]),
+    RequiredPermissions: permissions,
+    Tools: [Definition(ToolRisk.ReadOnly)],
+    Protocol: "mcp");
 
 static string NewDatabasePath() => Path.Combine(Path.GetTempPath(), $"axis-memory-{Guid.NewGuid():N}.db");
 static string NewDirectory()
