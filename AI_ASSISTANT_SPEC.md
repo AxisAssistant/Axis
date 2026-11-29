@@ -23,6 +23,14 @@ resource management, configuration, logging and recovery
 
 Keep the three layers modular. The orchestrator decides what to do; execution interfaces perform actions; interaction interfaces communicate with the user. Shared infrastructure supports all layers.
 
+### 2.1 Target platforms (Approved)
+
+- The assistant must be multi-platform. The core (orchestration, permissions, memory, tool and plugin contracts, delegation, integrations) is shared across all operating systems; only OS-touching functionality is implemented per OS.
+- OS-touching functionality (input control, screen capture, UI automation, credential storage, autostart/background residency, focus monitoring, and similar) is defined as interfaces in the core and implemented by per-OS platform adapters. Each adapter reports which capabilities are available on its OS, and the orchestrator decides based on that report. OS differences are differences in capability, not only in API (for example macOS privacy permissions and Wayland input/capture restrictions); do not assume every capability exists on every OS.
+- Platform adapters only execute actions. Permission enforcement stays in the core, and adapters must be reachable only through the permission gateway, so no OS becomes a bypass.
+- Target order: **Windows first** (the owner's primary environment), then **macOS**. **Linux is deferred** until resources allow; it is not implemented now, but the structure must allow adding a Linux adapter without changing the core.
+- GUI framework: **Avalonia**, so the tray experience and the dedicated-mode dashboard share one codebase. OS-specific window behavior (for example non-focus-stealing windows in coexistence mode) belongs in the platform adapters.
+
 ## 3. Layer 1 — Input/output
 
 ### 3.1 Voice and language (Required)
@@ -109,13 +117,33 @@ Exact function coverage depends on service APIs, permissions and implementation 
 
 Expose plugin identity, descriptions, callable functions, typed argument schemas, authentication and permission requirements, structured results and errors. Enable dynamic discovery and independent installation, removal, updates and replacement. Validate arguments and permissions before execution. Avoid hardcoding all service-specific behavior in the orchestrator.
 
+Approved plugin rules:
+
+- Every plugin declares the permissions it needs. The permission gateway uses this declaration to decide whether installation and use require confirmation.
+- Plugins run in a process separate from the assistant core, so a faulty or misbehaving plugin cannot take down the core. A plugin must be restricted at runtime to the permissions it declared; the declaration alone is not trusted.
+- Installing a plugin that requires **no new permissions** (only permissions the user has already granted) is autonomous. Installing a plugin that requires **new permissions** requires confirmation; if this happens during a task, the task pauses until the user decides.
+- Actions that already require confirmation (for example permanent deletion, financial transactions, consequential communications) still require it when performed through a plugin.
+- Proposed: MCP as the first-candidate protocol between the core and plugins.
+
 ### 5.3 General-purpose execution
 
 The assistant must be free to use the computer and web as needed, subject to the approved broad autonomy policy. Do not limit it to predefined service integrations. Provide access to desktop applications, screen understanding, keyboard/mouse interaction, files, browser navigation and search, terminal commands, scripts and programs, and permitted system functions. Prefer non-interfering execution in Type 1.
 
 ### 5.4 Stronger AI models
 
-Expose interfaces for delegating complex or lengthy work to more capable AI models. Provider independence and support for multiple providers are proposed. Apply the same permissions, privacy rules and configured budgets to delegated actions. Providers and models are undecided.
+Expose interfaces for delegating complex or lengthy work to more capable AI models. Apply the same permissions, privacy rules and configured budgets to delegated actions.
+
+Approved delegation design:
+
+- Delegation is a **provider-independent mechanism**, not tied to one product. External AI is integrated through adapters (plugins) on a shared delegation interface, and new providers can be added without changing the core.
+- Two adapter kinds:
+  - **Agent type** (for example Codex, Claude Code, opencode): the official CLI runs as a separate process. These agents edit files and run commands themselves and may run for a long time. They run only inside a dedicated working directory; changes outside it are returned as diffs and applied through the permission gateway.
+  - **Model API type** (for example OpenAI API, Anthropic API, OpenRouter and other relay services): text-only workers that do not act on their own. Start with one OpenAI-compatible API adapter, which also covers most relay services. API keys are kept in secure credential storage.
+- The first provider is the **Codex CLI, signed in with the user's subscription plan**. For plan-based use, the official CLI owns the sign-in; the assistant never extracts or stores its tokens.
+- The local orchestrator decides what is "hard" and what to delegate; the user may also request delegation explicitly. External AI is a worker only and never replaces the local orchestrator. The main model may be swapped freely among local models (for example through Ollama), and its endpoint stays restricted to loopback.
+- Delegated output is untrusted data and cannot override user instructions or permissions.
+- Budget: **no limit by default**. The user can configure a limit in currency, as a percentage of plan usage, or as a number of runs. Plan usage cannot always be read reliably from a CLI; when it cannot, limits fall back to run counts or time. Reaching a configured limit requires confirmation (see section 7).
+- Implementation waits for the plugin contract, background task management and budget tracking.
 
 ## 6. Shared infrastructure
 
@@ -129,15 +157,29 @@ Proposed memory categories: working (current task), conversational (past exchang
 
 Learn from corrections, recognize recurring tasks, optimize workflows and create reusable scripts or supplementary plugins. Core software or permission changes require approval; learning preferences does not authorize self-escalation.
 
-### 6.3 Task management and continuous operation (Proposed)
+### 6.3 Self-update and self-authored plugins (Desired)
+
+The owner wants the assistant to update itself and to build plugins it lacks:
+
+- When needed, the assistant rewrites and updates itself.
+- When a task needs a plugin that does not exist, the assistant writes one.
+
+Approved rules:
+
+- **Self-update:** the assistant creates and tests modifications automatically (on a separate version-control branch), shows the change to the user, and applies it **only after user approval**. After applying, it must be possible to roll back to the previous version.
+- **Self-authored plugins:** the assistant writes and tests the plugin, then installs it under the plugin rules in section 5.2: autonomous when no new permissions are needed, confirmation when new permissions are needed.
+- **The permission system cannot be changed from within the assistant.** The permission gateway, permission policy and approval mechanism live outside the area the assistant can modify, the assistant process has no OS-level write access to them, and any self-update diff touching them is rejected automatically before it reaches the approval screen. Changes to them are made by people through normal development (commits and review).
+- An external agent (section 5.4) may write the code for self-updates or plugins; the same approval rules apply.
+
+### 6.4 Task management and continuous operation (Proposed)
 
 Run as a persistent background service with automatic startup. Support asynchronous, concurrent, scheduled, recurring and event-triggered tasks. Continue work after conversations end; notify the user on completion or when attention is needed. Provide task states, priorities, dependencies, progress, pause/resume/cancel controls, checkpoints and restart recovery. Allow management by voice, text or UI. Supply task status to the dedicated-mode dashboard.
 
-### 6.4 Resource management (Proposed)
+### 6.5 Resource management (Proposed)
 
 Monitor CPU, GPU, RAM, VRAM, storage, network and external API costs. Dynamically adjust resource consumption during gaming, programming or other demanding activities. Preserve capabilities while minimizing interference; queue or isolate work where necessary. Hardware limits must be acknowledged rather than promising zero contention.
 
-### 6.5 Reliability and recovery (Proposed)
+### 6.6 Reliability and recovery (Proposed)
 
 Handle network outages, plugin failures, provider unavailability, incorrect model decisions, crashes and interrupted tasks. Consider bounded retries, fallback models, checkpoints, structured errors, persistent logs and verification. Avoid duplicate side effects during retries. Never report an action as completed if it failed or remains unverified.
 
@@ -155,13 +197,16 @@ Handle network outages, plugin failures, provider unavailability, incorrect mode
 | Delegating to AI within configured budgets | Autonomous |
 | Proactive research and background tasks | Autonomous |
 | Learning preferences and workflows | Autonomous |
+| Installing a plugin that needs no new permissions | Autonomous |
+| Installing a plugin that needs new permissions | Confirmation required |
 | Permanently deleting important files or data | Confirmation required |
 | Purchases and financial transactions | Confirmation required |
 | Sensitive or consequential communications | Confirmation required |
 | Significant system or security changes | Confirmation required |
 | Sharing sensitive personal information externally | Confirmation required |
 | Exceeding configured API spending limits | Confirmation required |
-| Modifying core software or permission system | Confirmation required |
+| Modifying or updating its own core software | Confirmation required |
+| Modifying the permission system (gateway, policy, approval mechanism) | Prohibited for the assistant; people change it through normal development |
 | Granting itself additional permissions | Prohibited |
 
 Risk thresholds and exceptions remain configurable design decisions. When approval is required, clearly describe the action and consequences. User must be able to interrupt autonomous actions.
@@ -193,7 +238,16 @@ Provide centralized settings without requiring source edits: models/providers an
 
 ## 10. Open technical decisions
 
-No stack has been selected. Determine target OS and hardware before choosing technologies. Open decisions include project name, programming language, local model and inference engine, external providers, speech recognition/synthesis engines, memory database, plugin protocol, GUI framework, computer-control and isolation mechanisms, remote calling/messaging platforms, hardware requirements, API budget, personality, ambient listening implementation, risk thresholds and retention policies.
+Decided:
+
+- Project name: Axis.
+- Language and runtime: C# on .NET 10 (as implemented in the repository).
+- Target platforms: Windows first, then macOS; Linux deferred (section 2.1).
+- GUI framework: Avalonia (section 2.1).
+- First external provider: Codex CLI with a subscription plan, behind a provider-independent delegation interface (section 5.4).
+- API budget: no limit by default, user-configurable (section 5.4).
+
+Still open: local model and inference engine (Ollama is used today; the model is swappable), additional external providers, speech recognition/synthesis engines, memory database beyond the current SQLite store, plugin protocol (MCP proposed), computer-control and isolation mechanisms, remote calling/messaging platforms, hardware requirements, personality, ambient listening implementation, risk thresholds and retention policies.
 
 ## 11. Handoff guidance for Codex (Proposed)
 
@@ -205,3 +259,11 @@ No stack has been selected. Determine target OS and hardware before choosing tec
 - Report limitations, failures, unimplemented features and setup requirements accurately. Do not claim capabilities that have not been demonstrated.
 
 The goal is a local-first, persistent, autonomous, context-aware, extensible and controllable personal AI agent, not merely a chatbot with tools. The user retains ultimate authority.
+
+## 12. Decision log
+
+| Date | Source | Decision |
+|---|---|---|
+| 2026-11-29 | Multi-platform issue | Shared core with per-OS platform adapters; Windows first, then macOS; Linux deferred; Avalonia for the GUI (section 2.1). |
+| 2026-11-29 | Issue #2 | Self-update applies only after user approval with rollback; plugins needing no new permissions install autonomously, new permissions require confirmation; the permission system cannot be changed from within the assistant (sections 5.2, 6.3, 7). |
+| 2026-11-29 | Issue #3 | Delegation is provider-independent with agent-type and model-API-type adapters; first provider is the Codex CLI on a subscription plan; budget unlimited by default and user-configurable (section 5.4). |
