@@ -1,10 +1,13 @@
 using System.Text.Json;
 using Axis.Core.Application;
 using Axis.Core.Contracts;
+using Axis.Core.Contracts.Platform;
+using Axis.Core.Contracts.Plugins;
 using Axis.Core.Infrastructure;
 using Axis.Core.Infrastructure.Models;
 using Axis.Core.Infrastructure.Memory;
 using Axis.Core.Infrastructure.Files;
+using Axis.Core.Infrastructure.Platform;
 using Axis.Core.Infrastructure.Web;
 using Axis.Core.Infrastructure.Weather;
 using Axis.Core.Models;
@@ -22,9 +25,12 @@ var tests = new (string Name, Func<Task> Run)[]
     ("memories persist and remain editable/deletable", MemoryPersistenceAndControls),
     ("memory search treats input as data", MemorySearchIsParameterized),
     ("memory search matches punctuated natural questions", MemorySearchMatchesNaturalQuestion),
+    ("memory store creates owner-only data directory on Unix", MemoryStoreCreatesOwnerOnlyDirectoryOnUnix),
+    ("memory store tightens existing data directory permissions on Unix", MemoryStoreTightensExistingDirectoryPermissionsOnUnix),
     ("file tool reads UTF-8 within allowed roots", FileToolReadsAllowedFile),
     ("file tool rejects paths outside allowed roots", FileToolRejectsTraversal),
     ("file tool enforces a size limit", FileToolEnforcesSizeLimit),
+    ("file tool rejects non-regular files such as named pipes", FileToolRejectsNonRegularFiles),
     ("personal web searches require confirmation before sending", SensitiveSearchRequiresApproval),
     ("ordinary public web searches remain autonomous", OrdinarySearchIsAutonomous),
     ("SearXNG adapter sends a bounded JSON query and parses results", SearXngSearchParsesResults),
@@ -34,7 +40,14 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Open-Meteo provider geocodes a place and parses the selected local day", OpenMeteoWeatherProviderReadsForecast),
     ("SearXNG endpoint is restricted to loopback", SearXngEndpointRequiresLoopback),
     ("SearXNG HTTP failures are surfaced", SearXngHttpFailuresAreSurfaced),
-    ("external tool calls stop at a per-turn limit", ToolCallBudgetIsEnforced)
+    ("external tool calls stop at a per-turn limit", ToolCallBudgetIsEnforced),
+    ("platform capability availability reports OS status cleanly", PlatformCapabilityAvailabilityReportsStatus),
+    ("plugins without new permissions install autonomously", PluginInstallAutonomousWhenCovered),
+    ("plugins requesting new permissions require approval", PluginInstallRequiresApprovalForNewPermissions),
+    ("plugin grants do not cover different risk categories by enum order", PluginGrantDoesNotCoverDifferentRiskCategory),
+    ("plugins requesting prohibited risks are rejected even if granted", PluginInstallRejectsProhibitedRisks),
+    ("permission gateway and policy are isolated in Axis.Security", PermissionSystemIsIsolatedInSecurityAssembly),
+    ("null platform adapter reports capabilities as not implemented", NullPlatformAdapterReportsNotImplemented)
 };
 
 var failures = 0;
@@ -215,6 +228,62 @@ static Task MemorySearchMatchesNaturalQuestion()
     return Task.CompletedTask;
 }
 
+static Task MemoryStoreCreatesOwnerOnlyDirectoryOnUnix()
+{
+    var root = Path.Combine(Path.GetTempPath(), $"axis-memdir-{Guid.NewGuid():N}");
+    var dataDir = Path.Combine(root, "data");
+    var dbPath = Path.Combine(dataDir, "memory.db");
+    try
+    {
+        _ = new SqliteMemoryStore(dbPath);
+        True(Directory.Exists(dataDir));
+        if (!OperatingSystem.IsWindows())
+        {
+            const UnixFileMode expected = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+            Equal(expected, File.GetUnixFileMode(dataDir));
+        }
+    }
+    finally
+    {
+        if (Directory.Exists(root))
+            Directory.Delete(root, recursive: true);
+    }
+    return Task.CompletedTask;
+}
+
+static Task MemoryStoreTightensExistingDirectoryPermissionsOnUnix()
+{
+    var root = Path.Combine(Path.GetTempPath(), $"axis-memdir-existing-{Guid.NewGuid():N}");
+    var dataDir = Path.Combine(root, "data");
+    var dbPath = Path.Combine(dataDir, "memory.db");
+    try
+    {
+        Directory.CreateDirectory(dataDir);
+        if (!OperatingSystem.IsWindows())
+        {
+            const UnixFileMode permissive =
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
+            File.SetUnixFileMode(dataDir, permissive);
+            Equal(permissive, File.GetUnixFileMode(dataDir));
+        }
+
+        _ = new SqliteMemoryStore(dbPath);
+        if (!OperatingSystem.IsWindows())
+        {
+            const UnixFileMode expected = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+            Equal(expected, File.GetUnixFileMode(dataDir));
+        }
+    }
+    finally
+    {
+        if (Directory.Exists(root))
+            Directory.Delete(root, recursive: true);
+    }
+    return Task.CompletedTask;
+}
+
 static async Task FileToolReadsAllowedFile()
 {
     var root = NewDirectory();
@@ -268,6 +337,42 @@ static async Task FileToolEnforcesSizeLimit()
         var tool = new ReadTextFileTool([root]);
         var result = await tool.InvokeAsync(Arguments("{\"path\":\"large.txt\"}"), default);
         Equal("file_too_large", result.ErrorCode);
+    }
+    finally
+    {
+        Directory.Delete(root, recursive: true);
+    }
+}
+
+static async Task FileToolRejectsNonRegularFiles()
+{
+    var root = NewDirectory();
+    try
+    {
+        var tool = new ReadTextFileTool([root]);
+        var subDir = Path.Combine(root, "subdir");
+        Directory.CreateDirectory(subDir);
+        var dirResult = await tool.InvokeAsync(Arguments("{\"path\":\"subdir\"}"), default);
+        True(!dirResult.Succeeded);
+
+        if (!OperatingSystem.IsWindows())
+        {
+            var fifoPath = Path.Combine(root, "named.pipe");
+            using var mkfifo = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "mkfifo",
+                ArgumentList = { fifoPath },
+                UseShellExecute = false,
+                CreateNoWindow = true
+            })!;
+            await mkfifo.WaitForExitAsync();
+            Equal(0, mkfifo.ExitCode);
+
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var fifoResult = await tool.InvokeAsync(Arguments("{\"path\":\"named.pipe\"}"), timeout.Token);
+            True(!fifoResult.Succeeded);
+            Equal("not_regular_file", fifoResult.ErrorCode);
+        }
     }
     finally
     {
@@ -431,7 +536,142 @@ static async Task ToolCallBudgetIsEnforced()
     }
 }
 
-static string NewDatabasePath() => Path.Combine(Path.GetTempPath(), $"axis-memory-{Guid.NewGuid():N}.db");
+static Task PlatformCapabilityAvailabilityReportsStatus()
+{
+    var available = PlatformCapabilityAvailability.Available();
+    True(available.IsAvailable);
+    Equal(PlatformCapabilityStatus.Available, available.Status);
+
+    var permissionRequired = PlatformCapabilityAvailability.PermissionRequired("macOS Accessibility permission required.");
+    True(!permissionRequired.IsAvailable);
+    Equal(PlatformCapabilityStatus.PermissionRequired, permissionRequired.Status);
+    Equal("macOS Accessibility permission required.", permissionRequired.Reason);
+
+    var unavailable = PlatformCapabilityAvailability.Unavailable("Wayland restricts global pointer control.");
+    True(!unavailable.IsAvailable);
+    Equal(PlatformCapabilityStatus.Unavailable, unavailable.Status);
+
+    var notImplemented = PlatformCapabilityAvailability.NotImplemented();
+    True(!notImplemented.IsAvailable);
+    Equal(PlatformCapabilityStatus.NotImplemented, notImplemented.Status);
+    return Task.CompletedTask;
+}
+
+static Task PluginInstallAutonomousWhenCovered()
+{
+    var manifest = SamplePluginManifest([
+        new PluginPermission("files:read", ToolRisk.ReadOnly, Target: "notes"),
+        new PluginPermission("web:search", ToolRisk.ReadOnly)
+    ]);
+    var grants = new[]
+    {
+        new PluginPermissionGrant("files:read", ToolRisk.ReadOnly, Target: "notes"),
+        new PluginPermissionGrant("web:search", ToolRisk.ReadOnly)
+    };
+
+    var decision = PluginPermissionEvaluator.EvaluateInstallation(manifest, grants);
+    True(!decision.IsProhibited);
+    True(!decision.RequiresUserApproval);
+    Equal(0, decision.UncoveredPermissions.Count);
+    return Task.CompletedTask;
+}
+
+static Task PluginGrantDoesNotCoverDifferentRiskCategory()
+{
+    var manifest = SamplePluginManifest([
+        new PluginPermission("account:manage", ToolRisk.PermanentDeletion)
+    ]);
+    var grants = new[]
+    {
+        new PluginPermissionGrant("account:manage", ToolRisk.FinancialTransaction)
+    };
+
+    var decision = PluginPermissionEvaluator.EvaluateInstallation(manifest, grants);
+    True(!decision.IsProhibited);
+    True(decision.RequiresUserApproval);
+    Equal(1, decision.UncoveredPermissions.Count);
+    Equal(ToolRisk.PermanentDeletion, decision.UncoveredPermissions[0].Risk);
+    return Task.CompletedTask;
+}
+
+static Task PluginInstallRequiresApprovalForNewPermissions()
+{
+    var manifest = SamplePluginManifest([
+        new PluginPermission("files:read", ToolRisk.ReadOnly, Target: "notes"),
+        new PluginPermission("email:send", ToolRisk.SensitiveCommunication, Target: "gmail"),
+        new PluginPermission("files:read", ToolRisk.ReadOnly, Target: null)
+    ]);
+    var grants = new[]
+    {
+        new PluginPermissionGrant("files:read", ToolRisk.ReadOnly, Target: "notes")
+    };
+
+    var decision = PluginPermissionEvaluator.EvaluateInstallation(manifest, grants);
+    True(!decision.IsProhibited);
+    True(decision.RequiresUserApproval);
+    Equal(2, decision.UncoveredPermissions.Count);
+    return Task.CompletedTask;
+}
+
+static Task PluginInstallRejectsProhibitedRisks()
+{
+    foreach (var prohibitedRisk in new[] { ToolRisk.SelfPermissionEscalation, ToolRisk.PermissionSystemChange, ToolRisk.Unknown })
+    {
+        var manifest = SamplePluginManifest([new PluginPermission("core:policy", prohibitedRisk)]);
+        var grants = new[] { new PluginPermissionGrant("core:policy", prohibitedRisk) };
+        var decision = PluginPermissionEvaluator.EvaluateInstallation(manifest, grants);
+        True(decision.IsProhibited);
+        True(!decision.RequiresUserApproval);
+        Equal(1, decision.UncoveredPermissions.Count);
+    }
+    return Task.CompletedTask;
+}
+
+static Task PermissionSystemIsIsolatedInSecurityAssembly()
+{
+    var securityTypes = new[]
+    {
+        typeof(ExecutionGateway),
+        typeof(DefaultPermissionPolicy),
+        typeof(ExternalDataSensitivity),
+        typeof(ToolRisk),
+        typeof(PolicyOutcome),
+        typeof(IPermissionPolicy),
+        typeof(IUserApproval),
+        typeof(IExecutionGateway)
+    };
+    foreach (var type in securityTypes)
+        Equal("Axis.Security", type.Assembly.GetName().Name);
+    Equal("Axis.Core", typeof(AssistantOrchestrator).Assembly.GetName().Name);
+    return Task.CompletedTask;
+}
+
+static Task NullPlatformAdapterReportsNotImplemented()
+{
+    IPlatformAdapter adapter = new NullPlatformAdapter("macOS");
+    Equal("macOS", adapter.PlatformName);
+    var capabilities = adapter.GetCapabilities();
+    Equal(6, capabilities.Count);
+    foreach (var capability in capabilities)
+    {
+        var availability = capability.GetAvailability();
+        True(!availability.IsAvailable);
+        Equal(PlatformCapabilityStatus.NotImplemented, availability.Status);
+    }
+    return Task.CompletedTask;
+}
+
+static PluginManifest SamplePluginManifest(IReadOnlyList<PluginPermission> permissions) => new(
+    Id: "axis.plugin.sample",
+    Name: "Sample Plugin",
+    Version: "0.1.0",
+    Description: "Test out-of-process plugin.",
+    Launch: new PluginProcessLaunchSpec("sample-plugin", ["--stdio"]),
+    RequiredPermissions: permissions,
+    Tools: [Definition(ToolRisk.ReadOnly)],
+    Protocol: "mcp");
+
+static string NewDatabasePath() => Path.Combine(Path.GetTempPath(), $"axis-memory-{Guid.NewGuid():N}", "memory.db");
 static string NewDirectory()
 {
     var path = Path.Combine(Path.GetTempPath(), $"axis-file-{Guid.NewGuid():N}");
@@ -441,9 +681,9 @@ static string NewDirectory()
 
 static void RemoveDatabase(string path)
 {
-    foreach (var suffix in new[] { string.Empty, "-wal", "-shm" })
-        if (File.Exists(path + suffix))
-            File.Delete(path + suffix);
+    var directory = Path.GetDirectoryName(path);
+    if (directory is not null && Directory.Exists(directory))
+        Directory.Delete(directory, recursive: true);
 }
 
 static ExecutionGateway Gateway(ITool tool, IUserApproval approval) => new(

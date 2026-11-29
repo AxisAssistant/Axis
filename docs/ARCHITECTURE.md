@@ -10,6 +10,26 @@ This document describes the Stage 1 core. It is an implementation of the first s
 
 Shared policy, typed contracts and `IMemoryStore` live in `Axis.Core`. The CLI uses `SqliteMemoryStore`; future task, configuration and logging services should remain behind replaceable interfaces.
 
+## Multi-platform architecture and project layout
+
+Axis uses a shared core (`Axis.Core`, `net10.0`) across all operating systems with no OS-specific implementation code. OS-touching capabilities (input control, screen capture, UI automation, credential storage, autostart, focus monitoring) are defined as interfaces under `Axis.Core/Contracts/Platform/` and implemented per OS in platform adapter projects.
+
+Target platform order: **Windows first**, then **macOS**; **Linux is deferred** but must remain addable without changing `Axis.Core`. The desktop UI uses **Avalonia** (`Axis.Desktop`).
+
+```text
+src/
+  Axis.Security/             ← Isolated permission gateway, policy, and tool-risk contracts (net10.0)
+  Axis.Core/                 ← Shared (net10.0), no OS-specific implementation; references Axis.Security
+    Contracts/Platform/      ← OS capability interfaces and availability contracts
+    Contracts/Plugins/       ← Out-of-process plugin contracts and declared permission evaluation
+  Axis.Platform.Windows/     ← net10.0-windows
+  Axis.Platform.MacOS/       ← net10.0 / P/Invoke (planned)
+  Axis.Desktop/              ← Avalonia UI (planned)
+  Axis.Cli/                  ← Detects OS at startup and registers the matching Platform adapter
+```
+
+Each platform capability interface reports whether it is available on the current OS so the orchestrator can adapt rather than assuming parity. All platform actions still pass through `ITool` and `ExecutionGateway`.
+
 ## Execution path
 
 ```text
@@ -39,7 +59,7 @@ The current policy maps action risk classes to allow/confirm/deny. The first fil
 ### Memory behavior
 
 - Memory is stored as explicit user-authored notes categorized as fact, preference, routine or procedure. The CLI supports add, list/search, edit and delete.
-- The SQLite database defaults to `%LOCALAPPDATA%\Axis\data\memory.db`; `AXIS_DATA_DIR` overrides the directory.
+- The SQLite database defaults to `Environment.SpecialFolder.LocalApplicationData` + `Axis/data/memory.db` (e.g., `%LOCALAPPDATA%\Axis\data\memory.db` on Windows, `~/Library/Application Support/Axis/data/memory.db` on macOS, `~/.local/share/Axis/data/memory.db` on Linux); `AXIS_DATA_DIR` overrides the directory. On macOS/Linux, the data directory is created with owner-only permissions (`0700`).
 - Before each model call, up to eight notes with punctuation-normalized word/substring matches are added as contextual data. Notes are not commands and do not override the current user request.
 - Conversation transcripts are not persisted. The current search is lexical, not semantic. Encryption, backups, retention schedules and cross-process write coordination are not implemented. Do not put credentials in memory.
 

@@ -18,6 +18,14 @@
 
 - Ambient context awareness and useful proactive behavior, without treating every overheard statement as a command.
 - Remote calling/messaging and remote task control.
+- Self-update (create and test modifications on a branch, apply only after user approval with rollback; permission system cannot be modified by the assistant) and self-authored plugins (autonomous install when no new permissions are required; confirmation required for new permissions).
+
+### Approved architectural decisions
+
+- **Multi-platform structure:** Core (`Axis.Core`, `net10.0`) is shared across all OSes with no OS-specific code. OS-touching functionality lives behind interfaces in `Axis.Core/Contracts/Platform/` and is implemented per OS (`Axis.Platform.Windows` first, then `Axis.Platform.MacOS`; Linux is deferred without requiring core changes). Each platform adapter reports capability availability on the current OS, and all execution still passes through the core permission gateway.
+- **Desktop UI:** **Avalonia** (`Axis.Desktop`) for both the tray experience and dedicated-mode dashboard. WPF, WinUI, and MAUI are not used.
+- **Plugins (Issue #2):** Out-of-process plugins (MCP is the first candidate protocol). Every plugin declares its required permissions and is restricted at runtime to that declaration.
+- **External AI delegation (Issue #3, Backlog):** Provider-independent delegation interface supporting agent-type adapters (official CLI in a separate process and isolated working directory; Codex CLI first) and model-API-type adapters (starting with an OpenAI-compatible API adapter). Main orchestrator always stays local on loopback; budget is unlimited by default and user-configurable. Starts after plugin contracts, background task management, and budget tracking are in place.
 
 ### Proposed features, not commitments
 
@@ -47,13 +55,13 @@ All items in this section are recommendations, not new user requirements.
 
 | Area | Initial recommendation | Why | Main trade-off / decision gate |
 |---|---|---|---|
-| Core/orchestrator | C# on .NET 10 LTS | First-class Windows APIs, strong async/concurrency support, typed contracts, suitable long-lived background processes | Requires .NET 10 SDK not currently installed. If cross-platform operation becomes a requirement, revisit packaging/platform adapters. |
-| Process topology | User-session interaction host plus separate orchestration/execution host; local authenticated IPC (initially named pipes) | Windows services cannot safely own an interactive desktop; separate session/UI from durable work and permission enforcement | Adds IPC, identity and lifecycle complexity. Decide service installation/elevation only after threat model and UX prototype. |
-| Layer 1 | Start with text CLI/dev host; later Windows tray/voice surface and dedicated fullscreen dashboard | Enables testing core before UI lock-in; dedicated mode can be a shell over the same API | CLI is a development surface, not the final natural voice experience. UI technology (WPF/WinUI/Avalonia) remains open. |
-| Layer 2 | Local-model adapter interface; initial endpoint adapter for a local inference server using a documented HTTP/JSON contract | Keeps orchestration local and allows runtime/model replacement | Endpoint compatibility and tool calling vary; do not bind permission decisions to model output. Choose runtime only after hardware benchmark and bilingual evaluation. |
-| Layer 3 | Versioned typed tool contract with JSON-schema-like input/output, capability identity, explicit permission metadata and structured errors | Separates service-specific behavior from orchestration and supports later independent plugins | Dynamic third-party plugin loading expands attack surface. Begin with in-process trusted adapters; isolate untrusted plugins before dynamic installation. |
-| Permission enforcement | Deterministic policy service in execution path; classify action and context, then allow/deny/require approval; tool execution cannot bypass it | Satisfies independent enforcement across model, terminal, browser, plugin and delegated paths | Risk taxonomy and thresholds require careful specification; deny-by-default for unknown action classes. Tests must prove bypass resistance. |
-| Memory/tasks | SQLite behind repository interfaces for local durable state; separate credential store abstraction (Windows Credential Manager/DPAPI candidate) | Simple local deployment, transactions and restart recovery; schema migrations possible | SQLite is single-writer oriented; multi-process writes need a single owner/queue. Encryption and retention need design, not assumed. |
+| Core/orchestrator | C# on .NET 10 LTS (decided) | Shared `Axis.Core` (`net10.0`) across all OSes with strong async/concurrency support and typed contracts; OS-touching features isolated in per-OS adapters (`Axis.Platform.Windows` first, then `Axis.Platform.MacOS`; Linux deferred without changing Core) | Platform adapters must report capability availability per OS rather than assuming feature parity across Windows/macOS/Linux. |
+| Process topology | User-session interaction host plus separate orchestration/execution host; local authenticated IPC (initially named pipes / Unix domain sockets) | Services cannot safely own an interactive desktop; separate session/UI from durable work and permission enforcement | Adds IPC, identity and lifecycle complexity. Decide service installation/elevation only after threat model and UX prototype. |
+| Layer 1 | Start with text CLI/dev host; **Avalonia** (`Axis.Desktop`) decided for tray/voice surface and dedicated fullscreen dashboard | Enables testing core before UI build-out; Avalonia shares one codebase across Windows, macOS, and future Linux | CLI is a development surface, not the final natural voice experience. OS-specific window behavior (e.g., non-focus-stealing coexistence windows) stays in platform adapters. |
+| Layer 2 | Local-model adapter interface; initial endpoint adapter for a local inference server using a documented HTTP/JSON contract | Keeps orchestration local (loopback-only) and allows runtime/model replacement | Endpoint compatibility and tool calling vary; do not bind permission decisions to model output. Choose runtime only after hardware benchmark and bilingual evaluation. |
+| Layer 3 | Versioned typed tool contract and out-of-process plugin contract (MCP first candidate) with declared permissions, runtime enforcement, and provider-independent delegation adapters | Separates service-specific behavior from orchestration, isolates faulty plugins, and supports agent-type / model-API-type external AI workers | Dynamic plugin loading expands attack surface. Require declared permission manifests and runtime enforcement; defer external AI delegation until plugin, background task, and budget foundations exist. |
+| Permission enforcement | Deterministic policy service in execution path; classify action and context, then allow/deny/require approval; tool execution cannot bypass it | Satisfies independent enforcement across model, terminal, browser, plugin, platform adapter, and delegated paths | Separate permission gateway/policy/approval from assistant-modifiable code. Tests must prove bypass resistance. |
+| Memory/tasks | SQLite behind repository interfaces for local durable state; `ICredentialStore` platform adapter (Windows Credential Manager/DPAPI on Windows, Keychain on macOS) | Simple local deployment, transactions and restart recovery; user data stored under `LocalApplicationData` with owner-only (`0700`) permissions on macOS/Linux | SQLite is single-writer oriented; multi-process writes need a single owner/queue. Encryption and retention need design, not assumed. |
 | Voice | Pluggable ASR/TTS interfaces; evaluate local bilingual engines first, cloud optional only with explicit data/budget policy | Supports English/Japanese and privacy-conscious routing without coupling core | Japanese quality, latency, interruption and hardware are empirical; ambient listening creates privacy and false-activation risk. |
 | Computer/web execution | Prefer app APIs, browser automation in isolated profile/session, OS accessibility APIs; explicit desktop handoff for unavoidable user-session control | Reduces focus/cursor interference in coexistence mode | No architecture can guarantee unrestricted GUI concurrency or zero resource contention on one physical desktop. |
 | Testing | .NET unit/integration test suite around contracts, policy, routing and persistence; simulated tools and local fake model | Makes the security boundary and retry/idempotency behavior testable without real accounts | End-to-end service/plugin tests need credentials, permissions and a controlled Windows session; these are later gates. |
@@ -106,6 +114,17 @@ Dependency rule: Layer 1 depends on public application contracts; Layer 2 depend
 - Added checks for persistence, correction/deletion, search and parameterized queries.
 - Remaining: semantic relevance, retention and backup policy, encryption strategy, task repository, recurring scheduling, checkpoints, idempotent retry behavior and background task lifecycle.
 
+### Multi-platform & plugin foundation tracker
+
+1. [x] **Documentation update:** Align `docs/IMPLEMENTATION_PLAN.md`, `docs/ARCHITECTURE.md`, and `README.md` with the shared-core + per-OS adapter architecture (Windows first, then macOS, Linux deferred), Avalonia UI, and Issue #2 decisions recorded in `AI_ASSISTANT_SPEC.md`.
+2. [x] **Existing code fixes for macOS/Linux:** Create `SqliteMemoryStore` data directories with owner-only (`0700`) permissions on macOS/Linux; verify target is a regular file before reading in `ReadTextFileTool`.
+3. [x] **Platform interfaces:** Define OS-touching interfaces and capability-availability reporting under `Axis.Core/Contracts/Platform/`.
+4. [x] **Plugin contracts:** Define out-of-process plugin contracts including declared permission manifests in `Axis.Core`.
+5. [x] **Permission isolation:** Separate `ExecutionGateway`, `PermissionPolicy`, `ExternalDataSensitivity`, and permission contracts into `Axis.Security` (`src/Axis.Security/`) outside assistant-modifiable scope *(approved by user)*.
+6. [x] **Platform.Windows & DI registration:** Create `Axis.Platform.Windows` (`net10.0-windows`) and register the active platform adapter in `Axis.Cli` based on OS detection.
+7. [x] **CI:** Run build and tests on both Windows and macOS via `.github/workflows/ci.yml`.
+8. [x] **macOS launch scripts:** Add `run-axis.sh` and `searxng/start.sh` / `searxng/stop.sh`.
+
 ### Stage 4 — Desktop and voice
 
 - Prototype coexistence without focus/cursor theft and dedicated dashboard with explicit control reclaim.
@@ -137,4 +156,4 @@ Acceptance at each stage must be tied to demonstrated behavior. The spec's roadm
 
 ## 7. Decisions intentionally left open
 
-No clarification is needed to establish the architecture or start a platform-neutral core contract. Before selecting or benchmarking a local model, collect hardware details. Before enabling ambient/remote features, agree platform and privacy/authentication policies. Before adding external side-effect integrations, agree their exact scopes and confirmation thresholds. The above .NET 10 path is a proposed implementation choice, not a requirement in the primary specification.
+Multi-platform architecture (shared `Axis.Core` with per-OS adapters: Windows first, then macOS, Linux deferred), C#/.NET 10, Avalonia for the desktop UI, out-of-process plugins with declared permissions, and provider-independent delegation (Codex CLI first, unlimited budget by default) are decided in `AI_ASSISTANT_SPEC.md`. Still open: local model benchmarking and final runtime selection, plugin transport protocol details (MCP proposed), ambient/remote privacy and authentication policies, external side-effect scopes and confirmation thresholds, and memory encryption/retention policies.
