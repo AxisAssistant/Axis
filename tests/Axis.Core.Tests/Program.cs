@@ -26,6 +26,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("memory search treats input as data", MemorySearchIsParameterized),
     ("memory search matches punctuated natural questions", MemorySearchMatchesNaturalQuestion),
     ("memory store creates owner-only data directory on Unix", MemoryStoreCreatesOwnerOnlyDirectoryOnUnix),
+    ("memory store tightens existing data directory permissions on Unix", MemoryStoreTightensExistingDirectoryPermissionsOnUnix),
     ("file tool reads UTF-8 within allowed roots", FileToolReadsAllowedFile),
     ("file tool rejects paths outside allowed roots", FileToolRejectsTraversal),
     ("file tool enforces a size limit", FileToolEnforcesSizeLimit),
@@ -43,6 +44,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("platform capability availability reports OS status cleanly", PlatformCapabilityAvailabilityReportsStatus),
     ("plugins without new permissions install autonomously", PluginInstallAutonomousWhenCovered),
     ("plugins requesting new permissions require approval", PluginInstallRequiresApprovalForNewPermissions),
+    ("plugin grants do not cover different risk categories by enum order", PluginGrantDoesNotCoverDifferentRiskCategory),
     ("plugins requesting prohibited risks are rejected even if granted", PluginInstallRejectsProhibitedRisks),
     ("permission gateway and policy are isolated in Axis.Security", PermissionSystemIsIsolatedInSecurityAssembly),
     ("null platform adapter reports capabilities as not implemented", NullPlatformAdapterReportsNotImplemented)
@@ -235,6 +237,39 @@ static Task MemoryStoreCreatesOwnerOnlyDirectoryOnUnix()
     {
         _ = new SqliteMemoryStore(dbPath);
         True(Directory.Exists(dataDir));
+        if (!OperatingSystem.IsWindows())
+        {
+            const UnixFileMode expected = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+            Equal(expected, File.GetUnixFileMode(dataDir));
+        }
+    }
+    finally
+    {
+        if (Directory.Exists(root))
+            Directory.Delete(root, recursive: true);
+    }
+    return Task.CompletedTask;
+}
+
+static Task MemoryStoreTightensExistingDirectoryPermissionsOnUnix()
+{
+    var root = Path.Combine(Path.GetTempPath(), $"axis-memdir-existing-{Guid.NewGuid():N}");
+    var dataDir = Path.Combine(root, "data");
+    var dbPath = Path.Combine(dataDir, "memory.db");
+    try
+    {
+        Directory.CreateDirectory(dataDir);
+        if (!OperatingSystem.IsWindows())
+        {
+            const UnixFileMode permissive =
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
+            File.SetUnixFileMode(dataDir, permissive);
+            Equal(permissive, File.GetUnixFileMode(dataDir));
+        }
+
+        _ = new SqliteMemoryStore(dbPath);
         if (!OperatingSystem.IsWindows())
         {
             const UnixFileMode expected = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
@@ -530,7 +565,7 @@ static Task PluginInstallAutonomousWhenCovered()
     ]);
     var grants = new[]
     {
-        new PluginPermissionGrant("files:read", ToolRisk.ReversibleWrite, Target: "notes"),
+        new PluginPermissionGrant("files:read", ToolRisk.ReadOnly, Target: "notes"),
         new PluginPermissionGrant("web:search", ToolRisk.ReadOnly)
     };
 
@@ -538,6 +573,24 @@ static Task PluginInstallAutonomousWhenCovered()
     True(!decision.IsProhibited);
     True(!decision.RequiresUserApproval);
     Equal(0, decision.UncoveredPermissions.Count);
+    return Task.CompletedTask;
+}
+
+static Task PluginGrantDoesNotCoverDifferentRiskCategory()
+{
+    var manifest = SamplePluginManifest([
+        new PluginPermission("account:manage", ToolRisk.PermanentDeletion)
+    ]);
+    var grants = new[]
+    {
+        new PluginPermissionGrant("account:manage", ToolRisk.FinancialTransaction)
+    };
+
+    var decision = PluginPermissionEvaluator.EvaluateInstallation(manifest, grants);
+    True(!decision.IsProhibited);
+    True(decision.RequiresUserApproval);
+    Equal(1, decision.UncoveredPermissions.Count);
+    Equal(ToolRisk.PermanentDeletion, decision.UncoveredPermissions[0].Risk);
     return Task.CompletedTask;
 }
 
@@ -618,7 +671,7 @@ static PluginManifest SamplePluginManifest(IReadOnlyList<PluginPermission> permi
     Tools: [Definition(ToolRisk.ReadOnly)],
     Protocol: "mcp");
 
-static string NewDatabasePath() => Path.Combine(Path.GetTempPath(), $"axis-memory-{Guid.NewGuid():N}.db");
+static string NewDatabasePath() => Path.Combine(Path.GetTempPath(), $"axis-memory-{Guid.NewGuid():N}", "memory.db");
 static string NewDirectory()
 {
     var path = Path.Combine(Path.GetTempPath(), $"axis-file-{Guid.NewGuid():N}");
@@ -628,9 +681,9 @@ static string NewDirectory()
 
 static void RemoveDatabase(string path)
 {
-    foreach (var suffix in new[] { string.Empty, "-wal", "-shm" })
-        if (File.Exists(path + suffix))
-            File.Delete(path + suffix);
+    var directory = Path.GetDirectoryName(path);
+    if (directory is not null && Directory.Exists(directory))
+        Directory.Delete(directory, recursive: true);
 }
 
 static ExecutionGateway Gateway(ITool tool, IUserApproval approval) => new(

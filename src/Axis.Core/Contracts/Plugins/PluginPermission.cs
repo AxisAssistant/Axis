@@ -8,16 +8,14 @@ public sealed record PluginPermission(
 
 public sealed record PluginPermissionGrant(
     string Scope,
-    ToolRisk MaxRisk,
+    ToolRisk Risk,
     string? Target = null)
 {
     public bool Covers(PluginPermission required)
     {
-        if (PluginPermissionEvaluator.IsProhibitedRisk(required.Risk))
+        if (!PluginPermissionEvaluator.IsRiskCompatible(Risk, required.Risk))
             return false;
         if (!string.Equals(Scope, required.Scope, StringComparison.OrdinalIgnoreCase))
-            return false;
-        if (required.Risk > MaxRisk)
             return false;
         if (Target is null)
             return true;
@@ -42,6 +40,17 @@ public static class PluginPermissionEvaluator
     public static bool IsProhibitedRisk(ToolRisk risk) =>
         risk is ToolRisk.SelfPermissionEscalation or ToolRisk.PermissionSystemChange or ToolRisk.Unknown ||
         !Enum.IsDefined(risk);
+
+    /// <summary>
+    /// Compares risk categories explicitly rather than by enum ordinal.
+    /// Distinct risk categories never implicitly cover one another.
+    /// </summary>
+    public static bool IsRiskCompatible(ToolRisk granted, ToolRisk required)
+    {
+        if (IsProhibitedRisk(granted) || IsProhibitedRisk(required))
+            return false;
+        return granted == required;
+    }
 
     public static PluginInstallDecision EvaluateInstallation(
         PluginManifest manifest,

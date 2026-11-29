@@ -139,9 +139,17 @@ public sealed class SqliteMemoryStore : IMemoryStore
     private static void EnsureDirectory(string directory)
     {
         if (OperatingSystem.IsWindows())
+        {
             Directory.CreateDirectory(directory);
-        else
-            Directory.CreateDirectory(directory, OwnerOnlyDirectoryMode);
+            return;
+        }
+
+        Directory.CreateDirectory(directory, OwnerOnlyDirectoryMode);
+        File.SetUnixFileMode(directory, OwnerOnlyDirectoryMode);
+        var actualMode = File.GetUnixFileMode(directory);
+        if (actualMode != OwnerOnlyDirectoryMode)
+            throw new UnauthorizedAccessException(
+                $"Memory data directory '{directory}' could not be restricted to owner-only permissions (0700).");
     }
 
     private SqliteConnection Open()
