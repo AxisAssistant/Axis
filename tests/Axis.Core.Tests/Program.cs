@@ -23,6 +23,9 @@ var tests = new (string Name, Func<Task> Run)[]
     ("orchestrator routes tool calls through execution gateway", OrchestratorUsesGateway),
     ("terminal tool failures return without model-generated fallback", TerminalToolFailureStopsTurn),
     ("local HTTP adapter parses calls and preserves protocol IDs", LocalModelAdapterRoundTripsToolCalls),
+    ("local model adapter bounds output and disables thinking by default", LocalModelAdapterBoundsGeneration),
+    ("local model adapter reports truncated or empty replies", LocalModelAdapterRejectsIncompleteReplies),
+    ("local model adapter retries without an unsupported reasoning hint", LocalModelAdapterRetriesUnsupportedReasoning),
     ("memories persist and remain editable/deletable", MemoryPersistenceAndControls),
     ("memory search treats input as data", MemorySearchIsParameterized),
     ("memory search matches punctuated natural questions", MemorySearchMatchesNaturalQuestion),
@@ -37,7 +40,10 @@ var tests = new (string Name, Func<Task> Run)[]
     ("SearXNG adapter sends a bounded JSON query and parses results", SearXngSearchParsesResults),
     ("SearXNG news search requests news from the last day", SearXngNewsSearchFiltersRecentNews),
     ("SearXNG news snippets are bounded for the local context window", SearXngNewsSearchBoundsSnippets),
+    ("SearXNG news results preserve publication dates", SearXngNewsSearchPreservesPublicationDate),
+    ("news date filtering keeps future dates with unknown time zones", NewsDateFilterHandlesUnknownTimeZones),
     ("SearXNG retries an empty news search with a concise query", SearXngNewsSearchRetriesConciseQuery),
+    ("SearXNG Japanese fallback stays in Japanese", SearXngJapaneseNewsFallbackStaysJapanese),
     ("Open-Meteo provider geocodes a place and parses the selected local day", OpenMeteoWeatherProviderReadsForecast),
     ("SearXNG endpoint is restricted to loopback", SearXngEndpointRequiresLoopback),
     ("SearXNG HTTP failures are surfaced", SearXngHttpFailuresAreSurfaced),
@@ -173,6 +179,64 @@ static async Task LocalModelAdapterRoundTripsToolCalls()
     using var request = JsonDocument.Parse(handler.RequestBody!);
     Equal("call-1", request.RootElement.GetProperty("messages")[1].GetProperty("tool_calls")[0].GetProperty("id").GetString());
     Equal("call-1", request.RootElement.GetProperty("messages")[2].GetProperty("tool_call_id").GetString());
+}
+
+static async Task LocalModelAdapterBoundsGeneration()
+{
+    var handler = new StubHttpHandler("""{"choices":[{"message":{"content":"Done.","tool_calls":[]}}]}""");
+    using var client = new HttpClient(handler);
+    var model = new OpenAiCompatibleLocalModel(client, new Uri("http://127.0.0.1:11434/v1/chat/completions"), "local-test");
+    await model.GenerateAsync(new([new("user", "Reply briefly")], [], MaxOutputTokens: 256), default);
+    using var request = JsonDocument.Parse(handler.RequestBody!);
+    True(!request.RootElement.TryGetProperty("reasoning_effort", out _));
+    Equal(256, request.RootElement.GetProperty("max_tokens").GetInt32());
+    await model.GenerateAsync(new([new("user", "Reason carefully")], [], ReasoningEffort: "high", MaxOutputTokens: 8192), default);
+    using var expandedRequest = JsonDocument.Parse(handler.RequestBody!);
+    Equal("high", expandedRequest.RootElement.GetProperty("reasoning_effort").GetString());
+    Equal(8192, expandedRequest.RootElement.GetProperty("max_tokens").GetInt32());
+}
+
+static async Task LocalModelAdapterRejectsIncompleteReplies()
+{
+    foreach (var response in new[]
+    {
+        """{"choices":[{"finish_reason":"length","message":{"content":"partial","tool_calls":[]}}]}""",
+        """{"choices":[{"finish_reason":"stop","message":{"content":"","tool_calls":[]}}]}"""
+    })
+    {
+        using var client = new HttpClient(new StubHttpHandler(response));
+        var model = new OpenAiCompatibleLocalModel(client, new Uri("http://127.0.0.1:11434/v1/chat/completions"), "local-test");
+        try
+        {
+            await model.GenerateAsync(new([new("user", "Test")], [], MaxOutputTokens: 128), default);
+            throw new InvalidOperationException("Expected an incomplete model reply to be rejected.");
+        }
+        catch (ModelProtocolException)
+        {
+        }
+    }
+
+    var afterTool = new StubHttpHandler("""{"choices":[{"finish_reason":"length","message":{"content":"","tool_calls":[]}}]}""");
+    using var afterToolClient = new HttpClient(afterTool);
+    var afterToolModel = new OpenAiCompatibleLocalModel(afterToolClient,
+        new Uri("http://127.0.0.1:11434/v1/chat/completions"), "local-test");
+    var incompleteSummary = await afterToolModel.GenerateAsync(new(
+        [new("user", "Get the forecast"), new("tool", "forecast data", "weather_forecast", "call-1")], [], MaxOutputTokens: 128), default);
+    Equal(string.Empty, incompleteSummary.Content);
+}
+
+static async Task LocalModelAdapterRetriesUnsupportedReasoning()
+{
+    var handler = new BadRequestThenSuccessHandler();
+    using var client = new HttpClient(handler);
+    var model = new OpenAiCompatibleLocalModel(client, new Uri("http://127.0.0.1:11434/v1/chat/completions"), "local-test");
+    var result = await model.GenerateAsync(new([new("user", "Answer")], [], ReasoningEffort: "high"), default);
+    Equal("Done.", result.Content);
+    Equal(2, handler.RequestBodies.Count);
+    using var firstRequest = JsonDocument.Parse(handler.RequestBodies[0]);
+    using var retryRequest = JsonDocument.Parse(handler.RequestBodies[1]);
+    Equal("high", firstRequest.RootElement.GetProperty("reasoning_effort").GetString());
+    True(!retryRequest.RootElement.TryGetProperty("reasoning_effort", out _));
 }
 
 static Task MemoryPersistenceAndControls()
@@ -462,6 +526,39 @@ static async Task SearXngNewsSearchBoundsSnippets()
     Equal(350, results[0].Description.Length);
 }
 
+static async Task SearXngNewsSearchPreservesPublicationDate()
+{
+    const string response = """
+        {"results":[{"title":"Dated headline","url":"https://example.com/news","content":"Snippet","publishedDate":"2026-11-30T12:00:00+09:00"}]}
+        """;
+    var handler = new StubHttpHandler(response);
+    using var client = new HttpClient(handler);
+    var results = await new SearXngWebSearchProvider(client).SearchNewsAsync("Japan news", 2, default);
+    Equal(1, results.Count);
+    Equal(new DateTimeOffset(2026, 11, 30, 12, 0, 0, TimeSpan.FromHours(9)), results[0].PublishedAt);
+    True(results[0].HasExplicitPublicationTimeZone);
+
+    const string unspecifiedOffsetResponse = """
+        {"results":[{"title":"UTC headline","url":"https://example.com/utc-news","content":"Snippet","publishedDate":"2026-11-30T03:00:00"}]}
+        """;
+    var utcHandler = new StubHttpHandler(unspecifiedOffsetResponse);
+    using var utcClient = new HttpClient(utcHandler);
+    var utcResults = await new SearXngWebSearchProvider(utcClient).SearchNewsAsync("Japan news", 2, default);
+    Equal(DateTimeOffset.UtcNow.Offset, utcResults[0].PublishedAt!.Value.Offset);
+    Equal(new DateTimeOffset(2026, 11, 30, 3, 0, 0, TimeSpan.Zero), utcResults[0].PublishedAt);
+    True(!utcResults[0].HasExplicitPublicationTimeZone);
+}
+
+static Task NewsDateFilterHandlesUnknownTimeZones()
+{
+    var now = new DateTimeOffset(2026, 11, 30, 12, 0, 0, TimeSpan.Zero);
+    True(!NewsPublicationDatePolicy.IsOutsideLast24Hours(now, now.AddHours(2), hasExplicitTimeZone: false));
+    True(NewsPublicationDatePolicy.IsOutsideLast24Hours(now, now.AddHours(2), hasExplicitTimeZone: true));
+    True(NewsPublicationDatePolicy.IsOutsideLast24Hours(now, now.AddHours(-25), hasExplicitTimeZone: false));
+    True(!NewsPublicationDatePolicy.IsOutsideLast24Hours(now, now.AddHours(-23), hasExplicitTimeZone: true));
+    return Task.CompletedTask;
+}
+
 static async Task SearXngNewsSearchRetriesConciseQuery()
 {
     var handler = new EmptyThenResultHttpHandler();
@@ -471,6 +568,18 @@ static async Task SearXngNewsSearchRetriesConciseQuery()
     Equal(1, results.Count);
     Equal(2, handler.RequestUris.Count);
     True(Uri.UnescapeDataString(handler.RequestUris[1].Query).Contains("q=Japan news today", StringComparison.Ordinal));
+}
+
+static async Task SearXngJapaneseNewsFallbackStaysJapanese()
+{
+    var handler = new EmptyThenResultHttpHandler();
+    using var client = new HttpClient(handler);
+    var results = await new SearXngWebSearchProvider(client).SearchNewsAsync("日本 ニュース 今日", 5, default);
+    Equal(1, results.Count);
+    Equal(2, handler.RequestUris.Count);
+    var fallbackQuery = Uri.UnescapeDataString(handler.RequestUris[1].Query);
+    True(fallbackQuery.Contains("q=日本 ニュース", StringComparison.Ordinal));
+    True(!fallbackQuery.Contains(" news", StringComparison.OrdinalIgnoreCase));
 }
 
 static async Task OpenMeteoWeatherProviderReadsForecast()
@@ -879,6 +988,25 @@ sealed class EmptyThenResultHttpHandler : HttpMessageHandler
         {
             Content = new StringContent(response, System.Text.Encoding.UTF8, "application/json")
         });
+    }
+}
+
+sealed class BadRequestThenSuccessHandler : HttpMessageHandler
+{
+    public List<string> RequestBodies { get; } = [];
+
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        RequestBodies.Add(request.Content is null ? string.Empty : await request.Content.ReadAsStringAsync(cancellationToken));
+        return RequestBodies.Count == 1
+            ? new HttpResponseMessage(System.Net.HttpStatusCode.BadRequest)
+            {
+                Content = new StringContent("{\"error\":\"reasoning_effort is unsupported\"}", System.Text.Encoding.UTF8, "application/json")
+            }
+            : new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"Done.\",\"tool_calls\":[]}}]}", System.Text.Encoding.UTF8, "application/json")
+            };
     }
 }
 

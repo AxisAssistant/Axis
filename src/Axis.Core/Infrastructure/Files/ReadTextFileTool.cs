@@ -26,7 +26,7 @@ public sealed class ReadTextFileTool : ITool
 
         Definition = new ToolDefinition(
             "read_text_file",
-            "Read a UTF-8 text file under a configured root. Relative paths use the first configured root.",
+            "Read a UTF-8 text file under a configured root. Relative paths use the first configured root. When the user asks about a named file, README, or repository documentation, call this tool with that relative path before answering; do not ask which project when the current working directory is the repository root.",
             new ToolInputSchema(
                 new Dictionary<string, ToolValueType> { ["path"] = ToolValueType.String },
                 new HashSet<string>(["path"], StringComparer.Ordinal)),

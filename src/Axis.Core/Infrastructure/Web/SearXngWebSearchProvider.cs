@@ -1,4 +1,5 @@
 using System.Net.Http.Headers;
+using System.Globalization;
 using System.Text.Json;
 using Axis.Core.Contracts;
 
@@ -15,7 +16,8 @@ public sealed class SearXngWebSearchProvider : IWebSearchProvider, INewsSearchPr
         "a", "about", "are", "biggest", "breaking", "current", "day", "for", "happened", "happening",
         "headline", "headlines", "in", "is", "january", "february", "march", "april", "may", "june", "july",
         "august", "september", "october", "november", "december", "latest", "major", "news", "of", "on",
-        "recent", "story", "stories", "the", "this", "today", "top", "what", "were", "yesterday"
+        "recent", "story", "stories", "the", "this", "today", "top", "what", "were", "yesterday",
+        "ニュース", "今日", "今日の", "最新", "速報", "出来事", "ニュースは", "ニュースを", "教えて"
     };
     public static Uri DefaultEndpoint { get; } = new("http://127.0.0.1:8888/");
 
@@ -62,13 +64,24 @@ public sealed class SearXngWebSearchProvider : IWebSearchProvider, INewsSearchPr
             .ToArray();
         var fallback = string.Join(' ', subject);
         if (fallback.Length == 0)
-            return "news today";
-        if (!fallback.Contains("news", StringComparison.OrdinalIgnoreCase))
-            fallback += " news";
-        if (!fallback.Contains("today", StringComparison.OrdinalIgnoreCase))
-            fallback += " today";
+            return ContainsJapanese(query) ? "ニュース" : "news today";
+        if (ContainsJapanese(query))
+        {
+            if (!fallback.Contains("ニュース", StringComparison.Ordinal))
+                fallback += " ニュース";
+        }
+        else
+        {
+            if (!fallback.Contains("news", StringComparison.OrdinalIgnoreCase))
+                fallback += " news";
+            if (!fallback.Contains("today", StringComparison.OrdinalIgnoreCase))
+                fallback += " today";
+        }
         return fallback;
     }
+
+    private static bool ContainsJapanese(string text) => text.Any(character =>
+        character is >= '\u3040' and <= '\u30ff' or >= '\u3400' and <= '\u9fff');
 
     private async Task<IReadOnlyList<WebSearchResult>> SearchCoreAsync(
         string query, int resultCount, bool newsOnly, CancellationToken cancellationToken)
@@ -108,12 +121,14 @@ public sealed class SearXngWebSearchProvider : IWebSearchProvider, INewsSearchPr
             var title = GetString(item, "title");
             var description = GetString(item, "content");
             var urlText = GetString(item, "url");
+            var publishedAt = GetDateTimeOffset(item, "publishedDate", out var hasExplicitPublicationTimeZone);
             if (title is null || urlText is null || !Uri.TryCreate(urlText, UriKind.Absolute, out var resultUri) ||
                 resultUri.Scheme is not ("https" or "http") || !string.IsNullOrEmpty(resultUri.UserInfo))
                 continue;
             var descriptionLimit = newsOnly ? 350 : 1_200;
             output.Add(new(title[..Math.Min(title.Length, 300)], resultUri.AbsoluteUri,
-                description is null ? string.Empty : description[..Math.Min(description.Length, descriptionLimit)]));
+                description is null ? string.Empty : description[..Math.Min(description.Length, descriptionLimit)],
+                publishedAt, hasExplicitPublicationTimeZone));
         }
         return output;
     }
@@ -133,4 +148,21 @@ public sealed class SearXngWebSearchProvider : IWebSearchProvider, INewsSearchPr
         item.ValueKind == JsonValueKind.Object && item.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
             ? value.GetString()
             : null;
+
+    private static DateTimeOffset? GetDateTimeOffset(JsonElement item, string name, out bool hasExplicitTimeZone)
+    {
+        hasExplicitTimeZone = false;
+        if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty(name, out var value) ||
+            value.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(value.GetString()))
+            return null;
+
+        var text = value.GetString()!;
+        var timeStart = text.IndexOfAny(['T', 't', ' ']);
+        hasExplicitTimeZone = text.EndsWith('Z') || text.EndsWith('z') ||
+            (timeStart >= 0 && text.IndexOfAny(['+', '-'], timeStart) >= 0);
+        return DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture,
+            DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var parsed)
+            ? parsed
+            : null;
+    }
 }

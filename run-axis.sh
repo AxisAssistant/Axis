@@ -36,6 +36,13 @@ fi
 export AXIS_MODEL_ENDPOINT="$MODEL_ENDPOINT"
 export AXIS_MODEL_NAME="$MODEL_NAME"
 export AXIS_SEARXNG_ENDPOINT="http://127.0.0.1:8888/"
+case "${AXIS_MODEL_THINKING:-false}" in
+  true|TRUE|True) THINKING_ENABLED=true ;;
+  *) THINKING_ENABLED=false ;;
+esac
+if [[ -z "${AXIS_MODEL_REASONING_EFFORT:-}" && "$THINKING_ENABLED" == "false" ]]; then
+  export AXIS_MODEL_REASONING_EFFORT="none"
+fi
 
 AUTHORITY="$(printf '%s' "$MODEL_ENDPOINT" | sed -E 's#^(https?://[^/]+).*#\1#')"
 TAGS_URI="${AUTHORITY}/api/tags"
