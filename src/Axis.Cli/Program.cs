@@ -55,21 +55,22 @@ var dataDirectory = Environment.GetEnvironmentVariable("AXIS_DATA_DIR");
 if (string.IsNullOrWhiteSpace(dataDirectory))
     dataDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Axis", "data");
 var memory = new SqliteMemoryStore(Path.Combine(dataDirectory, "memory.db"));
-Uri searchEndpoint;
-try
-{
-    searchEndpoint = SearXngWebSearchProvider.ParseEndpoint(Environment.GetEnvironmentVariable("AXIS_SEARXNG_ENDPOINT"));
-}
-catch (ArgumentException exception)
-{
-    Console.Error.WriteLine($"Invalid local SearXNG endpoint: {exception.Message}");
-    return 2;
-}
-using var searchHttpClient = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false });
+var searchEnabled = SearchToolRegistration.IsEnabled(
+    Environment.GetEnvironmentVariable("AXIS_SEARCH_ENABLED"),
+    Environment.GetEnvironmentVariable("AXIS_SEARXNG_ENDPOINT"));
 var tools = new List<ITool> { new ReadTextFileTool(fileRoots) };
-var searchProvider = new SearXngWebSearchProvider(searchHttpClient, searchEndpoint);
-tools.Add(new WebSearchTool(searchProvider));
-tools.Add(new NewsSearchTool(searchProvider));
+if (searchEnabled)
+{
+    try
+    {
+        SearchToolRegistration.CreateTools("true", Environment.GetEnvironmentVariable("AXIS_SEARXNG_ENDPOINT"), tools);
+    }
+    catch (ArgumentException exception)
+    {
+        Console.Error.WriteLine($"Invalid local SearXNG endpoint: {exception.Message}");
+        return 2;
+    }
+}
 using var weatherHttpClient = new HttpClient();
 tools.Add(new WeatherForecastTool(new OpenMeteoWeatherProvider(weatherHttpClient)));
 var gateway = new ExecutionGateway(
@@ -92,7 +93,9 @@ Console.CancelKeyPress += (_, eventArgs) =>
 };
 
 Console.WriteLine($"Axis text session — local model '{modelName}', platform '{platform.PlatformName}'. Commands: /remember, /memories, /edit, /forget, /clear, /exit.");
-Console.WriteLine($"Local SearXNG web search enabled at {searchEndpoint}. Queries may be forwarded to configured upstream search engines.");
+Console.WriteLine(searchEnabled
+    ? "Local SearXNG search is enabled. Queries may be forwarded to its configured upstream search engines."
+    : "Web search is disabled. Set AXIS_SEARCH_ENABLED=true to enable the configured local search provider.");
 while (true)
 {
     Console.Write("you > ");
@@ -177,7 +180,7 @@ while (true)
         };
         var japanTimeZone = TimeZoneInfo.FindSystemTimeZoneById("Tokyo Standard Time");
         var nowInJapan = TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, japanTimeZone);
-        inputMessages.Add(new("system", $"Current date and time in Japan: {nowInJapan:yyyy-MM-dd HH:mm} JST. Be concise and follow requested length. Do not expose reasoning; return only the answer. For questions about news, headlines, current events, or latest developments, you MUST call news_search before answering. news_search asks SearXNG to prioritize the last 24 hours, but source dates may be absent or unreliable. For Japan news, search both concise English and Japanese queries (for example, 'Japan news today' and '日本 ニュース 今日') to broaden coverage. Use only facts explicitly present in returned article titles and snippets; never infer details or add background from memory. Link every headline directly to its returned URL. Do not claim a result is recent unless its source provides a publication date. If results do not establish one biggest story, say so and list a few results. Do not present older stories or general news-site homepages as today's headlines. Weather requests are not news: for any weather, forecast, temperature, rain or snow question, you MUST call weather_forecast and MUST NOT use web_search or news_search. Set days_ahead=1 for tomorrow and use the requested location."));
+        inputMessages.Add(new("system", $"Current date and time in Japan: {nowInJapan:yyyy-MM-dd HH:mm} JST. Be concise and follow requested length. Do not expose reasoning; return only the answer. {(searchEnabled ? "For questions about news, headlines, current events, or latest developments, you MUST call news_search before answering. news_search asks the configured provider to prioritize the last 24 hours, but source dates may be absent or unreliable. For Japan news, search both concise English and Japanese queries (for example, 'Japan news today' and '日本 ニュース 今日') to broaden coverage. Use only facts explicitly present in returned article titles and snippets; never infer details or add background from memory. Link every headline directly to its returned URL. Do not claim a result is recent unless its source provides a publication date. If results do not establish one biggest story, say so and list a few results. Do not present older stories or general news-site homepages as today's headlines." : "Web search is unavailable in this session; do not claim to have checked current news or live web sources." )} Weather requests are not news: for any weather, forecast, temperature, rain or snow question, you MUST call weather_forecast and MUST NOT use web_search or news_search. Set days_ahead=1 for tomorrow and use the requested location."));
         if (recalled.Count > 0)
         {
             Console.WriteLine($"[Using {recalled.Count} saved memory note(s).]");

@@ -80,6 +80,12 @@ Layer 3: Tool host (plugin adapters, web, computer, files, terminal, delegates)
 
 Dependency rule: Layer 1 depends on public application contracts; Layer 2 depends on abstractions for models, memory and tools; Layer 3 implements tool/model adapters. Shared infrastructure exposes interfaces and policy but does not call upward into UI. The deterministic policy gate is invoked by the execution host immediately before side effects, regardless of which model or channel requested them.
 
+### Issue #8 — First-release installation
+
+- Scope: Windows and macOS user-selected scripts; Linux deferred. The scripts ask before installing .NET/Ollama or downloading the default `qwen3.5:4b` model.
+- Search is optional and disabled by default. The user opts in and confirms before Docker/SearXNG setup; CLI tool registration is conditional. SearXNG remains loopback-only and may forward queries to upstream engines.
+- Alternative search providers remain an extension point through the existing `IWebSearchProvider`/`INewsSearchProvider` contracts; no external provider is silently selected. macOS execution still requires validation on a physical macOS environment.
+
 ## 5. Incremental delivery plan
 
 ### Stage 0 — Environment and foundation (partly complete)

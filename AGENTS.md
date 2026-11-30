@@ -111,7 +111,7 @@ dotnet run --project tests/Axis.Core.Tests
 6. **macOS 用の実装**：Windows 用が揃ってから `Axis.Platform.MacOS` を作る。
 
 ### 着手前に人への確認が必要なもの
-- **Issue #8（簡単インストール）**：インストーラーかスクリプトか、Docker（SearXNG）を含めるか、対象 OS をどこまでにするかが未定。決まるまで実装しない。
+- **解決済み：Issue #8（簡単インストール）**：初版は Windows/macOS の OS 別スクリプト、Linux は対象外。Ollama・既定モデルと任意の Docker/SearXNG は、導入やダウンロードを始める前にそれぞれユーザーへ確認する。検索なしでも Axis を起動可能にする。
 
 ## 迷ったとき
 
