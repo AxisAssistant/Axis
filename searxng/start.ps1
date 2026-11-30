@@ -19,7 +19,13 @@ if (($env:PATH -split ';') -notcontains $dockerDirectory) {
     $env:PATH = "$dockerDirectory;$env:PATH"
 }
 
-& $docker info *> $null
+$previousErrorActionPreference = $ErrorActionPreference
+try {
+    $ErrorActionPreference = "Continue"
+    & $docker info 2>$null
+} finally {
+    $ErrorActionPreference = $previousErrorActionPreference
+}
 if ($LASTEXITCODE -ne 0) {
     throw "Docker Desktop is installed, but its engine is not running. Start Docker Desktop and retry."
 }
@@ -44,18 +50,23 @@ try {
 }
 
 $searxReady = $false
+$lastHealthError = $null
 for ($attempt = 0; $attempt -lt 30; $attempt++) {
     try {
         $health = Invoke-WebRequest -Uri "http://127.0.0.1:8888/" -Method Get -TimeoutSec 3 -UseBasicParsing
         if ($health.StatusCode -eq 200) { $searxReady = $true; break }
-    } catch { }
+    } catch {
+        $lastHealthError = $_.Exception.Message
+    }
     Start-Sleep -Seconds 2
 }
 if (-not $searxReady) {
     Write-Host "Local SearXNG did not become ready. Container logs follow:" -ForegroundColor Red
     Push-Location $searxDirectory
     try { & $docker compose logs --tail 40 searxng } finally { Pop-Location }
-    throw "Local SearXNG did not become ready at http://127.0.0.1:8888/."
+    $failureMessage = "Local SearXNG did not become ready at http://127.0.0.1:8888/."
+    if ($lastHealthError) { $failureMessage += " Last health check error: $lastHealthError" }
+    throw $failureMessage
 }
 
 Write-Host "Local SearXNG is ready at http://127.0.0.1:8888/"
