@@ -23,9 +23,12 @@ var tests = new (string Name, Func<Task> Run)[]
     ("orchestrator routes tool calls through execution gateway", OrchestratorUsesGateway),
     ("terminal tool failures return without model-generated fallback", TerminalToolFailureStopsTurn),
     ("local HTTP adapter parses calls and preserves protocol IDs", LocalModelAdapterRoundTripsToolCalls),
-    ("local model adapter bounds output and disables thinking by default", LocalModelAdapterBoundsGeneration),
+    ("local model adapter bounds output and omits reasoning effort unless configured", LocalModelAdapterBoundsGeneration),
     ("local model adapter reports truncated or empty replies", LocalModelAdapterRejectsIncompleteReplies),
     ("local model adapter retries without an unsupported reasoning hint", LocalModelAdapterRetriesUnsupportedReasoning),
+    ("local model adapter does not retry unrelated client errors", LocalModelAdapterDoesNotRetryUnrelatedErrors),
+    ("local model adapter only tolerates incomplete summaries for current-turn tool results", LocalModelAdapterScopesToolResultsToCurrentTurn),
+    ("orchestrator reports truncated summaries", OrchestratorReportsTruncatedSummaries),
     ("memories persist and remain editable/deletable", MemoryPersistenceAndControls),
     ("memory search treats input as data", MemorySearchIsParameterized),
     ("memory search matches punctuated natural questions", MemorySearchMatchesNaturalQuestion),
@@ -46,6 +49,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("model reasoning effort setting is normalized", ModelReasoningEffortIsNormalized),
     ("SearXNG retries an empty news search with a concise query", SearXngNewsSearchRetriesConciseQuery),
     ("SearXNG Japanese fallback stays in Japanese", SearXngJapaneseNewsFallbackStaysJapanese),
+    ("SearXNG fallback handles natural Japanese and non-Japanese CJK queries", SearXngNewsFallbackHandlesNaturalQueries),
     ("Open-Meteo provider geocodes a place and parses the selected local day", OpenMeteoWeatherProviderReadsForecast),
     ("SearXNG endpoint is restricted to loopback", SearXngEndpointRequiresLoopback),
     ("SearXNG HTTP failures are surfaced", SearXngHttpFailuresAreSurfaced),
@@ -226,20 +230,136 @@ static async Task LocalModelAdapterRejectsIncompleteReplies()
     var incompleteSummary = await afterToolModel.GenerateAsync(new(
         [new("user", "Get the forecast"), new("tool", "forecast data", "weather_forecast", "call-1")], [], MaxOutputTokens: 128), default);
     Equal(string.Empty, incompleteSummary.Content);
+    True(incompleteSummary.IsTruncated);
+
+    var partialAfterTool = new StubHttpHandler("""{"choices":[{"finish_reason":"length","message":{"content":"The README describes","tool_calls":[]}}]}""");
+    using var partialClient = new HttpClient(partialAfterTool);
+    var partialModel = new OpenAiCompatibleLocalModel(partialClient,
+        new Uri("http://127.0.0.1:11434/v1/chat/completions"), "local-test");
+    var partialSummary = await partialModel.GenerateAsync(new(
+        [new("user", "Summarize README"), new("tool", "file text", "read_text_file", "call-1")], [], MaxOutputTokens: 128), default);
+    Equal("The README describes", partialSummary.Content);
+    True(partialSummary.IsTruncated);
 }
 
 static async Task LocalModelAdapterRetriesUnsupportedReasoning()
 {
-    var handler = new BadRequestThenSuccessHandler();
+    foreach (var status in new[] { System.Net.HttpStatusCode.BadRequest, System.Net.HttpStatusCode.UnprocessableEntity })
+    {
+        var handler = new BadRequestThenSuccessHandler(status, "{\"error\":\"reasoning_effort is unsupported\"}");
+        using var client = new HttpClient(handler);
+        var warnings = new List<string>();
+        var model = new OpenAiCompatibleLocalModel(client, new Uri("http://127.0.0.1:11434/v1/chat/completions"), "local-test",
+            onWarning: warnings.Add);
+        var result = await model.GenerateAsync(new([new("user", "Answer")], [], ReasoningEffort: "high"), default);
+        Equal("Done.", result.Content);
+        Equal(2, handler.RequestBodies.Count);
+        using var firstRequest = JsonDocument.Parse(handler.RequestBodies[0]);
+        using var retryRequest = JsonDocument.Parse(handler.RequestBodies[1]);
+        Equal("high", firstRequest.RootElement.GetProperty("reasoning_effort").GetString());
+        True(!retryRequest.RootElement.TryGetProperty("reasoning_effort", out _));
+        Equal(1, warnings.Count);
+
+        // The rejection is remembered: later turns send one request without the field and do not warn again.
+        await model.GenerateAsync(new([new("user", "Again")], [], ReasoningEffort: "high"), default);
+        Equal(3, handler.RequestBodies.Count);
+        using var laterRequest = JsonDocument.Parse(handler.RequestBodies[2]);
+        True(!laterRequest.RootElement.TryGetProperty("reasoning_effort", out _));
+        Equal(1, warnings.Count);
+    }
+}
+
+static async Task LocalModelAdapterDoesNotRetryUnrelatedErrors()
+{
+    var handler = new BadRequestThenSuccessHandler(System.Net.HttpStatusCode.BadRequest,
+        "{\"error\":\"prompt exceeds the context length\"}");
     using var client = new HttpClient(handler);
-    var model = new OpenAiCompatibleLocalModel(client, new Uri("http://127.0.0.1:11434/v1/chat/completions"), "local-test");
-    var result = await model.GenerateAsync(new([new("user", "Answer")], [], ReasoningEffort: "high"), default);
-    Equal("Done.", result.Content);
-    Equal(2, handler.RequestBodies.Count);
-    using var firstRequest = JsonDocument.Parse(handler.RequestBodies[0]);
-    using var retryRequest = JsonDocument.Parse(handler.RequestBodies[1]);
-    Equal("high", firstRequest.RootElement.GetProperty("reasoning_effort").GetString());
-    True(!retryRequest.RootElement.TryGetProperty("reasoning_effort", out _));
+    var warnings = new List<string>();
+    var model = new OpenAiCompatibleLocalModel(client, new Uri("http://127.0.0.1:11434/v1/chat/completions"), "local-test",
+        onWarning: warnings.Add);
+    try
+    {
+        await model.GenerateAsync(new([new("user", "Answer")], [], ReasoningEffort: "none"), default);
+        throw new InvalidOperationException("Expected the unrelated client error to be reported.");
+    }
+    catch (ModelProtocolException exception)
+    {
+        True(exception.Message.Contains("context length", StringComparison.Ordinal));
+    }
+    Equal(1, handler.RequestBodies.Count);
+    Equal(0, warnings.Count);
+
+    // The error body may echo a model name containing "thinking"; that alone must not trigger a retry.
+    var modelNameHandler = new BadRequestThenSuccessHandler(System.Net.HttpStatusCode.BadRequest,
+        "{\"error\":\"qwen-thinking:4b does not support tools\"}");
+    using var modelNameClient = new HttpClient(modelNameHandler);
+    var modelNameModel = new OpenAiCompatibleLocalModel(modelNameClient,
+        new Uri("http://127.0.0.1:11434/v1/chat/completions"), "qwen-thinking:4b", onWarning: warnings.Add);
+    try
+    {
+        await modelNameModel.GenerateAsync(new([new("user", "Answer")], [], ReasoningEffort: "none"), default);
+        throw new InvalidOperationException("Expected the tool-support error to be reported.");
+    }
+    catch (ModelProtocolException)
+    {
+    }
+    Equal(1, modelNameHandler.RequestBodies.Count);
+    Equal(0, warnings.Count);
+
+    // Ollama's wording for models without thinking support is recognized.
+    var ollamaHandler = new BadRequestThenSuccessHandler(System.Net.HttpStatusCode.BadRequest,
+        "{\"error\":{\"message\":\"\\\"llama3.2\\\" does not support thinking\"}}");
+    using var ollamaClient = new HttpClient(ollamaHandler);
+    var ollamaModel = new OpenAiCompatibleLocalModel(ollamaClient,
+        new Uri("http://127.0.0.1:11434/v1/chat/completions"), "llama3.2", onWarning: warnings.Add);
+    Equal("Done.", (await ollamaModel.GenerateAsync(new([new("user", "Answer")], [], ReasoningEffort: "none"), default)).Content);
+    Equal(2, ollamaHandler.RequestBodies.Count);
+    Equal(1, warnings.Count);
+}
+
+static async Task LocalModelAdapterScopesToolResultsToCurrentTurn()
+{
+    // A tool result from an earlier turn must not excuse a truncated or blank reply in the current turn.
+    ConversationMessage[] history =
+    [
+        new("user", "Get the forecast"),
+        new("tool", "forecast data", "weather_forecast", "call-1"),
+        new("assistant", "Sunny."),
+        new("user", "Now write a long essay")
+    ];
+    foreach (var response in new[]
+    {
+        """{"choices":[{"finish_reason":"length","message":{"content":"partial","tool_calls":[]}}]}""",
+        """{"choices":[{"finish_reason":"stop","message":{"content":"","tool_calls":[]}}]}"""
+    })
+    {
+        using var client = new HttpClient(new StubHttpHandler(response));
+        var model = new OpenAiCompatibleLocalModel(client, new Uri("http://127.0.0.1:11434/v1/chat/completions"), "local-test");
+        try
+        {
+            await model.GenerateAsync(new(history, [], MaxOutputTokens: 128), default);
+            throw new InvalidOperationException("Expected an incomplete reply without current tool results to be rejected.");
+        }
+        catch (ModelProtocolException)
+        {
+        }
+    }
+}
+
+static async Task OrchestratorReportsTruncatedSummaries()
+{
+    var tool = new FakeTool(Definition(ToolRisk.ReadOnly));
+    var model = new ScriptedModel(
+        new ModelTurn(null, [new ModelToolCall("call-1", tool.Definition.Name, Arguments("{\"text\":\"readme\"}"))]),
+        new ModelTurn("cut off", Array.Empty<ModelToolCall>(), IsTruncated: true));
+    var reply = await new AssistantOrchestrator(model, [tool], Gateway(tool, new FakeApproval(true)))
+        .RespondAsync([], "Summarize", default);
+    Equal("cut off", reply.Content);
+    True(reply.IsTruncated);
+
+    var complete = await new AssistantOrchestrator(new ScriptedModel(ModelTurn.Reply("Done.")), [tool], Gateway(tool, new FakeApproval(true)))
+        .RespondAsync([], "Answer", default);
+    True(!complete.IsTruncated);
 }
 
 static Task MemoryPersistenceAndControls()
@@ -550,35 +670,43 @@ static async Task SearXngNewsSearchPreservesPublicationDate()
     Equal(DateTimeOffset.UtcNow.Offset, utcResults[0].PublishedAt!.Value.Offset);
     Equal(new DateTimeOffset(2026, 11, 30, 3, 0, 0, TimeSpan.Zero), utcResults[0].PublishedAt);
     True(!utcResults[0].HasExplicitPublicationTimeZone);
+    True(utcResults[0].HasPublicationTimeOfDay);
+
+    const string dateOnlyResponse = """
+        {"results":[{"title":"Dated only","url":"https://example.com/date-only","content":"Snippet","publishedDate":"2026-11-29"}]}
+        """;
+    using var dateOnlyClient = new HttpClient(new StubHttpHandler(dateOnlyResponse));
+    var dateOnlyResults = await new SearXngWebSearchProvider(dateOnlyClient).SearchNewsAsync("Japan news", 2, default);
+    True(!dateOnlyResults[0].HasExplicitPublicationTimeZone);
+    True(!dateOnlyResults[0].HasPublicationTimeOfDay);
 }
 
 static Task NewsPublicationDateDetectsTimeZones()
 {
-    True(NewsPublicationDatePolicy.TryParsePublicationDate("2026-11-30T03:00:00Z", out var utc, out var utcExplicit));
-    True(utcExplicit);
-    Equal(new DateTimeOffset(2026, 11, 30, 3, 0, 0, TimeSpan.Zero), utc);
+    True(NewsPublicationDatePolicy.TryParsePublicationDate("2026-11-30T03:00:00Z", out var utc));
+    True(utc.HasExplicitTimeZone && utc.HasTimeOfDay);
+    Equal(new DateTimeOffset(2026, 11, 30, 3, 0, 0, TimeSpan.Zero), utc.Value);
 
-    True(NewsPublicationDatePolicy.TryParsePublicationDate("2026-11-30 03:00:00 GMT", out var gmt, out var gmtExplicit));
-    True(gmtExplicit);
-    Equal(new DateTimeOffset(2026, 11, 30, 3, 0, 0, TimeSpan.Zero), gmt);
+    True(NewsPublicationDatePolicy.TryParsePublicationDate("2026-11-30 03:00:00 GMT", out var gmt));
+    True(gmt.HasExplicitTimeZone);
+    Equal(new DateTimeOffset(2026, 11, 30, 3, 0, 0, TimeSpan.Zero), gmt.Value);
 
-    True(NewsPublicationDatePolicy.TryParsePublicationDate("2026-11-30T12:00:00+09:00", out var jst, out var jstExplicit));
-    True(jstExplicit);
-    Equal(new DateTimeOffset(2026, 11, 30, 3, 0, 0, TimeSpan.Zero), jst);
-    Equal(TimeSpan.Zero, jst.Offset);
+    True(NewsPublicationDatePolicy.TryParsePublicationDate("2026-11-30T12:00:00+09:00", out var jst));
+    True(jst.HasExplicitTimeZone);
+    Equal(new DateTimeOffset(2026, 11, 30, 3, 0, 0, TimeSpan.Zero), jst.Value);
+    Equal(TimeSpan.Zero, jst.Value.Offset);
 
     // Hyphens in the date part are not mistaken for a negative UTC offset.
-    True(NewsPublicationDatePolicy.TryParsePublicationDate("2026-11-30 03:00", out var spaced, out var spacedExplicit));
-    True(!spacedExplicit);
-    Equal(new DateTimeOffset(2026, 11, 30, 3, 0, 0, TimeSpan.Zero), spaced);
+    True(NewsPublicationDatePolicy.TryParsePublicationDate("2026-11-30 03:00", out var spaced));
+    True(!spaced.HasExplicitTimeZone && spaced.HasTimeOfDay);
+    Equal(new DateTimeOffset(2026, 11, 30, 3, 0, 0, TimeSpan.Zero), spaced.Value);
 
-    True(NewsPublicationDatePolicy.TryParsePublicationDate("2026-11-29", out var dateOnly, out var dateOnlyExplicit));
-    True(!dateOnlyExplicit);
-    Equal(new DateTimeOffset(2026, 11, 29, 0, 0, 0, TimeSpan.Zero), dateOnly);
+    True(NewsPublicationDatePolicy.TryParsePublicationDate("2026-11-29", out var dateOnly));
+    True(!dateOnly.HasExplicitTimeZone && !dateOnly.HasTimeOfDay);
+    Equal(new DateTimeOffset(2026, 11, 29, 0, 0, 0, TimeSpan.Zero), dateOnly.Value);
 
-    True(!NewsPublicationDatePolicy.TryParsePublicationDate("not a date", out _, out var invalidExplicit));
-    True(!invalidExplicit);
-    True(!NewsPublicationDatePolicy.TryParsePublicationDate("  ", out _, out _));
+    True(!NewsPublicationDatePolicy.TryParsePublicationDate("not a date", out _));
+    True(!NewsPublicationDatePolicy.TryParsePublicationDate("  ", out _));
     return Task.CompletedTask;
 }
 
@@ -594,16 +722,45 @@ static Task ModelReasoningEffortIsNormalized()
     Equal("high", high);
     True(!ModelReasoningEffort.TryNormalize("maximum", out var invalid));
     Equal(null, invalid);
+
+    // Resolution: default none, legacy thinking alias, explicit omit, and invalid values.
+    True(ModelReasoningEffort.TryResolve(null, null, out var byDefault));
+    Equal("none", byDefault);
+    True(ModelReasoningEffort.TryResolve("  ", "true", out var viaAlias));
+    Equal("high", viaAlias);
+    True(ModelReasoningEffort.TryResolve("low", "true", out var explicitWins));
+    Equal("low", explicitWins);
+    True(ModelReasoningEffort.TryResolve("OMIT", null, out var omitted));
+    Equal(null, omitted);
+    True(!ModelReasoningEffort.TryResolve("maximum", null, out var rejected));
+    Equal(null, rejected);
     return Task.CompletedTask;
 }
 
 static Task NewsDateFilterHandlesUnknownTimeZones()
 {
     var now = new DateTimeOffset(2026, 11, 30, 12, 0, 0, TimeSpan.Zero);
-    True(!NewsPublicationDatePolicy.IsOutsideLast24Hours(now, now.AddHours(2), hasExplicitTimeZone: false));
-    True(NewsPublicationDatePolicy.IsOutsideLast24Hours(now, now.AddHours(2), hasExplicitTimeZone: true));
-    True(NewsPublicationDatePolicy.IsOutsideLast24Hours(now, now.AddHours(-25), hasExplicitTimeZone: false));
-    True(!NewsPublicationDatePolicy.IsOutsideLast24Hours(now, now.AddHours(-23), hasExplicitTimeZone: true));
+    PublicationRecency Classify(DateTimeOffset value, bool explicitZone, bool timeOfDay = true) =>
+        NewsPublicationDatePolicy.Classify(now, new PublicationDate(value, explicitZone, timeOfDay));
+
+    // Explicit time zones are checked against the exact 24-hour window.
+    Equal(PublicationRecency.WithinLast24Hours, Classify(now.AddHours(-23), explicitZone: true));
+    Equal(PublicationRecency.OutsideLast24Hours, Classify(now.AddHours(-25), explicitZone: true));
+    Equal(PublicationRecency.OutsideLast24Hours, Classify(now.AddHours(2), explicitZone: true));
+
+    // Without a time zone, nothing is reported as verified, even when it looks recent.
+    Equal(PublicationRecency.Unverified, Classify(now.AddHours(-2), explicitZone: false));
+    Equal(PublicationRecency.Unverified, Classify(now.AddHours(9), explicitZone: false));
+    // JST written without an offset: 30 hours old, but reads as 21 hours. It must not count as verified.
+    Equal(PublicationRecency.Unverified, Classify(now.AddHours(-21), explicitZone: false));
+    // Possible offsets span UTC-12..UTC+14, so 35 hours can still be within the window; 37 hours cannot.
+    Equal(PublicationRecency.Unverified, Classify(now.AddHours(-35), explicitZone: false));
+    Equal(PublicationRecency.OutsideLast24Hours, Classify(now.AddHours(-37), explicitZone: false));
+    Equal(PublicationRecency.OutsideLast24Hours, Classify(now.AddHours(16), explicitZone: false));
+
+    // A date-only value from yesterday (midnight reads as 36 hours ago) may still be within the window.
+    Equal(PublicationRecency.Unverified, Classify(new DateTimeOffset(2026, 11, 29, 0, 0, 0, TimeSpan.Zero), false, timeOfDay: false));
+    Equal(PublicationRecency.OutsideLast24Hours, Classify(new DateTimeOffset(2026, 11, 27, 0, 0, 0, TimeSpan.Zero), false, timeOfDay: false));
     return Task.CompletedTask;
 }
 
@@ -628,6 +785,41 @@ static async Task SearXngJapaneseNewsFallbackStaysJapanese()
     var fallbackQuery = Uri.UnescapeDataString(handler.RequestUris[1].Query);
     True(fallbackQuery.Contains("q=日本 ニュース", StringComparison.Ordinal));
     True(!fallbackQuery.Contains(" news", StringComparison.OrdinalIgnoreCase));
+}
+
+static async Task SearXngNewsFallbackHandlesNaturalQueries()
+{
+    async Task<string?> FallbackFor(string query)
+    {
+        var handler = new EmptyThenResultHttpHandler();
+        using var client = new HttpClient(handler);
+        await new SearXngWebSearchProvider(client).SearchNewsAsync(query, 5, default);
+        if (handler.RequestUris.Count < 2)
+            return null;
+        var parameters = Uri.UnescapeDataString(handler.RequestUris[1].Query);
+        var start = parameters.IndexOf("q=", StringComparison.Ordinal) + 2;
+        return parameters[start..parameters.IndexOf('&', start)];
+    }
+
+    // Unsegmented sentences: filler phrases, particles, and full-width punctuation are removed.
+    Equal("日本 ニュース", await FallbackFor("今日の日本のニュースを教えて"));
+    Equal("円安 ニュース", await FallbackFor("円安についての最新ニュースを教えてください。"));
+    Equal("東京 天気 ニュース", await FallbackFor("東京の天気、何があった？"));
+    // One-character CJK words survive.
+    Equal("円 ニュース", await FallbackFor("円 ニュース 今日"));
+    // Particle characters inside hiragana words (the と in ひとり) are not treated as separators.
+    Equal("ひとり暮らし ニュース", await FallbackFor("ひとり暮らし 速報"));
+    // Kanji-only Chinese gets neither Japanese nor English terms added.
+    Equal("中国 新闻", await FallbackFor("中国 新闻 今日"));
+    // Katakana words containing filler-like fragments stay intact.
+    Equal("ストップ高 ニュース", await FallbackFor("ストップ高のニュース"));
+    Equal("デスクトップPC ニュース", await FallbackFor("デスクトップPCの最新ニュース"));
+    // Hyphenated and dotted ASCII terms survive.
+    Equal("COVID-19 ニュース", await FallbackFor("COVID-19の最新ニュース"));
+    // Latin-script queries with non-ASCII characters stay on the English path.
+    Equal("Japan economy news today", await FallbackFor("What is the latest news on Japan’s economy?"));
+    // A query that only consists of subject words in another language is not retried unchanged.
+    Equal(null, await FallbackFor("中国 新闻"));
 }
 
 static async Task OpenMeteoWeatherProviderReadsForecast()
@@ -1051,7 +1243,9 @@ sealed class EmptyThenResultHttpHandler : HttpMessageHandler
     }
 }
 
-sealed class BadRequestThenSuccessHandler : HttpMessageHandler
+sealed class BadRequestThenSuccessHandler(
+    System.Net.HttpStatusCode errorStatus = System.Net.HttpStatusCode.BadRequest,
+    string errorBody = "{\"error\":\"reasoning_effort is unsupported\"}") : HttpMessageHandler
 {
     public List<string> RequestBodies { get; } = [];
 
@@ -1059,9 +1253,9 @@ sealed class BadRequestThenSuccessHandler : HttpMessageHandler
     {
         RequestBodies.Add(request.Content is null ? string.Empty : await request.Content.ReadAsStringAsync(cancellationToken));
         return RequestBodies.Count == 1
-            ? new HttpResponseMessage(System.Net.HttpStatusCode.BadRequest)
+            ? new HttpResponseMessage(errorStatus)
             {
-                Content = new StringContent("{\"error\":\"reasoning_effort is unsupported\"}", System.Text.Encoding.UTF8, "application/json")
+                Content = new StringContent(errorBody, System.Text.Encoding.UTF8, "application/json")
             }
             : new HttpResponseMessage(System.Net.HttpStatusCode.OK)
             {

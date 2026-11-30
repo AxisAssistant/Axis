@@ -14,14 +14,16 @@ using Axis.Core.Models;
 
 var endpointText = Environment.GetEnvironmentVariable("AXIS_MODEL_ENDPOINT");
 var modelName = Environment.GetEnvironmentVariable("AXIS_MODEL_NAME");
-if (!ModelReasoningEffort.TryNormalize(Environment.GetEnvironmentVariable("AXIS_MODEL_REASONING_EFFORT"), out var modelReasoningEffort))
+// Thinking is disabled unless asked for, even without the launch scripts. Servers that reject the hint are handled
+// by the adapter; "omit" sends no field for servers that reject it in a way the adapter cannot recognize.
+if (!ModelReasoningEffort.TryResolve(
+        Environment.GetEnvironmentVariable("AXIS_MODEL_REASONING_EFFORT"),
+        Environment.GetEnvironmentVariable("AXIS_MODEL_THINKING"),
+        out var modelReasoningEffort))
 {
-    Console.Error.WriteLine("AXIS_MODEL_REASONING_EFFORT must be one of: none, low, medium, high.");
+    Console.Error.WriteLine("AXIS_MODEL_REASONING_EFFORT must be one of: none, low, medium, high, omit.");
     return 2;
 }
-if (modelReasoningEffort is null &&
-    bool.TryParse(Environment.GetEnvironmentVariable("AXIS_MODEL_THINKING"), out var thinkingEnabled) && thinkingEnabled)
-    modelReasoningEffort = "high";
 var maxModelOutputTokens = int.TryParse(Environment.GetEnvironmentVariable("AXIS_MODEL_MAX_OUTPUT_TOKENS"), out var configuredTokenLimit)
     ? configuredTokenLimit
     : 4096;
@@ -44,7 +46,8 @@ if (!Uri.TryCreate(endpointText, UriKind.Absolute, out var endpoint) ||
 }
 
 using var httpClient = new HttpClient();
-var model = new OpenAiCompatibleLocalModel(httpClient, endpoint, modelName);
+var model = new OpenAiCompatibleLocalModel(httpClient, endpoint, modelName,
+    onWarning: warning => Console.Error.WriteLine($"[Notice] {warning}"));
 var platform = PlatformRegistration.CreateForCurrentOs();
 var configuredRoots = Environment.GetEnvironmentVariable("AXIS_FILE_ROOTS");
 var fileRoots = string.IsNullOrWhiteSpace(configuredRoots)
@@ -196,17 +199,22 @@ while (true)
         var weatherAnswer = FormatWeatherAnswer(currentTurnMessages);
         var newsAnswer = weatherAnswer is null && IsNewsQuestion(text) ? FormatNewsAnswer(currentTurnMessages) : null;
         var groundedAnswer = weatherAnswer ?? newsAnswer;
-        transcript = reply.Transcript
-            .Where(message => message.Role is "user" or "assistant" && message.ToolCalls is null)
-            .ToList();
-        if (groundedAnswer is not null && transcript.Count > 0 && transcript[^1].Role == "assistant")
+        var finalAnswer = groundedAnswer ?? ComposeModelAnswer(reply, currentTurnMessages);
+        // When the model produced no text and there is no grounded answer, only a canned notice was shown. That turn
+        // is left out of the history, so neither empty text nor the notice is replayed to the model.
+        if (groundedAnswer is not null || !string.IsNullOrWhiteSpace(reply.Content))
         {
-            transcript.RemoveAt(transcript.Count - 1);
-            transcript.Add(new("assistant", groundedAnswer));
+            transcript = reply.Transcript
+                .Where(message => message.Role is "user" or "assistant" && message.ToolCalls is null)
+                .ToList();
+            // A truncated reply is kept without the cut-off notice, so the model does not imitate it.
+            var historyAnswer = groundedAnswer ?? reply.Content;
+            if (transcript.Count > 0 && transcript[^1].Role == "assistant" && transcript[^1].Content != historyAnswer)
+            {
+                transcript.RemoveAt(transcript.Count - 1);
+                transcript.Add(new("assistant", historyAnswer));
+            }
         }
-        var finalAnswer = groundedAnswer ?? (string.IsNullOrWhiteSpace(reply.Content) && currentTurnMessages.Any(message => message.Role == "tool")
-            ? "A tool returned data, but the local model could not produce a complete summary. Try a shorter request, reduce conversation context, or increase AXIS_MODEL_MAX_OUTPUT_TOKENS."
-            : reply.Content);
         Console.WriteLine($"axis > {finalAnswer}");
     }
     catch (OperationCanceledException) when (activeTurn?.IsCancellationRequested == true)
@@ -231,6 +239,47 @@ while (true)
     }
 }
 
+static bool ReadFlag(JsonElement item, string name) =>
+    !item.TryGetProperty(name, out var flag) || flag.ValueKind != JsonValueKind.False;
+
+static string FormatPublicationDate(PublicationDate date)
+{
+    if (!date.HasTimeOfDay)
+        return date.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + ", time unknown";
+    if (!date.HasExplicitTimeZone)
+        return date.Value.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) + ", time zone unknown";
+    return date.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm zzz", CultureInfo.InvariantCulture);
+}
+
+static string ComposeModelAnswer(AssistantReply reply, IReadOnlyList<ConversationMessage> currentTurnMessages)
+{
+    const string limitAdvice = "Ask for a shorter answer, run /clear to reduce conversation context, or increase AXIS_MODEL_MAX_OUTPUT_TOKENS.";
+    if (!string.IsNullOrWhiteSpace(reply.Content))
+        return reply.IsTruncated
+            ? $"{reply.Content.TrimEnd()}\n[The response was cut off at the token limit. {limitAdvice}]"
+            : reply.Content;
+
+    var toolMessages = currentTurnMessages.Where(message => message.Role == "tool").ToArray();
+    if (toolMessages.Length == 0)
+        return reply.Content;
+    return toolMessages.Any(ToolSucceeded)
+        ? $"A tool returned data, but the local model could not produce a summary. {limitAdvice}"
+        : "The requested tool did not complete (it failed or was not approved), and the local model did not produce a summary. Try again or rephrase the request.";
+}
+
+static bool ToolSucceeded(ConversationMessage toolMessage)
+{
+    try
+    {
+        using var envelope = JsonDocument.Parse(toolMessage.Content);
+        return envelope.RootElement.TryGetProperty("succeeded", out var succeeded) && succeeded.ValueKind == JsonValueKind.True;
+    }
+    catch (JsonException)
+    {
+        return false;
+    }
+}
+
 static string? FormatNewsAnswer(IReadOnlyList<ConversationMessage> messages)
 {
     var newsToolMessages = messages.Where(message => message.Role == "tool" && message.ToolName == "news_search").ToArray();
@@ -238,9 +287,8 @@ static string? FormatNewsAnswer(IReadOnlyList<ConversationMessage> messages)
         return null;
 
     var now = DateTimeOffset.UtcNow;
-    var articles = new List<(string Title, string Url, string? Description, DateTimeOffset? PublishedAt)>();
+    var articles = new List<(string Title, string Url, string? Description, PublicationDate? PublishedAt, bool IsVerified)>();
     var knownUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-    var hasUnverifiedDate = false;
     foreach (var message in newsToolMessages)
     {
         try
@@ -256,27 +304,25 @@ static string? FormatNewsAnswer(IReadOnlyList<ConversationMessage> messages)
                 var title = item.TryGetProperty("Title", out var titleElement) ? titleElement.GetString() : null;
                 var url = item.TryGetProperty("Url", out var urlElement) ? urlElement.GetString() : null;
                 var description = item.TryGetProperty("Description", out var descriptionElement) ? descriptionElement.GetString() : null;
-                DateTimeOffset? publishedAt = null;
-                var hasExplicitDateTimeZone = !item.TryGetProperty("HasExplicitPublicationTimeZone", out var timeZoneElement) ||
-                    timeZoneElement.ValueKind != JsonValueKind.False;
+                PublicationDate? publishedAt = null;
                 if (item.TryGetProperty("PublishedAt", out var publishedElement) &&
                     publishedElement.ValueKind == JsonValueKind.String &&
-                    NewsPublicationDatePolicy.TryParsePublicationDate(publishedElement.GetString(), out var parsedDate, out _))
-                    publishedAt = parsedDate;
-                if (publishedAt is { } date)
+                    NewsPublicationDatePolicy.TryParsePublicationDate(publishedElement.GetString(), out var parsedDate))
                 {
-                    if (!hasExplicitDateTimeZone && date > now.AddHours(1))
+                    // The serialized value always carries an offset, so precision comes from the provider's flags.
+                    publishedAt = parsedDate with
                     {
-                        publishedAt = null;
-                        hasUnverifiedDate = true;
-                    }
-                    else if (NewsPublicationDatePolicy.IsOutsideLast24Hours(now, date, hasExplicitDateTimeZone))
-                    {
-                        continue;
-                    }
+                        HasExplicitTimeZone = ReadFlag(item, "HasExplicitPublicationTimeZone"),
+                        HasTimeOfDay = ReadFlag(item, "HasPublicationTimeOfDay")
+                    };
                 }
+                var recency = publishedAt is { } date
+                    ? NewsPublicationDatePolicy.Classify(now, date)
+                    : PublicationRecency.Unverified;
+                if (recency == PublicationRecency.OutsideLast24Hours)
+                    continue;
                 if (!string.IsNullOrWhiteSpace(title) && !string.IsNullOrWhiteSpace(url) && knownUrls.Add(url))
-                    articles.Add((title, url, description, publishedAt));
+                    articles.Add((title, url, description, publishedAt, recency == PublicationRecency.WithinLast24Hours));
             }
         }
         catch (JsonException)
@@ -288,15 +334,16 @@ static string? FormatNewsAnswer(IReadOnlyList<ConversationMessage> messages)
     if (articles.Count == 0)
         return "I couldn't verify any news articles published in the last 24 hours. Try a shorter or more specific query.";
 
-    var allHaveDates = articles.All(article => article.PublishedAt.HasValue);
-    var output = new StringBuilder(allHaveDates && !hasUnverifiedDate
+    // Verified articles first (OrderBy is stable, so search ranking is kept within each group).
+    var shownArticles = articles.OrderByDescending(article => article.IsVerified).Take(4).ToArray();
+    var output = new StringBuilder(shownArticles.All(article => article.IsVerified)
         ? "I can't determine a single biggest story from search ranking alone. Here are articles with source dates in the last 24 hours:"
         : "I can't verify that every result is from the last 24 hours because some sources omit dates or time zones. Here are matching search results:");
-    foreach (var article in articles.Take(4))
+    foreach (var article in shownArticles)
     {
         output.AppendLine().Append("- ").Append(article.Title);
         if (article.PublishedAt is { } publishedAt)
-            output.Append(" (").Append(publishedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm zzz", CultureInfo.InvariantCulture)).Append(')');
+            output.Append(" (").Append(FormatPublicationDate(publishedAt)).Append(')');
         output.Append(" — ").Append(article.Url);
         if (!string.IsNullOrWhiteSpace(article.Description))
             output.AppendLine().Append("  ").Append(article.Description[..Math.Min(article.Description.Length, 350)]);

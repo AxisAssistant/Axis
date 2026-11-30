@@ -9,8 +9,15 @@ namespace Axis.Core.Infrastructure.Models;
 /// Adapter for a local inference server exposing the OpenAI Chat Completions wire format.
 /// It is endpoint-configurable and does not select or start a model runtime.
 /// </summary>
-public sealed class OpenAiCompatibleLocalModel(HttpClient httpClient, Uri completionEndpoint, string modelName) : ILocalModel
+/// <param name="onWarning">Receives one-time notices, such as the server rejecting the optional reasoning hint.</param>
+public sealed class OpenAiCompatibleLocalModel(
+    HttpClient httpClient,
+    Uri completionEndpoint,
+    string modelName,
+    Action<string>? onWarning = null) : ILocalModel
 {
+    private volatile bool _reasoningEffortUnsupported;
+
     public async Task<ModelTurn> GenerateAsync(ModelRequest request, CancellationToken cancellationToken)
     {
         using var response = await SendCompletionAsync(request, cancellationToken).ConfigureAwait(false);
@@ -31,14 +38,22 @@ public sealed class OpenAiCompatibleLocalModel(HttpClient httpClient, Uri comple
             !choices[0].TryGetProperty("message", out var message))
             throw new ModelProtocolException("Local model response did not contain a chat completion message.");
 
-        var hasToolResults = request.Messages.Any(item => item.Role == "tool");
+        var hasToolResults = HasToolResultsInCurrentTurn(request.Messages);
         var isLengthLimited = choices[0].TryGetProperty("finish_reason", out var finishReason) &&
             finishReason.ValueKind == JsonValueKind.String && finishReason.GetString() == "length";
         if (isLengthLimited)
         {
+            // A summary of tool results that hit the limit is returned as partial text so callers can still use
+            // the tool output and show what was written. Truncated tool calls or standalone replies stay errors.
             if (hasToolResults && (!message.TryGetProperty("tool_calls", out var incompleteCalls) ||
                                    incompleteCalls.ValueKind != JsonValueKind.Array || incompleteCalls.GetArrayLength() == 0))
-                return ModelTurn.Reply(string.Empty);
+            {
+                var partial = message.TryGetProperty("content", out var partialElement) &&
+                    partialElement.ValueKind == JsonValueKind.String
+                    ? partialElement.GetString() ?? string.Empty
+                    : string.Empty;
+                return new(partial, Array.Empty<ModelToolCall>(), IsTruncated: true);
+            }
             throw new ModelProtocolException($"Local model stopped at a token limit (response limit or model context window). Increase AXIS_MODEL_MAX_OUTPUT_TOKENS if the response cap is low, or reduce the conversation context.");
         }
 
@@ -86,16 +101,49 @@ public sealed class OpenAiCompatibleLocalModel(HttpClient httpClient, Uri comple
             ["tools"] = request.Tools.Select(ToWireTool).ToArray(),
             ["max_tokens"] = request.MaxOutputTokens
         };
-        if (!string.IsNullOrWhiteSpace(request.ReasoningEffort))
+        var sendsReasoningEffort = !string.IsNullOrWhiteSpace(request.ReasoningEffort) && !_reasoningEffortUnsupported;
+        if (sendsReasoningEffort)
             payload["reasoning_effort"] = request.ReasoningEffort;
 
         var response = await httpClient.PostAsJsonAsync(completionEndpoint, payload, cancellationToken).ConfigureAwait(false);
-        if (response.StatusCode != System.Net.HttpStatusCode.BadRequest || string.IsNullOrWhiteSpace(request.ReasoningEffort))
+        if (!sendsReasoningEffort ||
+            response.StatusCode is not (System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.UnprocessableEntity))
+            return response;
+
+        // ReadAsStringAsync buffers the content, so the caller can still read the error body if we do not retry.
+        var errorBody = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        if (!RejectsReasoningEffort(errorBody))
             return response;
 
         response.Dispose();
+        _reasoningEffortUnsupported = true;
+        onWarning?.Invoke(
+            $"The local model server rejected reasoning_effort={request.ReasoningEffort}. " +
+            "Axis will stop sending it for this session, so the model's own reasoning default applies.");
         payload.Remove("reasoning_effort");
         return await httpClient.PostAsJsonAsync(completionEndpoint, payload, cancellationToken).ConfigureAwait(false);
+    }
+
+    // Specific phrases only: the error body can echo the model name, which may itself contain words like "thinking".
+    private static readonly string[] ReasoningRejectionPhrases =
+    [
+        "reasoning_effort", "reasoning effort", "reasoning-effort", "support thinking", "thinking is not supported"
+    ];
+
+    private static bool RejectsReasoningEffort(string errorBody) =>
+        ReasoningRejectionPhrases.Any(phrase => errorBody.Contains(phrase, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>Only tool results after the latest user message belong to the turn being generated.</summary>
+    private static bool HasToolResultsInCurrentTurn(IReadOnlyList<ConversationMessage> messages)
+    {
+        for (var index = messages.Count - 1; index >= 0; index--)
+        {
+            if (messages[index].Role == "tool")
+                return true;
+            if (messages[index].Role == "user")
+                return false;
+        }
+        return false;
     }
 
     private static object ToWireMessage(ConversationMessage message)

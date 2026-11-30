@@ -18,7 +18,11 @@ public sealed record ModelRequest(
 
 public sealed record ModelToolCall(string Id, string Name, JsonElement Arguments);
 
-public sealed record ModelTurn(string? Content, IReadOnlyList<ModelToolCall> ToolCalls)
+/// <param name="IsTruncated">
+/// True when the model stopped at a token limit while summarizing tool results; <see cref="Content"/> then holds
+/// whatever partial text was produced (possibly empty).
+/// </param>
+public sealed record ModelTurn(string? Content, IReadOnlyList<ModelToolCall> ToolCalls, bool IsTruncated = false)
 {
     public static ModelTurn Reply(string content) => new(content, Array.Empty<ModelToolCall>());
 }
@@ -28,6 +32,6 @@ public interface ILocalModel
     Task<ModelTurn> GenerateAsync(ModelRequest request, CancellationToken cancellationToken);
 }
 
-public sealed record AssistantReply(string Content, IReadOnlyList<ConversationMessage> Transcript);
+public sealed record AssistantReply(string Content, IReadOnlyList<ConversationMessage> Transcript, bool IsTruncated = false);
 
 public sealed class ModelProtocolException(string message) : Exception(message);
