@@ -153,15 +153,10 @@ public sealed class SearXngWebSearchProvider : IWebSearchProvider, INewsSearchPr
     {
         hasExplicitTimeZone = false;
         if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty(name, out var value) ||
-            value.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(value.GetString()))
+            value.ValueKind != JsonValueKind.String)
             return null;
 
-        var text = value.GetString()!;
-        var timeStart = text.IndexOfAny(['T', 't', ' ']);
-        hasExplicitTimeZone = text.EndsWith('Z') || text.EndsWith('z') ||
-            (timeStart >= 0 && text.IndexOfAny(['+', '-'], timeStart) >= 0);
-        return DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture,
-            DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var parsed)
+        return NewsPublicationDatePolicy.TryParsePublicationDate(value.GetString(), out var parsed, out hasExplicitTimeZone)
             ? parsed
             : null;
     }

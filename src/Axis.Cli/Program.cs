@@ -14,15 +14,14 @@ using Axis.Core.Models;
 
 var endpointText = Environment.GetEnvironmentVariable("AXIS_MODEL_ENDPOINT");
 var modelName = Environment.GetEnvironmentVariable("AXIS_MODEL_NAME");
-var modelReasoningEffort = Environment.GetEnvironmentVariable("AXIS_MODEL_REASONING_EFFORT");
-if (string.IsNullOrWhiteSpace(modelReasoningEffort) &&
-    bool.TryParse(Environment.GetEnvironmentVariable("AXIS_MODEL_THINKING"), out var thinkingEnabled) && thinkingEnabled)
-    modelReasoningEffort = "high";
-if (modelReasoningEffort is not null && modelReasoningEffort is not ("none" or "low" or "medium" or "high"))
+if (!ModelReasoningEffort.TryNormalize(Environment.GetEnvironmentVariable("AXIS_MODEL_REASONING_EFFORT"), out var modelReasoningEffort))
 {
     Console.Error.WriteLine("AXIS_MODEL_REASONING_EFFORT must be one of: none, low, medium, high.");
     return 2;
 }
+if (modelReasoningEffort is null &&
+    bool.TryParse(Environment.GetEnvironmentVariable("AXIS_MODEL_THINKING"), out var thinkingEnabled) && thinkingEnabled)
+    modelReasoningEffort = "high";
 var maxModelOutputTokens = int.TryParse(Environment.GetEnvironmentVariable("AXIS_MODEL_MAX_OUTPUT_TOKENS"), out var configuredTokenLimit)
     ? configuredTokenLimit
     : 4096;
@@ -262,8 +261,7 @@ static string? FormatNewsAnswer(IReadOnlyList<ConversationMessage> messages)
                     timeZoneElement.ValueKind != JsonValueKind.False;
                 if (item.TryGetProperty("PublishedAt", out var publishedElement) &&
                     publishedElement.ValueKind == JsonValueKind.String &&
-                    DateTimeOffset.TryParse(publishedElement.GetString(), CultureInfo.InvariantCulture,
-                        DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var parsedDate))
+                    NewsPublicationDatePolicy.TryParsePublicationDate(publishedElement.GetString(), out var parsedDate, out _))
                     publishedAt = parsedDate;
                 if (publishedAt is { } date)
                 {
@@ -298,7 +296,7 @@ static string? FormatNewsAnswer(IReadOnlyList<ConversationMessage> messages)
     {
         output.AppendLine().Append("- ").Append(article.Title);
         if (article.PublishedAt is { } publishedAt)
-            output.Append(" (").Append(publishedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm zzz")).Append(')');
+            output.Append(" (").Append(publishedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm zzz", CultureInfo.InvariantCulture)).Append(')');
         output.Append(" — ").Append(article.Url);
         if (!string.IsNullOrWhiteSpace(article.Description))
             output.AppendLine().Append("  ").Append(article.Description[..Math.Min(article.Description.Length, 350)]);
@@ -378,7 +376,7 @@ static string? FormatWeatherAnswer(IReadOnlyList<ConversationMessage> messages)
         using var forecast = JsonDocument.Parse(content.GetString()!);
         var item = forecast.RootElement;
         var location = item.GetProperty("Location").GetString() ?? "the requested location";
-        var date = item.GetProperty("Date").GetDateTime().ToString("yyyy-MM-dd");
+        var date = item.GetProperty("Date").GetDateTime().ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         var condition = item.GetProperty("Condition").GetString() ?? "conditions unavailable";
         var output = new System.Text.StringBuilder($"Forecast for {location} on {date}: {condition}.");
         if (item.GetProperty("MinimumTemperatureCelsius").ValueKind == JsonValueKind.Number &&
