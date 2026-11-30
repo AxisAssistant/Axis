@@ -46,7 +46,7 @@ try {
 $searxReady = $false
 for ($attempt = 0; $attempt -lt 30; $attempt++) {
     try {
-        $health = Invoke-WebRequest -Uri "http://127.0.0.1:8888/" -Method Get -TimeoutSec 3
+        $health = Invoke-WebRequest -Uri "http://127.0.0.1:8888/" -Method Get -TimeoutSec 3 -UseBasicParsing
         if ($health.StatusCode -eq 200) { $searxReady = $true; break }
     } catch { }
     Start-Sleep -Seconds 2
