@@ -288,6 +288,33 @@ static async Task LocalModelAdapterDoesNotRetryUnrelatedErrors()
     }
     Equal(1, handler.RequestBodies.Count);
     Equal(0, warnings.Count);
+
+    // The error body may echo a model name containing "thinking"; that alone must not trigger a retry.
+    var modelNameHandler = new BadRequestThenSuccessHandler(System.Net.HttpStatusCode.BadRequest,
+        "{\"error\":\"qwen-thinking:4b does not support tools\"}");
+    using var modelNameClient = new HttpClient(modelNameHandler);
+    var modelNameModel = new OpenAiCompatibleLocalModel(modelNameClient,
+        new Uri("http://127.0.0.1:11434/v1/chat/completions"), "qwen-thinking:4b", onWarning: warnings.Add);
+    try
+    {
+        await modelNameModel.GenerateAsync(new([new("user", "Answer")], [], ReasoningEffort: "none"), default);
+        throw new InvalidOperationException("Expected the tool-support error to be reported.");
+    }
+    catch (ModelProtocolException)
+    {
+    }
+    Equal(1, modelNameHandler.RequestBodies.Count);
+    Equal(0, warnings.Count);
+
+    // Ollama's wording for models without thinking support is recognized.
+    var ollamaHandler = new BadRequestThenSuccessHandler(System.Net.HttpStatusCode.BadRequest,
+        "{\"error\":{\"message\":\"\\\"llama3.2\\\" does not support thinking\"}}");
+    using var ollamaClient = new HttpClient(ollamaHandler);
+    var ollamaModel = new OpenAiCompatibleLocalModel(ollamaClient,
+        new Uri("http://127.0.0.1:11434/v1/chat/completions"), "llama3.2", onWarning: warnings.Add);
+    Equal("Done.", (await ollamaModel.GenerateAsync(new([new("user", "Answer")], [], ReasoningEffort: "none"), default)).Content);
+    Equal(2, ollamaHandler.RequestBodies.Count);
+    Equal(1, warnings.Count);
 }
 
 static async Task LocalModelAdapterScopesToolResultsToCurrentTurn()
@@ -695,6 +722,18 @@ static Task ModelReasoningEffortIsNormalized()
     Equal("high", high);
     True(!ModelReasoningEffort.TryNormalize("maximum", out var invalid));
     Equal(null, invalid);
+
+    // Resolution: default none, legacy thinking alias, explicit omit, and invalid values.
+    True(ModelReasoningEffort.TryResolve(null, null, out var byDefault));
+    Equal("none", byDefault);
+    True(ModelReasoningEffort.TryResolve("  ", "true", out var viaAlias));
+    Equal("high", viaAlias);
+    True(ModelReasoningEffort.TryResolve("low", "true", out var explicitWins));
+    Equal("low", explicitWins);
+    True(ModelReasoningEffort.TryResolve("OMIT", null, out var omitted));
+    Equal(null, omitted);
+    True(!ModelReasoningEffort.TryResolve("maximum", null, out var rejected));
+    Equal(null, rejected);
     return Task.CompletedTask;
 }
 
@@ -772,6 +811,13 @@ static async Task SearXngNewsFallbackHandlesNaturalQueries()
     Equal("ひとり暮らし ニュース", await FallbackFor("ひとり暮らし 速報"));
     // Kanji-only Chinese gets neither Japanese nor English terms added.
     Equal("中国 新闻", await FallbackFor("中国 新闻 今日"));
+    // Katakana words containing filler-like fragments stay intact.
+    Equal("ストップ高 ニュース", await FallbackFor("ストップ高のニュース"));
+    Equal("デスクトップPC ニュース", await FallbackFor("デスクトップPCの最新ニュース"));
+    // Hyphenated and dotted ASCII terms survive.
+    Equal("COVID-19 ニュース", await FallbackFor("COVID-19の最新ニュース"));
+    // Latin-script queries with non-ASCII characters stay on the English path.
+    Equal("Japan economy news today", await FallbackFor("What is the latest news on Japan’s economy?"));
     // A query that only consists of subject words in another language is not retried unchanged.
     Equal(null, await FallbackFor("中国 新闻"));
 }

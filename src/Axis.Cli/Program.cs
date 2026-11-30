@@ -14,17 +14,16 @@ using Axis.Core.Models;
 
 var endpointText = Environment.GetEnvironmentVariable("AXIS_MODEL_ENDPOINT");
 var modelName = Environment.GetEnvironmentVariable("AXIS_MODEL_NAME");
-if (!ModelReasoningEffort.TryNormalize(Environment.GetEnvironmentVariable("AXIS_MODEL_REASONING_EFFORT"), out var modelReasoningEffort))
+// Thinking is disabled unless asked for, even without the launch scripts. Servers that reject the hint are handled
+// by the adapter; "omit" sends no field for servers that reject it in a way the adapter cannot recognize.
+if (!ModelReasoningEffort.TryResolve(
+        Environment.GetEnvironmentVariable("AXIS_MODEL_REASONING_EFFORT"),
+        Environment.GetEnvironmentVariable("AXIS_MODEL_THINKING"),
+        out var modelReasoningEffort))
 {
-    Console.Error.WriteLine("AXIS_MODEL_REASONING_EFFORT must be one of: none, low, medium, high.");
+    Console.Error.WriteLine("AXIS_MODEL_REASONING_EFFORT must be one of: none, low, medium, high, omit.");
     return 2;
 }
-if (modelReasoningEffort is null &&
-    bool.TryParse(Environment.GetEnvironmentVariable("AXIS_MODEL_THINKING"), out var thinkingEnabled) && thinkingEnabled)
-    modelReasoningEffort = "high";
-// Disable thinking unless asked for, even without the launch scripts. Servers that reject the hint are handled
-// by the adapter, which stops sending it for the rest of the session.
-modelReasoningEffort ??= "none";
 var maxModelOutputTokens = int.TryParse(Environment.GetEnvironmentVariable("AXIS_MODEL_MAX_OUTPUT_TOKENS"), out var configuredTokenLimit)
     ? configuredTokenLimit
     : 4096;
@@ -204,11 +203,14 @@ while (true)
         transcript = reply.Transcript
             .Where(message => message.Role is "user" or "assistant" && message.ToolCalls is null)
             .ToList();
-        // Keep what the user actually saw, so empty or truncated model text is never replayed to the model.
-        if (transcript.Count > 0 && transcript[^1].Role == "assistant" && transcript[^1].Content != finalAnswer)
+        // Never replay empty model text. A truncated reply is kept without the notice, so the model does not imitate it.
+        var historyAnswer = groundedAnswer is null && reply.IsTruncated && !string.IsNullOrWhiteSpace(reply.Content)
+            ? reply.Content
+            : finalAnswer;
+        if (transcript.Count > 0 && transcript[^1].Role == "assistant" && transcript[^1].Content != historyAnswer)
         {
             transcript.RemoveAt(transcript.Count - 1);
-            transcript.Add(new("assistant", finalAnswer));
+            transcript.Add(new("assistant", historyAnswer));
         }
         Console.WriteLine($"axis > {finalAnswer}");
     }
@@ -329,7 +331,8 @@ static string? FormatNewsAnswer(IReadOnlyList<ConversationMessage> messages)
     if (articles.Count == 0)
         return "I couldn't verify any news articles published in the last 24 hours. Try a shorter or more specific query.";
 
-    var shownArticles = articles.Take(4).ToArray();
+    // Verified articles first (OrderBy is stable, so search ranking is kept within each group).
+    var shownArticles = articles.OrderByDescending(article => article.IsVerified).Take(4).ToArray();
     var output = new StringBuilder(shownArticles.All(article => article.IsVerified)
         ? "I can't determine a single biggest story from search ranking alone. Here are articles with source dates in the last 24 hours:"
         : "I can't verify that every result is from the last 24 hours because some sources omit dates or time zones. Here are matching search results:");

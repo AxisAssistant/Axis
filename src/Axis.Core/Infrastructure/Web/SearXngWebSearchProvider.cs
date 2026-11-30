@@ -59,7 +59,7 @@ public sealed class SearXngWebSearchProvider : IWebSearchProvider, INewsSearchPr
         var language = DetectQueryLanguage(query);
         var text = language == QueryLanguage.Japanese ? StripJapaneseFillers(query) : query;
         var subject = text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
-            .Select(word => word.Trim('?', ',', '.', ':', ';', '!', '\'', '"', '(', ')').Replace("'s", string.Empty, StringComparison.OrdinalIgnoreCase))
+            .Select(word => word.Trim('?', ',', '.', ':', ';', '!', '\'', '"', '(', ')').Replace("'s", string.Empty, StringComparison.OrdinalIgnoreCase).Replace("’s", string.Empty, StringComparison.OrdinalIgnoreCase))
             // CJK words carry meaning in one character (円, 米, 雨), so only short Latin words are dropped.
             .Where(word => (word.Length > 1 || (word.Length == 1 && !char.IsAscii(word[0]))) &&
                            !word.All(char.IsDigit) && !NewsQueryStopWords.Contains(word))
@@ -90,10 +90,14 @@ public sealed class SearXngWebSearchProvider : IWebSearchProvider, INewsSearchPr
     private enum QueryLanguage { English, Japanese, Other }
 
     // Kana is unique to Japanese; kanji alone may be Chinese, so it does not count.
+    // Latin-script queries (including café or Japan’s) stay on the English path.
     private static QueryLanguage DetectQueryLanguage(string text) =>
         text.Any(character => character is >= '\u3040' and <= '\u30ff') ? QueryLanguage.Japanese
-        : text.All(character => char.IsAscii(character)) ? QueryLanguage.English
+        : text.All(character => !char.IsLetter(character) || IsLatinLetter(character)) ? QueryLanguage.English
         : QueryLanguage.Other;
+
+    private static bool IsLatinLetter(char character) =>
+        character <= '\u024f' || character is >= '\u1e00' and <= '\u1eff';
 
     /// <summary>
     /// Removes request and time phrases from unsegmented Japanese text, then splits on punctuation and on
@@ -102,8 +106,14 @@ public sealed class SearXngWebSearchProvider : IWebSearchProvider, INewsSearchPr
     private static string StripJapaneseFillers(string query)
     {
         var builder = new System.Text.StringBuilder(query.Length);
-        foreach (var character in query)
-            builder.Append(char.IsPunctuation(character) || char.IsSymbol(character) ? ' ' : character);
+        for (var index = 0; index < query.Length; index++)
+        {
+            var character = query[index];
+            // Keep hyphens and dots inside ASCII terms such as COVID-19 or Web3.0.
+            var joinsAsciiTerm = character is '-' or '.' && index > 0 && index < query.Length - 1 &&
+                char.IsAsciiLetterOrDigit(query[index - 1]) && char.IsAsciiLetterOrDigit(query[index + 1]);
+            builder.Append(!joinsAsciiTerm && (char.IsPunctuation(character) || char.IsSymbol(character)) ? ' ' : character);
+        }
         var text = builder.ToString();
         foreach (var phrase in JapaneseNewsFillerPhrases)
             text = text.Replace(phrase, " ", StringComparison.Ordinal);
@@ -112,10 +122,11 @@ public sealed class SearXngWebSearchProvider : IWebSearchProvider, INewsSearchPr
 
     private static readonly string[] JapaneseNewsFillerPhrases =
     [
-        // Longest first, so shorter phrases do not split longer ones.
+        // Longest first, so shorter phrases do not split longer ones. Katakana words that also occur inside other
+        // words (トップ in ストップ or デスクトップ) are left out.
         "教えてください", "ありましたか", "知りたいです", "ありますか", "でしょうか", "ヘッドライン",
         "について", "知りたい", "ありました", "あった", "ください", "ですか", "教えて",
-        "ニュース", "出来事", "見出し", "トップ", "最新", "最近", "速報", "話題", "今日", "本日", "昨日", "主な", "何が", "何か"
+        "ニュース", "出来事", "見出し", "最新", "最近", "速報", "話題", "今日", "本日", "昨日", "主な", "何が", "何か"
     ];
 
     // A run of particles bordered by non-hiragana text (or the ends) separates words; particles inside

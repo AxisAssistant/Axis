@@ -124,9 +124,14 @@ public sealed class OpenAiCompatibleLocalModel(
         return await httpClient.PostAsJsonAsync(completionEndpoint, payload, cancellationToken).ConfigureAwait(false);
     }
 
+    // Specific phrases only: the error body can echo the model name, which may itself contain words like "thinking".
+    private static readonly string[] ReasoningRejectionPhrases =
+    [
+        "reasoning_effort", "reasoning effort", "reasoning-effort", "support thinking", "thinking is not supported"
+    ];
+
     private static bool RejectsReasoningEffort(string errorBody) =>
-        errorBody.Contains("reasoning", StringComparison.OrdinalIgnoreCase) ||
-        errorBody.Contains("think", StringComparison.OrdinalIgnoreCase);
+        ReasoningRejectionPhrases.Any(phrase => errorBody.Contains(phrase, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>Only tool results after the latest user message belong to the turn being generated.</summary>
     private static bool HasToolResultsInCurrentTurn(IReadOnlyList<ConversationMessage> messages)
