@@ -18,7 +18,7 @@ public sealed class OpenAiCompatibleLocalModel(HttpClient httpClient, Uri comple
             model = modelName,
             messages = request.Messages.Select(ToWireMessage).ToArray(),
             tools = request.Tools.Select(ToWireTool).ToArray(),
-            think = !request.DisableThinking,
+            reasoning_effort = request.DisableThinking ? "none" : "high",
             max_tokens = request.MaxOutputTokens
         };
 
@@ -39,6 +39,10 @@ public sealed class OpenAiCompatibleLocalModel(HttpClient httpClient, Uri comple
             choices.ValueKind != JsonValueKind.Array || choices.GetArrayLength() == 0 ||
             !choices[0].TryGetProperty("message", out var message))
             throw new ModelProtocolException("Local model response did not contain a chat completion message.");
+
+        if (choices[0].TryGetProperty("finish_reason", out var finishReason) &&
+            finishReason.ValueKind == JsonValueKind.String && finishReason.GetString() == "length")
+            throw new ModelProtocolException($"Local model response reached its {request.MaxOutputTokens}-token output limit before completing. Increase AXIS_MODEL_MAX_OUTPUT_TOKENS or shorten the request.");
 
         string? content = null;
         if (message.TryGetProperty("content", out var contentElement) && contentElement.ValueKind == JsonValueKind.String)
@@ -66,7 +70,7 @@ public sealed class OpenAiCompatibleLocalModel(HttpClient httpClient, Uri comple
             }
         }
 
-        if (content is null && calls.Count == 0)
+        if (string.IsNullOrWhiteSpace(content) && calls.Count == 0)
             throw new ModelProtocolException("Local model returned neither text nor tool calls.");
         return new(content, calls);
     }

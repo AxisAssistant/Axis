@@ -24,6 +24,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("terminal tool failures return without model-generated fallback", TerminalToolFailureStopsTurn),
     ("local HTTP adapter parses calls and preserves protocol IDs", LocalModelAdapterRoundTripsToolCalls),
     ("local model adapter bounds output and disables thinking by default", LocalModelAdapterBoundsGeneration),
+    ("local model adapter reports truncated or empty replies", LocalModelAdapterRejectsIncompleteReplies),
     ("memories persist and remain editable/deletable", MemoryPersistenceAndControls),
     ("memory search treats input as data", MemorySearchIsParameterized),
     ("memory search matches punctuated natural questions", MemorySearchMatchesNaturalQuestion),
@@ -184,12 +185,33 @@ static async Task LocalModelAdapterBoundsGeneration()
     var model = new OpenAiCompatibleLocalModel(client, new Uri("http://127.0.0.1:11434/v1/chat/completions"), "local-test");
     await model.GenerateAsync(new([new("user", "Reply briefly")], [], MaxOutputTokens: 256), default);
     using var request = JsonDocument.Parse(handler.RequestBody!);
-    Equal(false, request.RootElement.GetProperty("think").GetBoolean());
+    Equal("none", request.RootElement.GetProperty("reasoning_effort").GetString());
     Equal(256, request.RootElement.GetProperty("max_tokens").GetInt32());
     await model.GenerateAsync(new([new("user", "Reason carefully")], [], DisableThinking: false, MaxOutputTokens: 8192), default);
     using var expandedRequest = JsonDocument.Parse(handler.RequestBody!);
-    Equal(true, expandedRequest.RootElement.GetProperty("think").GetBoolean());
+    Equal("high", expandedRequest.RootElement.GetProperty("reasoning_effort").GetString());
     Equal(8192, expandedRequest.RootElement.GetProperty("max_tokens").GetInt32());
+}
+
+static async Task LocalModelAdapterRejectsIncompleteReplies()
+{
+    foreach (var response in new[]
+    {
+        """{"choices":[{"finish_reason":"length","message":{"content":"partial","tool_calls":[]}}]}""",
+        """{"choices":[{"finish_reason":"stop","message":{"content":"","tool_calls":[]}}]}"""
+    })
+    {
+        using var client = new HttpClient(new StubHttpHandler(response));
+        var model = new OpenAiCompatibleLocalModel(client, new Uri("http://127.0.0.1:11434/v1/chat/completions"), "local-test");
+        try
+        {
+            await model.GenerateAsync(new([new("user", "Test")], [], MaxOutputTokens: 128), default);
+            throw new InvalidOperationException("Expected an incomplete model reply to be rejected.");
+        }
+        catch (ModelProtocolException)
+        {
+        }
+    }
 }
 
 static Task MemoryPersistenceAndControls()
@@ -489,6 +511,15 @@ static async Task SearXngNewsSearchPreservesPublicationDate()
     var results = await new SearXngWebSearchProvider(client).SearchNewsAsync("Japan news", 2, default);
     Equal(1, results.Count);
     Equal(new DateTimeOffset(2026, 11, 30, 12, 0, 0, TimeSpan.FromHours(9)), results[0].PublishedAt);
+
+    const string unspecifiedOffsetResponse = """
+        {"results":[{"title":"UTC headline","url":"https://example.com/utc-news","content":"Snippet","publishedDate":"2026-11-30T03:00:00"}]}
+        """;
+    var utcHandler = new StubHttpHandler(unspecifiedOffsetResponse);
+    using var utcClient = new HttpClient(utcHandler);
+    var utcResults = await new SearXngWebSearchProvider(utcClient).SearchNewsAsync("Japan news", 2, default);
+    Equal(DateTimeOffset.UtcNow.Offset, utcResults[0].PublishedAt!.Value.Offset);
+    Equal(new DateTimeOffset(2026, 11, 30, 3, 0, 0, TimeSpan.Zero), utcResults[0].PublishedAt);
 }
 
 static async Task SearXngNewsSearchRetriesConciseQuery()

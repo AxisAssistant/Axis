@@ -17,8 +17,7 @@ var modelThinkingEnabled = bool.TryParse(Environment.GetEnvironmentVariable("AXI
 var maxModelOutputTokens = int.TryParse(Environment.GetEnvironmentVariable("AXIS_MODEL_MAX_OUTPUT_TOKENS"), out var configuredTokenLimit)
     ? configuredTokenLimit
     : 4096;
-Console.InputEncoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
-Console.OutputEncoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+ConfigureConsoleEncoding();
 if (maxModelOutputTokens is < 128 or > 32768)
 {
     Console.Error.WriteLine("AXIS_MODEL_MAX_OUTPUT_TOKENS must be between 128 and 32768.");
@@ -165,7 +164,7 @@ while (true)
         };
         var japanTimeZone = TimeZoneInfo.FindSystemTimeZoneById("Tokyo Standard Time");
         var nowInJapan = TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, japanTimeZone);
-        inputMessages.Add(new("system", $"Current date and time in Japan: {nowInJapan:yyyy-MM-dd HH:mm} JST. Be concise and follow requested length. Do not expose reasoning; return only the answer. For questions about news, headlines, current events, or latest developments, you MUST call news_search before answering. news_search asks SearXNG to prioritize the last 24 hours, but source dates may be absent or unreliable. Use only facts explicitly present in returned article titles and snippets; never infer details or add background from memory. Link every headline directly to its returned URL. Do not claim a result is recent unless its source provides a publication date. If results do not establish one biggest story, say so and list a few results. Do not present older stories or general news-site homepages as today's headlines. Weather requests are not news: for any weather, forecast, temperature, rain or snow question, you MUST call weather_forecast and MUST NOT use web_search or news_search. Set days_ahead=1 for tomorrow and use the requested location."));
+        inputMessages.Add(new("system", $"Current date and time in Japan: {nowInJapan:yyyy-MM-dd HH:mm} JST. Be concise and follow requested length. Do not expose reasoning; return only the answer. For questions about news, headlines, current events, or latest developments, you MUST call news_search before answering. news_search asks SearXNG to prioritize the last 24 hours, but source dates may be absent or unreliable. For Japan news, search both concise English and Japanese queries (for example, 'Japan news today' and '日本 ニュース 今日') to broaden coverage. Use only facts explicitly present in returned article titles and snippets; never infer details or add background from memory. Link every headline directly to its returned URL. Do not claim a result is recent unless its source provides a publication date. If results do not establish one biggest story, say so and list a few results. Do not present older stories or general news-site homepages as today's headlines. Weather requests are not news: for any weather, forecast, temperature, rain or snow question, you MUST call weather_forecast and MUST NOT use web_search or news_search. Set days_ahead=1 for tomorrow and use the requested location."));
         if (recalled.Count > 0)
         {
             Console.WriteLine($"[Using {recalled.Count} saved memory note(s).]");
@@ -272,6 +271,43 @@ static string? FormatNewsAnswer(IReadOnlyList<ConversationMessage> messages)
             output.AppendLine().Append("  ").Append(article.Description[..Math.Min(article.Description.Length, 350)]);
     }
     return output.ToString();
+}
+
+static void ConfigureConsoleEncoding()
+{
+    try
+    {
+        var originalInputEncoding = Console.InputEncoding;
+        var originalOutputEncoding = Console.OutputEncoding;
+        var interactiveInputEncoding = OperatingSystem.IsWindows()
+            ? Encoding.Unicode
+            : new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+        var interactiveOutputEncoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+
+        if (!Console.IsInputRedirected)
+            Console.InputEncoding = interactiveInputEncoding;
+        if (!Console.IsOutputRedirected)
+            Console.OutputEncoding = interactiveOutputEncoding;
+
+        AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+        {
+            try
+            {
+                if (!Console.IsInputRedirected)
+                    Console.InputEncoding = originalInputEncoding;
+                if (!Console.IsOutputRedirected)
+                    Console.OutputEncoding = originalOutputEncoding;
+            }
+            catch (IOException)
+            {
+                // A console can detach before process shutdown.
+            }
+        };
+    }
+    catch (IOException)
+    {
+        // Headless hosts and redirected harnesses may not expose a console handle.
+    }
 }
 
 static string? FormatWeatherAnswer(IReadOnlyList<ConversationMessage> messages)
