@@ -42,6 +42,8 @@ var tests = new (string Name, Func<Task> Run)[]
     ("SearXNG news snippets are bounded for the local context window", SearXngNewsSearchBoundsSnippets),
     ("SearXNG news results preserve publication dates", SearXngNewsSearchPreservesPublicationDate),
     ("news date filtering keeps future dates with unknown time zones", NewsDateFilterHandlesUnknownTimeZones),
+    ("news publication dates detect time zones from parsed values", NewsPublicationDateDetectsTimeZones),
+    ("model reasoning effort setting is normalized", ModelReasoningEffortIsNormalized),
     ("SearXNG retries an empty news search with a concise query", SearXngNewsSearchRetriesConciseQuery),
     ("SearXNG Japanese fallback stays in Japanese", SearXngJapaneseNewsFallbackStaysJapanese),
     ("Open-Meteo provider geocodes a place and parses the selected local day", OpenMeteoWeatherProviderReadsForecast),
@@ -548,6 +550,51 @@ static async Task SearXngNewsSearchPreservesPublicationDate()
     Equal(DateTimeOffset.UtcNow.Offset, utcResults[0].PublishedAt!.Value.Offset);
     Equal(new DateTimeOffset(2026, 11, 30, 3, 0, 0, TimeSpan.Zero), utcResults[0].PublishedAt);
     True(!utcResults[0].HasExplicitPublicationTimeZone);
+}
+
+static Task NewsPublicationDateDetectsTimeZones()
+{
+    True(NewsPublicationDatePolicy.TryParsePublicationDate("2026-11-30T03:00:00Z", out var utc, out var utcExplicit));
+    True(utcExplicit);
+    Equal(new DateTimeOffset(2026, 11, 30, 3, 0, 0, TimeSpan.Zero), utc);
+
+    True(NewsPublicationDatePolicy.TryParsePublicationDate("2026-11-30 03:00:00 GMT", out var gmt, out var gmtExplicit));
+    True(gmtExplicit);
+    Equal(new DateTimeOffset(2026, 11, 30, 3, 0, 0, TimeSpan.Zero), gmt);
+
+    True(NewsPublicationDatePolicy.TryParsePublicationDate("2026-11-30T12:00:00+09:00", out var jst, out var jstExplicit));
+    True(jstExplicit);
+    Equal(new DateTimeOffset(2026, 11, 30, 3, 0, 0, TimeSpan.Zero), jst);
+    Equal(TimeSpan.Zero, jst.Offset);
+
+    // Hyphens in the date part are not mistaken for a negative UTC offset.
+    True(NewsPublicationDatePolicy.TryParsePublicationDate("2026-11-30 03:00", out var spaced, out var spacedExplicit));
+    True(!spacedExplicit);
+    Equal(new DateTimeOffset(2026, 11, 30, 3, 0, 0, TimeSpan.Zero), spaced);
+
+    True(NewsPublicationDatePolicy.TryParsePublicationDate("2026-11-29", out var dateOnly, out var dateOnlyExplicit));
+    True(!dateOnlyExplicit);
+    Equal(new DateTimeOffset(2026, 11, 29, 0, 0, 0, TimeSpan.Zero), dateOnly);
+
+    True(!NewsPublicationDatePolicy.TryParsePublicationDate("not a date", out _, out var invalidExplicit));
+    True(!invalidExplicit);
+    True(!NewsPublicationDatePolicy.TryParsePublicationDate("  ", out _, out _));
+    return Task.CompletedTask;
+}
+
+static Task ModelReasoningEffortIsNormalized()
+{
+    True(ModelReasoningEffort.TryNormalize(null, out var unset));
+    Equal(null, unset);
+    True(ModelReasoningEffort.TryNormalize("   ", out var blank));
+    Equal(null, blank);
+    True(ModelReasoningEffort.TryNormalize(" None ", out var none));
+    Equal("none", none);
+    True(ModelReasoningEffort.TryNormalize("HIGH", out var high));
+    Equal("high", high);
+    True(!ModelReasoningEffort.TryNormalize("maximum", out var invalid));
+    Equal(null, invalid);
+    return Task.CompletedTask;
 }
 
 static Task NewsDateFilterHandlesUnknownTimeZones()

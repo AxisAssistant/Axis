@@ -69,7 +69,9 @@ fi
 
 THINKING_ENABLED=false
 case "${AXIS_MODEL_THINKING:-false}" in true|TRUE|True) THINKING_ENABLED=true ;; esac
-if [[ -z "${AXIS_MODEL_REASONING_EFFORT:-}" && "$THINKING_ENABLED" == false ]]; then export AXIS_MODEL_REASONING_EFFORT=none; fi
+# Whitespace-only counts as unset, matching run-axis.ps1 and the CLI.
+REASONING_EFFORT="${AXIS_MODEL_REASONING_EFFORT:-}"
+if [[ -z "${REASONING_EFFORT//[[:space:]]/}" && "$THINKING_ENABLED" == false ]]; then export AXIS_MODEL_REASONING_EFFORT=none; fi
 cd "$REPO_ROOT"
 "$DOTNET_BIN" build "$REPO_ROOT/Axis.sln" --verbosity minimal
 exec "$DOTNET_BIN" run --project "$REPO_ROOT/src/Axis.Cli/Axis.Cli.csproj" --no-build
