@@ -101,7 +101,14 @@ dotnet run --project tests/Axis.Core.Tests
 - CI（Windows と macOS）、Mac 用起動スクリプト、Dependabot
 
 ### 次の段階
-1. **`PluginPermissionEvaluator` を `Axis.Security` へ移す**：プラグイン導入時の承認判定は権限の仕組みの一部なので、アシスタントが書き換えられる `Axis.Core` から移す。※ ルール 2 に該当するため、着手前に人の承認を得ること。
+1. **プラグインの権限判定を `Axis.Security` へ移す**：プラグイン導入時の承認判定は権限の仕組みの一部なので、アシスタントが書き換えられる `Axis.Core` から移す。※ ルール 2 に該当するため、着手前に人の承認を得ること。
+   - `Axis.Core` は `Axis.Security` を参照しているため、評価ロジックだけを移すと循環参照になる。次の境界で移す。
+     - `Axis.Security` へ移す：`PluginPermission`、`PluginPermissionGrant`（`Covers()` を含む）、`PluginInstallDecision`、`PluginPermissionEvaluator`
+     - `Axis.Core` に残す：`PluginManifest`、`PluginProcessLaunchSpec`、`PluginTransportKind`（起動方法などの、権限とは関係ない情報）
+   - `PluginPermissionEvaluator.EvaluateInstallation` は `PluginManifest` ではなく、プラグイン ID と必要な権限の一覧（`IReadOnlyCollection<PluginPermission>`）を受け取るように変える。評価ロジックが使うのはこの 2 つだけ。
+   - `PluginManifest` は `Axis.Security` の `PluginPermission` を参照する。参照の向きは `Axis.Core` → `Axis.Security` のままで、循環しない。
+   - 名前空間は、PR #5 で移した権限まわりのコードと同じく `Axis.Core.Contracts.Plugins` のまま変えない。
+   - `Axis.Security` は `Axis.Core` を参照してはならない。
 2. **プラグインホストの実装**：`IPluginHost` / `IPluginRegistry` を実装し、プラグインを別プロセスで起動・停止できるようにする（通信方式は MCP が第一候補）。プラグインのツール呼び出しも必ず `ExecutionGateway` を通し、宣言した権限の範囲外の操作は実行時に拒否する。拒否されるべきケースのテストを含める。
 3. **バックグラウンドタスク**：長時間かかる処理を会話の外で走らせ、進み具合の確認・中断・再開ができる仕組みを作る。
 4. **予算管理**：外部 AI の利用量と費用を記録し、ユーザーが設定した上限（円・プランの使用量の割合・回数）と照らして判定する仕組みを作る。既定は上限なし。
