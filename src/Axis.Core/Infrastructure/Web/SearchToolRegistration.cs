@@ -23,7 +23,6 @@ public static class SearchToolRegistration
         tools.Add(new WebSearchTool(provider));
         tools.Add(new NewsSearchTool(provider));
         tools.Add(new ReadNewsArticleTool(client));
-        tools.Add(new ReadNewsArticleTool(client));
         return tools;
     }
 }

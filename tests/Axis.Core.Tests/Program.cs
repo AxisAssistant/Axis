@@ -640,6 +640,7 @@ static async Task SearXngNewsSearchFiltersRecentNews()
     True(result.Succeeded);
     True(handler.RequestUri!.Query.Contains("categories=news", StringComparison.Ordinal));
     True(handler.RequestUri.Query.Contains("time_range=day", StringComparison.Ordinal));
+    True(!Uri.UnescapeDataString(handler.RequestUri.Query).Contains("-gossip", StringComparison.Ordinal));
 }
 
 static async Task SearXngNewsSearchBoundsSnippets()
@@ -669,8 +670,9 @@ static async Task NewsSearchHonorsRequestedWindow()
     var handler = new StubHttpHandler(json);
     using var client = new HttpClient(handler);
     var results = await new SearXngWebSearchProvider(client).SearchNewsAsync("Japan economy", 5, TimeSpan.FromHours(12), true, default);
-    Equal(1, results.Count);
-    Equal("Fresh", results[0].Title);
+    Equal(2, results.Count); // Keep undated results as unverified after SearXNG applies its time range.
+    True(results.Any(result => result.Title == "Fresh"));
+    True(results.All(result => result.Title != "Old"));
     True(Uri.UnescapeDataString(handler.RequestUri!.Query).Contains("gossip -celebrity -tabloid", StringComparison.Ordinal));
     True(handler.RequestUri.Query.Contains("time_range=day", StringComparison.Ordinal));
 }
@@ -688,9 +690,16 @@ static async Task NewsArticleReaderIsBoundedAndRejectsLocalUrls()
 {
     var handler = new ArticleHtmlHandler("<html><nav>Nav</nav><article>Bear population rises &amp; spreads</article><script>noise</script></html>");
     using var client = new HttpClient(handler);
+    var search = new NewsSearchTool(new FixedNewsSearchProvider("https://example.com/bears"));
+    var searchResult = await search.InvokeAsync(Arguments("{\"query\":\"bears\"}"), default);
+    True(searchResult.Succeeded);
     var tool = new ReadNewsArticleTool(client);
     var bad = await tool.InvokeAsync(Arguments("{\"url\":\"http://127.0.0.1/private\"}"), default);
     True(!bad.Succeeded);
+    var privateSearch = new NewsSearchTool(new FixedNewsSearchProvider("http://192.168.1.1/admin"));
+    await privateSearch.InvokeAsync(Arguments("{\"query\":\"bears\"}"), default);
+    var privateResult = await tool.InvokeAsync(Arguments("{\"url\":\"http://192.168.1.1/admin\"}"), default);
+    True(!privateResult.Succeeded);
     var result = await tool.InvokeAsync(Arguments("{\"url\":\"https://example.com/bears\"}"), default);
     True(result.Succeeded);
     True(result.Content.Contains("Bear population rises", StringComparison.Ordinal));
@@ -921,6 +930,7 @@ static Task SearchRegistrationIsOptional()
     True(!SearchToolRegistration.IsEnabled(null, null));
     Equal(true, SearchToolRegistration.IsEnabled("true", null));
     var enabledTools = SearchToolRegistration.CreateTools("true", "http://127.0.0.1:8888/", []);
+    _ = new ToolRegistry(enabledTools);
     True(enabledTools.Any(tool => tool.Definition.Name == "web_search"));
     True(enabledTools.Any(tool => tool.Definition.Name == "news_search"));
     True(enabledTools.Any(tool => tool.Definition.Name == "read_news_article"));
@@ -1274,6 +1284,14 @@ sealed class StubHttpHandler(string responseJson, System.Net.HttpStatusCode stat
     }
 }
 
+sealed class FixedNewsSearchProvider(string url) : INewsSearchProvider
+{
+    public Task<IReadOnlyList<WebSearchResult>> SearchNewsAsync(string query, int resultCount, CancellationToken cancellationToken) =>
+        Task.FromResult<IReadOnlyList<WebSearchResult>>([new("Bears", url, "Article", DateTimeOffset.UtcNow.AddHours(-1))]);
+    public Task<IReadOnlyList<WebSearchResult>> SearchNewsAsync(string query, int resultCount, TimeSpan window, bool generalNews, CancellationToken cancellationToken) =>
+        SearchNewsAsync(query, resultCount, cancellationToken);
+}
+
 sealed class ArticleHtmlHandler(string html) : HttpMessageHandler
 {
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
@@ -1293,7 +1311,7 @@ sealed class EmptyThenResultHttpHandler : HttpMessageHandler
         RequestUris.Add(request.RequestUri!);
     var response = RequestUris.Count == 1
             ? "{\"results\":[]}"
-            : "{\"results\":[{\"title\":\"Current headline\",\"url\":\"https://example.com/news\",\"content\":\"Verified snippet\",\"publishedDate\":\"2026-12-01T00:00:00Z\"}]}";
+            : $"{{\"results\":[{{\"title\":\"Current headline\",\"url\":\"https://example.com/news\",\"content\":\"Verified snippet\",\"publishedDate\":\"{DateTimeOffset.UtcNow:O}\"}}]}}";
         return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
         {
             Content = new StringContent(response, System.Text.Encoding.UTF8, "application/json")

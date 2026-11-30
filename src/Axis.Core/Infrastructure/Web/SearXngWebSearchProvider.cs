@@ -49,18 +49,20 @@ public sealed class SearXngWebSearchProvider : IWebSearchProvider, INewsSearchPr
     {
         if (window <= TimeSpan.Zero || window > TimeSpan.FromDays(365)) throw new ArgumentOutOfRangeException(nameof(window));
         var effectiveQuery = generalNews ? query + " -gossip -celebrity -tabloid" : query;
+        var fallbackBase = BuildNewsFallbackQuery(query);
         var rangeDays = (int)Math.Ceiling(window.TotalDays);
-        var results = await SearchCoreAsync(effectiveQuery, resultCount, true, rangeDays, cancellationToken).ConfigureAwait(false);
+        var results = await SearchCoreAsync(effectiveQuery, 5, true, rangeDays, cancellationToken).ConfigureAwait(false);
         var filtered = FilterByWindow(results, window);
-        if (filtered.Count > 0) return filtered;
-        var fallbackQuery = BuildNewsFallbackQuery(effectiveQuery);
+        if (filtered.Count > 0) return filtered.Take(resultCount).ToArray();
+        var fallbackQuery = generalNews ? fallbackBase + " -gossip -celebrity -tabloid" : fallbackBase;
         return fallbackQuery.Equals(effectiveQuery, StringComparison.OrdinalIgnoreCase) ? filtered :
-            FilterByWindow(await SearchCoreAsync(fallbackQuery, resultCount, true, rangeDays, cancellationToken).ConfigureAwait(false), window);
+            FilterByWindow(await SearchCoreAsync(fallbackQuery, 5, true, rangeDays, cancellationToken).ConfigureAwait(false), window).Take(resultCount).ToArray();
     }
 
     private static IReadOnlyList<WebSearchResult> FilterByWindow(IReadOnlyList<WebSearchResult> results, TimeSpan window) =>
-        results.Where(result => result.PublishedAt is not null && NewsPublicationDatePolicy.IsWithinRequestedWindow(DateTimeOffset.UtcNow,
-            new PublicationDate(result.PublishedAt.Value, result.HasExplicitPublicationTimeZone, result.HasPublicationTimeOfDay), window)).ToArray();
+        results.Where(result => result.PublishedAt is null ||
+            NewsPublicationDatePolicy.IsWithinRequestedWindow(DateTimeOffset.UtcNow,
+                new PublicationDate(result.PublishedAt.Value, result.HasExplicitPublicationTimeZone, result.HasPublicationTimeOfDay), window)).ToArray();
 
     private static string BuildNewsFallbackQuery(string query)
     {
