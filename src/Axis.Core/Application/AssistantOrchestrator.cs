@@ -41,7 +41,7 @@ public sealed class AssistantOrchestrator(
                 if (turn.Content is null)
                     throw new ModelProtocolException("The model returned neither a reply nor tool calls.");
                 transcript.Add(new("assistant", turn.Content));
-                return new(turn.Content, transcript);
+                return new(turn.Content, transcript, turn.IsTruncated);
             }
 
             if (toolCallCount + turn.ToolCalls.Count > maxToolCallsPerTurn)

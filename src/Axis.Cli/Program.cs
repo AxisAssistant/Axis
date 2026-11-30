@@ -22,6 +22,9 @@ if (!ModelReasoningEffort.TryNormalize(Environment.GetEnvironmentVariable("AXIS_
 if (modelReasoningEffort is null &&
     bool.TryParse(Environment.GetEnvironmentVariable("AXIS_MODEL_THINKING"), out var thinkingEnabled) && thinkingEnabled)
     modelReasoningEffort = "high";
+// Disable thinking unless asked for, even without the launch scripts. Servers that reject the hint are handled
+// by the adapter, which stops sending it for the rest of the session.
+modelReasoningEffort ??= "none";
 var maxModelOutputTokens = int.TryParse(Environment.GetEnvironmentVariable("AXIS_MODEL_MAX_OUTPUT_TOKENS"), out var configuredTokenLimit)
     ? configuredTokenLimit
     : 4096;
@@ -44,7 +47,8 @@ if (!Uri.TryCreate(endpointText, UriKind.Absolute, out var endpoint) ||
 }
 
 using var httpClient = new HttpClient();
-var model = new OpenAiCompatibleLocalModel(httpClient, endpoint, modelName);
+var model = new OpenAiCompatibleLocalModel(httpClient, endpoint, modelName,
+    onWarning: warning => Console.Error.WriteLine($"[Notice] {warning}"));
 var platform = PlatformRegistration.CreateForCurrentOs();
 var configuredRoots = Environment.GetEnvironmentVariable("AXIS_FILE_ROOTS");
 var fileRoots = string.IsNullOrWhiteSpace(configuredRoots)
@@ -196,17 +200,16 @@ while (true)
         var weatherAnswer = FormatWeatherAnswer(currentTurnMessages);
         var newsAnswer = weatherAnswer is null && IsNewsQuestion(text) ? FormatNewsAnswer(currentTurnMessages) : null;
         var groundedAnswer = weatherAnswer ?? newsAnswer;
+        var finalAnswer = groundedAnswer ?? ComposeModelAnswer(reply, currentTurnMessages);
         transcript = reply.Transcript
             .Where(message => message.Role is "user" or "assistant" && message.ToolCalls is null)
             .ToList();
-        if (groundedAnswer is not null && transcript.Count > 0 && transcript[^1].Role == "assistant")
+        // Keep what the user actually saw, so empty or truncated model text is never replayed to the model.
+        if (transcript.Count > 0 && transcript[^1].Role == "assistant" && transcript[^1].Content != finalAnswer)
         {
             transcript.RemoveAt(transcript.Count - 1);
-            transcript.Add(new("assistant", groundedAnswer));
+            transcript.Add(new("assistant", finalAnswer));
         }
-        var finalAnswer = groundedAnswer ?? (string.IsNullOrWhiteSpace(reply.Content) && currentTurnMessages.Any(message => message.Role == "tool")
-            ? "A tool returned data, but the local model could not produce a complete summary. Try a shorter request, reduce conversation context, or increase AXIS_MODEL_MAX_OUTPUT_TOKENS."
-            : reply.Content);
         Console.WriteLine($"axis > {finalAnswer}");
     }
     catch (OperationCanceledException) when (activeTurn?.IsCancellationRequested == true)
@@ -228,6 +231,35 @@ while (true)
     finally
     {
         activeTurn = null;
+    }
+}
+
+static string ComposeModelAnswer(AssistantReply reply, IReadOnlyList<ConversationMessage> currentTurnMessages)
+{
+    const string limitAdvice = "Ask for a shorter answer, run /clear to reduce conversation context, or increase AXIS_MODEL_MAX_OUTPUT_TOKENS.";
+    if (!string.IsNullOrWhiteSpace(reply.Content))
+        return reply.IsTruncated
+            ? $"{reply.Content.TrimEnd()}\n[The response was cut off at the token limit. {limitAdvice}]"
+            : reply.Content;
+
+    var toolMessages = currentTurnMessages.Where(message => message.Role == "tool").ToArray();
+    if (toolMessages.Length == 0)
+        return reply.Content;
+    return toolMessages.Any(ToolSucceeded)
+        ? $"A tool returned data, but the local model could not produce a summary. {limitAdvice}"
+        : "The requested tool did not complete (it failed or was not approved), and the local model did not produce a summary. Try again or rephrase the request.";
+}
+
+static bool ToolSucceeded(ConversationMessage toolMessage)
+{
+    try
+    {
+        using var envelope = JsonDocument.Parse(toolMessage.Content);
+        return envelope.RootElement.TryGetProperty("succeeded", out var succeeded) && succeeded.ValueKind == JsonValueKind.True;
+    }
+    catch (JsonException)
+    {
+        return false;
     }
 }
 

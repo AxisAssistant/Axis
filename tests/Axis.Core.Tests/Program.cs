@@ -23,9 +23,12 @@ var tests = new (string Name, Func<Task> Run)[]
     ("orchestrator routes tool calls through execution gateway", OrchestratorUsesGateway),
     ("terminal tool failures return without model-generated fallback", TerminalToolFailureStopsTurn),
     ("local HTTP adapter parses calls and preserves protocol IDs", LocalModelAdapterRoundTripsToolCalls),
-    ("local model adapter bounds output and disables thinking by default", LocalModelAdapterBoundsGeneration),
+    ("local model adapter bounds output and omits reasoning effort unless configured", LocalModelAdapterBoundsGeneration),
     ("local model adapter reports truncated or empty replies", LocalModelAdapterRejectsIncompleteReplies),
     ("local model adapter retries without an unsupported reasoning hint", LocalModelAdapterRetriesUnsupportedReasoning),
+    ("local model adapter does not retry unrelated client errors", LocalModelAdapterDoesNotRetryUnrelatedErrors),
+    ("local model adapter only tolerates incomplete summaries for current-turn tool results", LocalModelAdapterScopesToolResultsToCurrentTurn),
+    ("orchestrator reports truncated summaries", OrchestratorReportsTruncatedSummaries),
     ("memories persist and remain editable/deletable", MemoryPersistenceAndControls),
     ("memory search treats input as data", MemorySearchIsParameterized),
     ("memory search matches punctuated natural questions", MemorySearchMatchesNaturalQuestion),
@@ -226,20 +229,109 @@ static async Task LocalModelAdapterRejectsIncompleteReplies()
     var incompleteSummary = await afterToolModel.GenerateAsync(new(
         [new("user", "Get the forecast"), new("tool", "forecast data", "weather_forecast", "call-1")], [], MaxOutputTokens: 128), default);
     Equal(string.Empty, incompleteSummary.Content);
+    True(incompleteSummary.IsTruncated);
+
+    var partialAfterTool = new StubHttpHandler("""{"choices":[{"finish_reason":"length","message":{"content":"The README describes","tool_calls":[]}}]}""");
+    using var partialClient = new HttpClient(partialAfterTool);
+    var partialModel = new OpenAiCompatibleLocalModel(partialClient,
+        new Uri("http://127.0.0.1:11434/v1/chat/completions"), "local-test");
+    var partialSummary = await partialModel.GenerateAsync(new(
+        [new("user", "Summarize README"), new("tool", "file text", "read_text_file", "call-1")], [], MaxOutputTokens: 128), default);
+    Equal("The README describes", partialSummary.Content);
+    True(partialSummary.IsTruncated);
 }
 
 static async Task LocalModelAdapterRetriesUnsupportedReasoning()
 {
-    var handler = new BadRequestThenSuccessHandler();
+    foreach (var status in new[] { System.Net.HttpStatusCode.BadRequest, System.Net.HttpStatusCode.UnprocessableEntity })
+    {
+        var handler = new BadRequestThenSuccessHandler(status, "{\"error\":\"reasoning_effort is unsupported\"}");
+        using var client = new HttpClient(handler);
+        var warnings = new List<string>();
+        var model = new OpenAiCompatibleLocalModel(client, new Uri("http://127.0.0.1:11434/v1/chat/completions"), "local-test",
+            onWarning: warnings.Add);
+        var result = await model.GenerateAsync(new([new("user", "Answer")], [], ReasoningEffort: "high"), default);
+        Equal("Done.", result.Content);
+        Equal(2, handler.RequestBodies.Count);
+        using var firstRequest = JsonDocument.Parse(handler.RequestBodies[0]);
+        using var retryRequest = JsonDocument.Parse(handler.RequestBodies[1]);
+        Equal("high", firstRequest.RootElement.GetProperty("reasoning_effort").GetString());
+        True(!retryRequest.RootElement.TryGetProperty("reasoning_effort", out _));
+        Equal(1, warnings.Count);
+
+        // The rejection is remembered: later turns send one request without the field and do not warn again.
+        await model.GenerateAsync(new([new("user", "Again")], [], ReasoningEffort: "high"), default);
+        Equal(3, handler.RequestBodies.Count);
+        using var laterRequest = JsonDocument.Parse(handler.RequestBodies[2]);
+        True(!laterRequest.RootElement.TryGetProperty("reasoning_effort", out _));
+        Equal(1, warnings.Count);
+    }
+}
+
+static async Task LocalModelAdapterDoesNotRetryUnrelatedErrors()
+{
+    var handler = new BadRequestThenSuccessHandler(System.Net.HttpStatusCode.BadRequest,
+        "{\"error\":\"prompt exceeds the context length\"}");
     using var client = new HttpClient(handler);
-    var model = new OpenAiCompatibleLocalModel(client, new Uri("http://127.0.0.1:11434/v1/chat/completions"), "local-test");
-    var result = await model.GenerateAsync(new([new("user", "Answer")], [], ReasoningEffort: "high"), default);
-    Equal("Done.", result.Content);
-    Equal(2, handler.RequestBodies.Count);
-    using var firstRequest = JsonDocument.Parse(handler.RequestBodies[0]);
-    using var retryRequest = JsonDocument.Parse(handler.RequestBodies[1]);
-    Equal("high", firstRequest.RootElement.GetProperty("reasoning_effort").GetString());
-    True(!retryRequest.RootElement.TryGetProperty("reasoning_effort", out _));
+    var warnings = new List<string>();
+    var model = new OpenAiCompatibleLocalModel(client, new Uri("http://127.0.0.1:11434/v1/chat/completions"), "local-test",
+        onWarning: warnings.Add);
+    try
+    {
+        await model.GenerateAsync(new([new("user", "Answer")], [], ReasoningEffort: "none"), default);
+        throw new InvalidOperationException("Expected the unrelated client error to be reported.");
+    }
+    catch (ModelProtocolException exception)
+    {
+        True(exception.Message.Contains("context length", StringComparison.Ordinal));
+    }
+    Equal(1, handler.RequestBodies.Count);
+    Equal(0, warnings.Count);
+}
+
+static async Task LocalModelAdapterScopesToolResultsToCurrentTurn()
+{
+    // A tool result from an earlier turn must not excuse a truncated or blank reply in the current turn.
+    ConversationMessage[] history =
+    [
+        new("user", "Get the forecast"),
+        new("tool", "forecast data", "weather_forecast", "call-1"),
+        new("assistant", "Sunny."),
+        new("user", "Now write a long essay")
+    ];
+    foreach (var response in new[]
+    {
+        """{"choices":[{"finish_reason":"length","message":{"content":"partial","tool_calls":[]}}]}""",
+        """{"choices":[{"finish_reason":"stop","message":{"content":"","tool_calls":[]}}]}"""
+    })
+    {
+        using var client = new HttpClient(new StubHttpHandler(response));
+        var model = new OpenAiCompatibleLocalModel(client, new Uri("http://127.0.0.1:11434/v1/chat/completions"), "local-test");
+        try
+        {
+            await model.GenerateAsync(new(history, [], MaxOutputTokens: 128), default);
+            throw new InvalidOperationException("Expected an incomplete reply without current tool results to be rejected.");
+        }
+        catch (ModelProtocolException)
+        {
+        }
+    }
+}
+
+static async Task OrchestratorReportsTruncatedSummaries()
+{
+    var tool = new FakeTool(Definition(ToolRisk.ReadOnly));
+    var model = new ScriptedModel(
+        new ModelTurn(null, [new ModelToolCall("call-1", tool.Definition.Name, Arguments("{\"text\":\"readme\"}"))]),
+        new ModelTurn("cut off", Array.Empty<ModelToolCall>(), IsTruncated: true));
+    var reply = await new AssistantOrchestrator(model, [tool], Gateway(tool, new FakeApproval(true)))
+        .RespondAsync([], "Summarize", default);
+    Equal("cut off", reply.Content);
+    True(reply.IsTruncated);
+
+    var complete = await new AssistantOrchestrator(new ScriptedModel(ModelTurn.Reply("Done.")), [tool], Gateway(tool, new FakeApproval(true)))
+        .RespondAsync([], "Answer", default);
+    True(!complete.IsTruncated);
 }
 
 static Task MemoryPersistenceAndControls()
@@ -1051,7 +1143,9 @@ sealed class EmptyThenResultHttpHandler : HttpMessageHandler
     }
 }
 
-sealed class BadRequestThenSuccessHandler : HttpMessageHandler
+sealed class BadRequestThenSuccessHandler(
+    System.Net.HttpStatusCode errorStatus = System.Net.HttpStatusCode.BadRequest,
+    string errorBody = "{\"error\":\"reasoning_effort is unsupported\"}") : HttpMessageHandler
 {
     public List<string> RequestBodies { get; } = [];
 
@@ -1059,9 +1153,9 @@ sealed class BadRequestThenSuccessHandler : HttpMessageHandler
     {
         RequestBodies.Add(request.Content is null ? string.Empty : await request.Content.ReadAsStringAsync(cancellationToken));
         return RequestBodies.Count == 1
-            ? new HttpResponseMessage(System.Net.HttpStatusCode.BadRequest)
+            ? new HttpResponseMessage(errorStatus)
             {
-                Content = new StringContent("{\"error\":\"reasoning_effort is unsupported\"}", System.Text.Encoding.UTF8, "application/json")
+                Content = new StringContent(errorBody, System.Text.Encoding.UTF8, "application/json")
             }
             : new HttpResponseMessage(System.Net.HttpStatusCode.OK)
             {
