@@ -72,7 +72,7 @@ if ($ModelName -notin @($ollama.models | ForEach-Object { $_.name })) {
 }
 
 if ($WithSearch) {
-    $answer = Read-Host "Enable optional web search? This installs/starts Docker SearXNG and forwards queries to configured upstream engines. Type YES to continue"
+    $answer = Read-Host "Enable optional web search? This starts Docker SearXNG (Docker Desktop must already be installed and running) and forwards queries to configured upstream engines. Type YES to continue"
     if ($answer -ceq "YES") {
         try {
             & (Join-Path $repoRoot "searxng\start.ps1")

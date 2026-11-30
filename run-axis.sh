@@ -26,11 +26,13 @@ if [[ -z "$DOTNET_BIN" ]]; then echo "A .NET 10 SDK is required. Run ./install-m
 
 AUTHORITY="$(printf '%s' "$MODEL_ENDPOINT" | sed -E 's#^(https?://[^/]+).*#\1#')"
 OLLAMA_TAGS=""
-for _ in $(seq 1 30); do
-  if OLLAMA_TAGS="$(curl -fsS --max-time 2 "${AUTHORITY}/api/tags" 2>/dev/null)"; then break; fi
+if ! curl -fsS --max-time 2 "${AUTHORITY}/api/tags" >/dev/null 2>&1; then
   if [[ -d /Applications/Ollama.app ]]; then open -a Ollama
   elif command -v ollama >/dev/null 2>&1; then ollama serve >/dev/null 2>&1 &
   else echo "Ollama is not responding, and its app/CLI is unavailable. Run ./install-macos.sh." >&2; exit 1; fi
+fi
+for _ in $(seq 1 30); do
+  if OLLAMA_TAGS="$(curl -fsS --max-time 2 "${AUTHORITY}/api/tags" 2>/dev/null)"; then break; fi
   sleep 2
 done
 if [[ -z "$OLLAMA_TAGS" ]]; then echo "Ollama is not responding at ${AUTHORITY}." >&2; exit 1; fi
@@ -40,13 +42,24 @@ if [[ "$WITH_SEARCH" == true ]]; then
   read -r -p "Enable optional search? SearXNG may forward queries to upstream engines. Type YES to continue: " ANSWER
   if [[ "$ANSWER" == YES ]]; then
     SEARCH_DOCKER_READY=true
-    if ! command -v docker >/dev/null 2>&1; then read -r -p "Install Docker Desktop with Homebrew? Type YES to continue: " ANSWER; if [[ "$ANSWER" == YES ]]; then brew install --cask docker; else SEARCH_DOCKER_READY=false; fi; fi
-    if [[ "$SEARCH_DOCKER_READY" == true ]] && ! docker info >/dev/null 2>&1; then read -r -p "Start Docker Desktop to enable search? Type YES to continue: " ANSWER; if [[ "$ANSWER" == YES ]]; then open -a Docker; else SEARCH_DOCKER_READY=false; fi; fi
+    if ! command -v docker >/dev/null 2>&1; then
+      read -r -p "Install Docker Desktop with Homebrew? Type YES to continue: " ANSWER
+      if [[ "$ANSWER" == YES ]]; then
+        if ! command -v brew >/dev/null 2>&1; then echo "Homebrew is required to install Docker Desktop; install it from https://brew.sh." >&2; SEARCH_DOCKER_READY=false
+        else brew install --cask docker; fi
+      else SEARCH_DOCKER_READY=false; fi
+    fi
     DOCKER_READY=false
+    if [[ "$SEARCH_DOCKER_READY" == true ]]; then
+      if ! docker info >/dev/null 2>&1; then
+        read -r -p "Start Docker Desktop to enable search? Type YES to continue: " ANSWER
+        if [[ "$ANSWER" == YES ]]; then open -a Docker
+        else SEARCH_DOCKER_READY=false; fi
+      fi
+    fi
     if [[ "$SEARCH_DOCKER_READY" == true ]]; then
       for _ in $(seq 1 60); do
         if docker info >/dev/null 2>&1; then DOCKER_READY=true; break; fi
-        if [[ -d /Applications/Docker.app ]]; then open -a Docker || true; fi
         sleep 2
       done
     fi
