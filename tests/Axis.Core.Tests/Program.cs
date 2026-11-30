@@ -631,13 +631,13 @@ static async Task SearXngHttpFailuresAreSurfaced()
 
 static Task SearchRegistrationIsOptional()
 {
-    var tools = new List<ITool> { new ReadTextFileTool([Directory.GetCurrentDirectory()]) };
+    var tools = SearchToolRegistration.CreateTools("false", null, []);
     True(!tools.Any(tool => tool.Definition.Name is "web_search" or "news_search"));
-    var provider = new SearXngWebSearchProvider(new HttpClient(new StubHttpHandler("""{"results":[]}""")));
-    tools.Add(new WebSearchTool(provider));
-    tools.Add(new NewsSearchTool(provider));
-    True(tools.Any(tool => tool.Definition.Name == "web_search"));
-    True(tools.Any(tool => tool.Definition.Name == "news_search"));
+    True(!SearchToolRegistration.IsEnabled(null, null));
+    Equal(true, SearchToolRegistration.IsEnabled("true", null));
+    var enabledTools = SearchToolRegistration.CreateTools("true", "http://127.0.0.1:8888/", []);
+    True(enabledTools.Any(tool => tool.Definition.Name == "web_search"));
+    True(enabledTools.Any(tool => tool.Definition.Name == "news_search"));
     return Task.CompletedTask;
 }
 

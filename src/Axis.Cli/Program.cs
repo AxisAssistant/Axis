@@ -55,27 +55,21 @@ var dataDirectory = Environment.GetEnvironmentVariable("AXIS_DATA_DIR");
 if (string.IsNullOrWhiteSpace(dataDirectory))
     dataDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Axis", "data");
 var memory = new SqliteMemoryStore(Path.Combine(dataDirectory, "memory.db"));
+var searchEnabled = SearchToolRegistration.IsEnabled(
+    Environment.GetEnvironmentVariable("AXIS_SEARCH_ENABLED"),
+    Environment.GetEnvironmentVariable("AXIS_SEARXNG_ENDPOINT"));
 var tools = new List<ITool> { new ReadTextFileTool(fileRoots) };
-var searchEnabled = bool.TryParse(Environment.GetEnvironmentVariable("AXIS_SEARCH_ENABLED"), out var configuredSearchEnabled)
-    ? configuredSearchEnabled
-    : !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("AXIS_SEARXNG_ENDPOINT"));
 if (searchEnabled)
 {
-    Uri searchEndpoint;
     try
     {
-        searchEndpoint = SearXngWebSearchProvider.ParseEndpoint(Environment.GetEnvironmentVariable("AXIS_SEARXNG_ENDPOINT"));
+        SearchToolRegistration.CreateTools("true", Environment.GetEnvironmentVariable("AXIS_SEARXNG_ENDPOINT"), tools);
     }
     catch (ArgumentException exception)
     {
         Console.Error.WriteLine($"Invalid local SearXNG endpoint: {exception.Message}");
         return 2;
     }
-    var searchHttpClient = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false });
-    AppDomain.CurrentDomain.ProcessExit += (_, _) => searchHttpClient.Dispose();
-    var searchProvider = new SearXngWebSearchProvider(searchHttpClient, searchEndpoint);
-    tools.Add(new WebSearchTool(searchProvider));
-    tools.Add(new NewsSearchTool(searchProvider));
 }
 using var weatherHttpClient = new HttpClient();
 tools.Add(new WeatherForecastTool(new OpenMeteoWeatherProvider(weatherHttpClient)));
