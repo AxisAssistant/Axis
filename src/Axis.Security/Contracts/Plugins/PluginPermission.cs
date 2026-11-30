@@ -13,6 +13,8 @@ public sealed record PluginPermissionGrant(
 {
     public bool Covers(PluginPermission required)
     {
+        ArgumentNullException.ThrowIfNull(required);
+
         if (!PluginPermissionEvaluator.IsRiskCompatible(Risk, required.Risk))
             return false;
         if (!string.Equals(Scope, required.Scope, StringComparison.OrdinalIgnoreCase))
@@ -33,13 +35,26 @@ public sealed record PluginInstallDecision(
 /// <summary>
 /// Evaluates a plugin's declared permissions against existing grants.
 /// Installation without new permissions is autonomous; new permissions require confirmation;
-/// prohibited permission-system or self-escalation risks fail closed.
+/// any risk class outside the grantable allowlist (permission-system changes, self-escalation,
+/// unknown or undefined values) fails closed.
 /// </summary>
 public static class PluginPermissionEvaluator
 {
-    public static bool IsProhibitedRisk(ToolRisk risk) =>
-        risk is ToolRisk.SelfPermissionEscalation or ToolRisk.PermissionSystemChange or ToolRisk.Unknown ||
-        !Enum.IsDefined(risk);
+    /// <summary>
+    /// Explicit allowlist of risk classes a plugin may be granted. A <see cref="ToolRisk"/> value
+    /// added later is prohibited for plugins until a person classifies it here.
+    /// </summary>
+    private static bool IsGrantableRisk(ToolRisk risk) => risk is
+        ToolRisk.ReadOnly or
+        ToolRisk.RoutineCommand or
+        ToolRisk.ReversibleWrite or
+        ToolRisk.PermanentDeletion or
+        ToolRisk.FinancialTransaction or
+        ToolRisk.SensitiveCommunication or
+        ToolRisk.SignificantSystemChange or
+        ToolRisk.ExternalSensitiveDisclosure;
+
+    public static bool IsProhibitedRisk(ToolRisk risk) => !IsGrantableRisk(risk);
 
     /// <summary>
     /// Compares risk categories explicitly rather than by enum ordinal.
@@ -53,13 +68,19 @@ public static class PluginPermissionEvaluator
     }
 
     public static PluginInstallDecision EvaluateInstallation(
-        PluginManifest manifest,
+        string pluginId,
+        IReadOnlyCollection<PluginPermission> requiredPermissions,
         IReadOnlyCollection<PluginPermissionGrant> grantedPermissions)
     {
-        ArgumentNullException.ThrowIfNull(manifest);
+        ArgumentException.ThrowIfNullOrWhiteSpace(pluginId);
+        ArgumentNullException.ThrowIfNull(requiredPermissions);
         ArgumentNullException.ThrowIfNull(grantedPermissions);
+        if (requiredPermissions.Any(permission => permission is null))
+            throw new ArgumentException("Required permissions must not contain null entries.", nameof(requiredPermissions));
+        if (grantedPermissions.Any(grant => grant is null))
+            throw new ArgumentException("Granted permissions must not contain null entries.", nameof(grantedPermissions));
 
-        var prohibited = manifest.RequiredPermissions
+        var prohibited = requiredPermissions
             .Where(permission => IsProhibitedRisk(permission.Risk))
             .ToArray();
         if (prohibited.Length > 0)
@@ -71,7 +92,7 @@ public static class PluginPermissionEvaluator
                 Reason: "Plugins cannot request self-permission escalation, permission-system changes, or unknown risk classes.");
         }
 
-        var uncovered = manifest.RequiredPermissions
+        var uncovered = requiredPermissions
             .Where(required => !grantedPermissions.Any(grant => grant.Covers(required)))
             .ToArray();
 
@@ -88,6 +109,6 @@ public static class PluginPermissionEvaluator
             RequiresUserApproval: true,
             IsProhibited: false,
             UncoveredPermissions: uncovered,
-            Reason: $"Plugin '{manifest.Id}' requires {uncovered.Length} new permission(s) and must be approved before installation.");
+            Reason: $"Plugin '{pluginId}' requires {uncovered.Length} new permission(s) and must be approved before installation.");
     }
 }

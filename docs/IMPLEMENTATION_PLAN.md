@@ -119,11 +119,12 @@ Dependency rule: Layer 1 depends on public application contracts; Layer 2 depend
 1. [x] **Documentation update:** Align `docs/IMPLEMENTATION_PLAN.md`, `docs/ARCHITECTURE.md`, and `README.md` with the shared-core + per-OS adapter architecture (Windows first, then macOS, Linux deferred), Avalonia UI, and Issue #2 decisions recorded in `AI_ASSISTANT_SPEC.md`.
 2. [x] **Existing code fixes for macOS/Linux:** Create `SqliteMemoryStore` data directories with owner-only (`0700`) permissions on macOS/Linux; verify target is a regular file before reading in `ReadTextFileTool`.
 3. [x] **Platform interfaces:** Define OS-touching interfaces and capability-availability reporting under `Axis.Core/Contracts/Platform/`.
-4. [x] **Plugin contracts:** Define out-of-process plugin contracts including declared permission manifests in `Axis.Core`.
+4. [x] **Plugin contracts:** Define out-of-process plugin contracts including declared permission manifests in `Axis.Core`. (The permission types and install-time evaluation later moved to `Axis.Security`; see item 9.)
 5. [x] **Permission isolation:** Separate `ExecutionGateway`, `PermissionPolicy`, `ExternalDataSensitivity`, and permission contracts into `Axis.Security` (`src/Axis.Security/`) outside assistant-modifiable scope *(approved by user)*.
 6. [x] **Platform.Windows & DI registration:** Create `Axis.Platform.Windows` (`net10.0-windows`) and register the active platform adapter in `Axis.Cli` based on OS detection.
 7. [x] **CI:** Run build and tests on both Windows and macOS via `.github/workflows/ci.yml`.
 8. [x] **macOS launch scripts:** Add `run-axis.sh` and `searxng/start.sh` / `searxng/stop.sh`.
+9. [x] **Plugin permission evaluation isolation:** Move `PluginPermission`, `PluginPermissionGrant`, `PluginInstallDecision`, and `PluginPermissionEvaluator` into `Axis.Security` (`src/Axis.Security/Contracts/Plugins/PluginPermission.cs`) with `EvaluateInstallation(string pluginId, IReadOnlyCollection<PluginPermission> requiredPermissions, IReadOnlyCollection<PluginPermissionGrant> grantedPermissions)` so `Axis.Security` does not reference `Axis.Core`. Grantable risk classes are an explicit allowlist (a `ToolRisk` value added later is prohibited for plugins until classified), and null permission entries are rejected (Issue #15) *(approved by user)*.
 
 ### Stage 4 — Desktop and voice
 
