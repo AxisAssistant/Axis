@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Xml.Linq;
 using Axis.Core.Application;
 using Axis.Core.Contracts;
 using Axis.Core.Contracts.Platform;
@@ -46,6 +47,8 @@ var tests = new (string Name, Func<Task> Run)[]
     ("plugins requesting new permissions require approval", PluginInstallRequiresApprovalForNewPermissions),
     ("plugin grants do not cover different risk categories by enum order", PluginGrantDoesNotCoverDifferentRiskCategory),
     ("plugins requesting prohibited risks are rejected even if granted", PluginInstallRejectsProhibitedRisks),
+    ("plugin grantable risks are an explicit allowlist", PluginGrantableRisksAreExplicitAllowlist),
+    ("plugin permission evaluator rejects invalid arguments", PluginPermissionEvaluatorRejectsInvalidArguments),
     ("permission gateway and policy are isolated in Axis.Security", PermissionSystemIsIsolatedInSecurityAssembly),
     ("null platform adapter reports capabilities as not implemented", NullPlatformAdapterReportsNotImplemented)
 };
@@ -569,7 +572,7 @@ static Task PluginInstallAutonomousWhenCovered()
         new PluginPermissionGrant("web:search", ToolRisk.ReadOnly)
     };
 
-    var decision = PluginPermissionEvaluator.EvaluateInstallation(manifest, grants);
+    var decision = PluginPermissionEvaluator.EvaluateInstallation(manifest.Id, manifest.RequiredPermissions, grants);
     True(!decision.IsProhibited);
     True(!decision.RequiresUserApproval);
     Equal(0, decision.UncoveredPermissions.Count);
@@ -586,7 +589,7 @@ static Task PluginGrantDoesNotCoverDifferentRiskCategory()
         new PluginPermissionGrant("account:manage", ToolRisk.FinancialTransaction)
     };
 
-    var decision = PluginPermissionEvaluator.EvaluateInstallation(manifest, grants);
+    var decision = PluginPermissionEvaluator.EvaluateInstallation(manifest.Id, manifest.RequiredPermissions, grants);
     True(!decision.IsProhibited);
     True(decision.RequiresUserApproval);
     Equal(1, decision.UncoveredPermissions.Count);
@@ -606,7 +609,7 @@ static Task PluginInstallRequiresApprovalForNewPermissions()
         new PluginPermissionGrant("files:read", ToolRisk.ReadOnly, Target: "notes")
     };
 
-    var decision = PluginPermissionEvaluator.EvaluateInstallation(manifest, grants);
+    var decision = PluginPermissionEvaluator.EvaluateInstallation(manifest.Id, manifest.RequiredPermissions, grants);
     True(!decision.IsProhibited);
     True(decision.RequiresUserApproval);
     Equal(2, decision.UncoveredPermissions.Count);
@@ -615,15 +618,54 @@ static Task PluginInstallRequiresApprovalForNewPermissions()
 
 static Task PluginInstallRejectsProhibitedRisks()
 {
-    foreach (var prohibitedRisk in new[] { ToolRisk.SelfPermissionEscalation, ToolRisk.PermissionSystemChange, ToolRisk.Unknown })
+    foreach (var prohibitedRisk in new[] { ToolRisk.SelfPermissionEscalation, ToolRisk.PermissionSystemChange, ToolRisk.Unknown, (ToolRisk)999 })
     {
         var manifest = SamplePluginManifest([new PluginPermission("core:policy", prohibitedRisk)]);
         var grants = new[] { new PluginPermissionGrant("core:policy", prohibitedRisk) };
-        var decision = PluginPermissionEvaluator.EvaluateInstallation(manifest, grants);
+        var decision = PluginPermissionEvaluator.EvaluateInstallation(manifest.Id, manifest.RequiredPermissions, grants);
         True(decision.IsProhibited);
         True(!decision.RequiresUserApproval);
         Equal(1, decision.UncoveredPermissions.Count);
     }
+    return Task.CompletedTask;
+}
+
+static Task PluginGrantableRisksAreExplicitAllowlist()
+{
+    var grantable = new HashSet<ToolRisk>
+    {
+        ToolRisk.ReadOnly,
+        ToolRisk.RoutineCommand,
+        ToolRisk.ReversibleWrite,
+        ToolRisk.PermanentDeletion,
+        ToolRisk.FinancialTransaction,
+        ToolRisk.SensitiveCommunication,
+        ToolRisk.SignificantSystemChange,
+        ToolRisk.ExternalSensitiveDisclosure
+    };
+    foreach (var risk in Enum.GetValues<ToolRisk>())
+    {
+        if (PluginPermissionEvaluator.IsProhibitedRisk(risk) == grantable.Contains(risk))
+            throw new InvalidOperationException($"Unexpected plugin risk classification for {risk}.");
+    }
+    True(PluginPermissionEvaluator.IsProhibitedRisk((ToolRisk)999));
+    True(PluginPermissionEvaluator.IsProhibitedRisk((ToolRisk)(-1)));
+    return Task.CompletedTask;
+}
+
+static Task PluginPermissionEvaluatorRejectsInvalidArguments()
+{
+    var permission = new PluginPermission("web:search", ToolRisk.ReadOnly);
+    var grant = new PluginPermissionGrant("web:search", ToolRisk.ReadOnly);
+
+    Throws<ArgumentNullException>(() => PluginPermissionEvaluator.EvaluateInstallation(null!, [], []));
+    Throws<ArgumentException>(() => PluginPermissionEvaluator.EvaluateInstallation("", [], []));
+    Throws<ArgumentException>(() => PluginPermissionEvaluator.EvaluateInstallation(" ", [], []));
+    Throws<ArgumentNullException>(() => PluginPermissionEvaluator.EvaluateInstallation("axis.plugin.sample", null!, []));
+    Throws<ArgumentNullException>(() => PluginPermissionEvaluator.EvaluateInstallation("axis.plugin.sample", [], null!));
+    Throws<ArgumentException>(() => PluginPermissionEvaluator.EvaluateInstallation("axis.plugin.sample", [permission, null!], [grant]));
+    Throws<ArgumentException>(() => PluginPermissionEvaluator.EvaluateInstallation("axis.plugin.sample", [permission], [grant, null!]));
+    Throws<ArgumentNullException>(() => grant.Covers(null!));
     return Task.CompletedTask;
 }
 
@@ -638,12 +680,50 @@ static Task PermissionSystemIsIsolatedInSecurityAssembly()
         typeof(PolicyOutcome),
         typeof(IPermissionPolicy),
         typeof(IUserApproval),
-        typeof(IExecutionGateway)
+        typeof(IExecutionGateway),
+        typeof(PluginPermission),
+        typeof(PluginPermissionGrant),
+        typeof(PluginInstallDecision),
+        typeof(PluginPermissionEvaluator)
     };
     foreach (var type in securityTypes)
         Equal("Axis.Security", type.Assembly.GetName().Name);
-    Equal("Axis.Core", typeof(AssistantOrchestrator).Assembly.GetName().Name);
+
+    var coreTypes = new[]
+    {
+        typeof(AssistantOrchestrator),
+        typeof(PluginManifest),
+        typeof(PluginProcessLaunchSpec),
+        typeof(PluginTransportKind)
+    };
+    foreach (var type in coreTypes)
+        Equal("Axis.Core", type.Assembly.GetName().Name);
+
+    // GetReferencedAssemblies only lists assemblies the compiled code uses, so also inspect the project
+    // file: an unused reference to Axis.Core would still break the isolation rule.
+    var securityReferences = typeof(PluginPermissionEvaluator).Assembly.GetReferencedAssemblies();
+    True(!securityReferences.Any(reference => string.Equals(reference.Name, "Axis.Core", StringComparison.OrdinalIgnoreCase)));
+
+    var securityProject = XDocument.Load(Path.Combine(FindRepositoryRoot(), "src", "Axis.Security", "Axis.Security.csproj"));
+    var referencedNames = securityProject.Descendants()
+        .Select(element => element.Attribute("Include")?.Value)
+        .OfType<string>()
+        .Select(include => include.Replace('\\', '/').Split('/').Last());
+    True(!referencedNames.Any(name =>
+        string.Equals(name, "Axis.Core", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(name, "Axis.Core.csproj", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(name, "Axis.Core.dll", StringComparison.OrdinalIgnoreCase)));
     return Task.CompletedTask;
+}
+
+static string FindRepositoryRoot()
+{
+    for (var directory = new DirectoryInfo(AppContext.BaseDirectory); directory is not null; directory = directory.Parent)
+    {
+        if (File.Exists(Path.Combine(directory.FullName, "Axis.sln")))
+            return directory.FullName;
+    }
+    throw new InvalidOperationException("Could not locate the repository root (Axis.sln).");
 }
 
 static Task NullPlatformAdapterReportsNotImplemented()
@@ -710,6 +790,24 @@ static void True(bool value)
 {
     if (!value)
         throw new InvalidOperationException("Expected condition to be true.");
+}
+
+static void Throws<TException>(Action action) where TException : Exception
+{
+    try
+    {
+        action();
+    }
+    catch (Exception exception)
+    {
+        // Exact match: ArgumentNullException derives from ArgumentException, so a subclass must not pass.
+        if (exception.GetType() == typeof(TException))
+            return;
+        throw new InvalidOperationException(
+            $"Expected {typeof(TException).Name} but {exception.GetType().Name} was thrown.", exception);
+    }
+
+    throw new InvalidOperationException($"Expected {typeof(TException).Name} to be thrown.");
 }
 
 sealed class FakeApproval(bool approved) : IUserApproval
