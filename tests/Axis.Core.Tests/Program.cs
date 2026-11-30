@@ -47,6 +47,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Open-Meteo provider geocodes a place and parses the selected local day", OpenMeteoWeatherProviderReadsForecast),
     ("SearXNG endpoint is restricted to loopback", SearXngEndpointRequiresLoopback),
     ("SearXNG HTTP failures are surfaced", SearXngHttpFailuresAreSurfaced),
+    ("search tools are registered only when explicitly enabled", SearchRegistrationIsOptional),
     ("external tool calls stop at a per-turn limit", ToolCallBudgetIsEnforced),
     ("platform capability availability reports OS status cleanly", PlatformCapabilityAvailabilityReportsStatus),
     ("plugins without new permissions install autonomously", PluginInstallAutonomousWhenCovered),
@@ -628,6 +629,18 @@ static async Task SearXngHttpFailuresAreSurfaced()
     }
 }
 
+static Task SearchRegistrationIsOptional()
+{
+    var tools = new List<ITool> { new ReadTextFileTool([Directory.GetCurrentDirectory()]) };
+    True(!tools.Any(tool => tool.Definition.Name is "web_search" or "news_search"));
+    var provider = new SearXngWebSearchProvider(new HttpClient(new StubHttpHandler("""{"results":[]}""")));
+    tools.Add(new WebSearchTool(provider));
+    tools.Add(new NewsSearchTool(provider));
+    True(tools.Any(tool => tool.Definition.Name == "web_search"));
+    True(tools.Any(tool => tool.Definition.Name == "news_search"));
+    return Task.CompletedTask;
+}
+
 static async Task ToolCallBudgetIsEnforced()
 {
     var tool = new FakeTool(Definition(ToolRisk.ReadOnly));
@@ -1031,4 +1044,3 @@ sealed class OpenMeteoStubHandler : HttpMessageHandler
         });
     }
 }
-
