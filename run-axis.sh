@@ -19,6 +19,7 @@ unset AXIS_SEARXNG_ENDPOINT || true
 
 DOTNET_BIN=""
 if [[ -x "$REPO_ROOT/.tools/dotnet/dotnet" ]]; then DOTNET_BIN="$REPO_ROOT/.tools/dotnet/dotnet"
+elif [[ -x "$HOME/.dotnet/dotnet" ]] && "$HOME/.dotnet/dotnet" --list-sdks | grep -Eq '(^|[[:space:]])10\.[0-9]+\.[0-9]+'; then DOTNET_BIN="$HOME/.dotnet/dotnet"
 elif command -v dotnet >/dev/null 2>&1 && dotnet --list-sdks | grep -Eq '(^|[[:space:]])10\.[0-9]+\.[0-9]+'; then DOTNET_BIN="$(command -v dotnet)"
 fi
 if [[ -z "$DOTNET_BIN" ]]; then echo "A .NET 10 SDK is required. Run ./install-macos.sh." >&2; exit 1; fi

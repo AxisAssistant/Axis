@@ -32,7 +32,10 @@ if (-not $dotnet) {
     $installScript = Join-Path ([IO.Path]::GetTempPath()) "axis-dotnet-install.ps1"
     Invoke-WebRequest https://dot.net/v1/dotnet-install.ps1 -OutFile $installScript
     & $installScript -Channel 10.0 -InstallDir (Join-Path $env:LOCALAPPDATA "Axis\dotnet")
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    if (-not (Test-Path -LiteralPath $userDotnet)) {
+        Write-Host ".NET 10 SDK installation did not produce '$userDotnet'." -ForegroundColor Red
+        exit 1
+    }
     $dotnet = $userDotnet
 }
 
