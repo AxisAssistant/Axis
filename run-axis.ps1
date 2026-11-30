@@ -61,9 +61,22 @@ try {
         exit $LASTEXITCODE
     }
 
+    $originalReasoningEffort = [Environment]::GetEnvironmentVariable("AXIS_MODEL_REASONING_EFFORT", "Process")
+    $setDefaultReasoningEffort = [string]::IsNullOrWhiteSpace($originalReasoningEffort) -and $env:AXIS_MODEL_THINKING -ne "true"
+    if ($setDefaultReasoningEffort) {
+        $env:AXIS_MODEL_REASONING_EFFORT = "none"
+    }
+
     Write-Host "Starting Axis with local model '$ModelName' and local SearXNG at $env:AXIS_SEARXNG_ENDPOINT."
     & $dotnet run --project $cliProject --no-build
     exit $LASTEXITCODE
 } finally {
     Pop-Location
+    if ($setDefaultReasoningEffort) {
+        if ($null -eq $originalReasoningEffort) {
+            Remove-Item Env:AXIS_MODEL_REASONING_EFFORT -ErrorAction SilentlyContinue
+        } else {
+            $env:AXIS_MODEL_REASONING_EFFORT = $originalReasoningEffort
+        }
+    }
 }

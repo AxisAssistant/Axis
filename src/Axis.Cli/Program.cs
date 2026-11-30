@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using System.Globalization;
 using Axis.Cli;
 using Axis.Core.Application;
 using Axis.Core.Contracts;
@@ -13,11 +14,20 @@ using Axis.Core.Models;
 
 var endpointText = Environment.GetEnvironmentVariable("AXIS_MODEL_ENDPOINT");
 var modelName = Environment.GetEnvironmentVariable("AXIS_MODEL_NAME");
-var modelThinkingEnabled = bool.TryParse(Environment.GetEnvironmentVariable("AXIS_MODEL_THINKING"), out var thinkingEnabled) && thinkingEnabled;
+var modelReasoningEffort = Environment.GetEnvironmentVariable("AXIS_MODEL_REASONING_EFFORT");
+if (string.IsNullOrWhiteSpace(modelReasoningEffort) &&
+    bool.TryParse(Environment.GetEnvironmentVariable("AXIS_MODEL_THINKING"), out var thinkingEnabled) && thinkingEnabled)
+    modelReasoningEffort = "high";
+if (modelReasoningEffort is not null && modelReasoningEffort is not ("none" or "low" or "medium" or "high"))
+{
+    Console.Error.WriteLine("AXIS_MODEL_REASONING_EFFORT must be one of: none, low, medium, high.");
+    return 2;
+}
 var maxModelOutputTokens = int.TryParse(Environment.GetEnvironmentVariable("AXIS_MODEL_MAX_OUTPUT_TOKENS"), out var configuredTokenLimit)
     ? configuredTokenLimit
     : 4096;
-ConfigureConsoleEncoding();
+var restoreConsoleEncoding = ConfigureConsoleEncoding();
+AppDomain.CurrentDomain.ProcessExit += (_, _) => restoreConsoleEncoding();
 if (maxModelOutputTokens is < 128 or > 32768)
 {
     Console.Error.WriteLine("AXIS_MODEL_MAX_OUTPUT_TOKENS must be between 128 and 32768.");
@@ -66,14 +76,17 @@ var gateway = new ExecutionGateway(
     new ToolRegistry(tools), new DefaultPermissionPolicy(), new ConsoleApproval());
 var orchestrator = new AssistantOrchestrator(model, tools, gateway, onToolCall: call =>
     Console.WriteLine($"[Tool call] {call.Name} {call.Arguments.GetRawText()}"),
-    disableModelThinking: !modelThinkingEnabled,
+    modelReasoningEffort: modelReasoningEffort,
     maxModelOutputTokens: maxModelOutputTokens);
 var transcript = new List<ConversationMessage>();
 CancellationTokenSource? activeTurn = null;
 Console.CancelKeyPress += (_, eventArgs) =>
 {
     if (activeTurn is null)
+    {
+        restoreConsoleEncoding();
         return;
+    }
     eventArgs.Cancel = true;
     activeTurn.Cancel();
 };
@@ -189,7 +202,10 @@ while (true)
             transcript.RemoveAt(transcript.Count - 1);
             transcript.Add(new("assistant", groundedAnswer));
         }
-        Console.WriteLine($"axis > {groundedAnswer ?? reply.Content}");
+        var finalAnswer = groundedAnswer ?? (string.IsNullOrWhiteSpace(reply.Content) && currentTurnMessages.Any(message => message.Role == "tool")
+            ? "A tool returned data, but the local model could not produce a complete summary. Try a shorter request, reduce conversation context, or increase AXIS_MODEL_MAX_OUTPUT_TOKENS."
+            : reply.Content);
+        Console.WriteLine($"axis > {finalAnswer}");
     }
     catch (OperationCanceledException) when (activeTurn?.IsCancellationRequested == true)
     {
@@ -222,6 +238,7 @@ static string? FormatNewsAnswer(IReadOnlyList<ConversationMessage> messages)
     var now = DateTimeOffset.UtcNow;
     var articles = new List<(string Title, string Url, string? Description, DateTimeOffset? PublishedAt)>();
     var knownUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    var hasUnverifiedDate = false;
     foreach (var message in newsToolMessages)
     {
         try
@@ -238,12 +255,25 @@ static string? FormatNewsAnswer(IReadOnlyList<ConversationMessage> messages)
                 var url = item.TryGetProperty("Url", out var urlElement) ? urlElement.GetString() : null;
                 var description = item.TryGetProperty("Description", out var descriptionElement) ? descriptionElement.GetString() : null;
                 DateTimeOffset? publishedAt = null;
+                var hasExplicitDateTimeZone = !item.TryGetProperty("HasExplicitPublicationTimeZone", out var timeZoneElement) ||
+                    timeZoneElement.ValueKind != JsonValueKind.False;
                 if (item.TryGetProperty("PublishedAt", out var publishedElement) &&
                     publishedElement.ValueKind == JsonValueKind.String &&
-                    DateTimeOffset.TryParse(publishedElement.GetString(), out var parsedDate))
+                    DateTimeOffset.TryParse(publishedElement.GetString(), CultureInfo.InvariantCulture,
+                        DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var parsedDate))
                     publishedAt = parsedDate;
-                if (publishedAt is { } date && (date > now.AddHours(1) || date < now.AddHours(-24)))
-                    continue;
+                if (publishedAt is { } date)
+                {
+                    if (!hasExplicitDateTimeZone && date > now.AddHours(1))
+                    {
+                        publishedAt = null;
+                        hasUnverifiedDate = true;
+                    }
+                    else if (NewsPublicationDatePolicy.IsOutsideLast24Hours(now, date, hasExplicitDateTimeZone))
+                    {
+                        continue;
+                    }
+                }
                 if (!string.IsNullOrWhiteSpace(title) && !string.IsNullOrWhiteSpace(url) && knownUrls.Add(url))
                     articles.Add((title, url, description, publishedAt));
             }
@@ -258,9 +288,9 @@ static string? FormatNewsAnswer(IReadOnlyList<ConversationMessage> messages)
         return "I couldn't verify any news articles published in the last 24 hours. Try a shorter or more specific query.";
 
     var allHaveDates = articles.All(article => article.PublishedAt.HasValue);
-    var output = new StringBuilder(allHaveDates
+    var output = new StringBuilder(allHaveDates && !hasUnverifiedDate
         ? "I can't determine a single biggest story from search ranking alone. Here are articles with source dates in the last 24 hours:"
-        : "I can't verify that every result is from the last 24 hours because some sources omit dates. Here are matching search results:");
+        : "I can't verify that every result is from the last 24 hours because some sources omit dates or time zones. Here are matching search results:");
     foreach (var article in articles.Take(4))
     {
         output.AppendLine().Append("- ").Append(article.Title);
@@ -273,41 +303,63 @@ static string? FormatNewsAnswer(IReadOnlyList<ConversationMessage> messages)
     return output.ToString();
 }
 
-static void ConfigureConsoleEncoding()
+static Action ConfigureConsoleEncoding()
 {
+    Encoding? originalInputEncoding = null;
+    Encoding? originalOutputEncoding = null;
+    var inputEncodingChanged = false;
+    var outputEncodingChanged = false;
+    var restored = false;
+    void Restore()
+    {
+        if (restored)
+            return;
+        restored = true;
+        try
+        {
+            if (inputEncodingChanged && originalInputEncoding is not null && !Console.IsInputRedirected)
+                Console.InputEncoding = originalInputEncoding;
+            if (outputEncodingChanged && originalOutputEncoding is not null && !Console.IsOutputRedirected)
+                Console.OutputEncoding = originalOutputEncoding;
+        }
+        catch (IOException)
+        {
+            // A console can detach before process shutdown.
+        }
+    }
+
     try
     {
-        var originalInputEncoding = Console.InputEncoding;
-        var originalOutputEncoding = Console.OutputEncoding;
+        originalInputEncoding = Console.InputEncoding;
+        originalOutputEncoding = Console.OutputEncoding;
         var interactiveInputEncoding = OperatingSystem.IsWindows()
             ? Encoding.Unicode
             : new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
         var interactiveOutputEncoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
 
-        if (!Console.IsInputRedirected)
-            Console.InputEncoding = interactiveInputEncoding;
-        if (!Console.IsOutputRedirected)
-            Console.OutputEncoding = interactiveOutputEncoding;
-
-        AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+        if (Console.IsInputRedirected)
+            Console.SetIn(new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: false)));
+        else
         {
-            try
-            {
-                if (!Console.IsInputRedirected)
-                    Console.InputEncoding = originalInputEncoding;
-                if (!Console.IsOutputRedirected)
-                    Console.OutputEncoding = originalOutputEncoding;
-            }
-            catch (IOException)
-            {
-                // A console can detach before process shutdown.
-            }
-        };
+            Console.InputEncoding = interactiveInputEncoding;
+            inputEncodingChanged = true;
+        }
+        if (Console.IsOutputRedirected)
+            Console.SetOut(new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: false)) { AutoFlush = true });
+        if (Console.IsErrorRedirected)
+            Console.SetError(new StreamWriter(Console.OpenStandardError(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: false)) { AutoFlush = true });
+        if (!Console.IsOutputRedirected)
+        {
+            Console.OutputEncoding = interactiveOutputEncoding;
+            outputEncodingChanged = true;
+        }
     }
     catch (IOException)
     {
         // Headless hosts and redirected harnesses may not expose a console handle.
+        Restore();
     }
+    return Restore;
 }
 
 static string? FormatWeatherAnswer(IReadOnlyList<ConversationMessage> messages)

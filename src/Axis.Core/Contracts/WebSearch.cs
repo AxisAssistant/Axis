@@ -1,6 +1,11 @@
 namespace Axis.Core.Contracts;
 
-public sealed record WebSearchResult(string Title, string Url, string Description, DateTimeOffset? PublishedAt = null);
+public sealed record WebSearchResult(
+    string Title,
+    string Url,
+    string Description,
+    DateTimeOffset? PublishedAt = null,
+    bool HasExplicitPublicationTimeZone = true);
 
 public interface IWebSearchProvider
 {

@@ -13,16 +13,7 @@ public sealed class OpenAiCompatibleLocalModel(HttpClient httpClient, Uri comple
 {
     public async Task<ModelTurn> GenerateAsync(ModelRequest request, CancellationToken cancellationToken)
     {
-        var payload = new
-        {
-            model = modelName,
-            messages = request.Messages.Select(ToWireMessage).ToArray(),
-            tools = request.Tools.Select(ToWireTool).ToArray(),
-            reasoning_effort = request.DisableThinking ? "none" : "high",
-            max_tokens = request.MaxOutputTokens
-        };
-
-        using var response = await httpClient.PostAsJsonAsync(completionEndpoint, payload, cancellationToken).ConfigureAwait(false);
+        using var response = await SendCompletionAsync(request, cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
         {
             var errorBody = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
@@ -40,9 +31,16 @@ public sealed class OpenAiCompatibleLocalModel(HttpClient httpClient, Uri comple
             !choices[0].TryGetProperty("message", out var message))
             throw new ModelProtocolException("Local model response did not contain a chat completion message.");
 
-        if (choices[0].TryGetProperty("finish_reason", out var finishReason) &&
-            finishReason.ValueKind == JsonValueKind.String && finishReason.GetString() == "length")
-            throw new ModelProtocolException($"Local model response reached its {request.MaxOutputTokens}-token output limit before completing. Increase AXIS_MODEL_MAX_OUTPUT_TOKENS or shorten the request.");
+        var hasToolResults = request.Messages.Any(item => item.Role == "tool");
+        var isLengthLimited = choices[0].TryGetProperty("finish_reason", out var finishReason) &&
+            finishReason.ValueKind == JsonValueKind.String && finishReason.GetString() == "length";
+        if (isLengthLimited)
+        {
+            if (hasToolResults && (!message.TryGetProperty("tool_calls", out var incompleteCalls) ||
+                                   incompleteCalls.ValueKind != JsonValueKind.Array || incompleteCalls.GetArrayLength() == 0))
+                return ModelTurn.Reply(string.Empty);
+            throw new ModelProtocolException($"Local model stopped at a token limit (response limit or model context window). Increase AXIS_MODEL_MAX_OUTPUT_TOKENS if the response cap is low, or reduce the conversation context.");
+        }
 
         string? content = null;
         if (message.TryGetProperty("content", out var contentElement) && contentElement.ValueKind == JsonValueKind.String)
@@ -71,8 +69,33 @@ public sealed class OpenAiCompatibleLocalModel(HttpClient httpClient, Uri comple
         }
 
         if (string.IsNullOrWhiteSpace(content) && calls.Count == 0)
+        {
+            if (hasToolResults)
+                return ModelTurn.Reply(string.Empty);
             throw new ModelProtocolException("Local model returned neither text nor tool calls.");
+        }
         return new(content, calls);
+    }
+
+    private async Task<HttpResponseMessage> SendCompletionAsync(ModelRequest request, CancellationToken cancellationToken)
+    {
+        var payload = new Dictionary<string, object?>
+        {
+            ["model"] = modelName,
+            ["messages"] = request.Messages.Select(ToWireMessage).ToArray(),
+            ["tools"] = request.Tools.Select(ToWireTool).ToArray(),
+            ["max_tokens"] = request.MaxOutputTokens
+        };
+        if (!string.IsNullOrWhiteSpace(request.ReasoningEffort))
+            payload["reasoning_effort"] = request.ReasoningEffort;
+
+        var response = await httpClient.PostAsJsonAsync(completionEndpoint, payload, cancellationToken).ConfigureAwait(false);
+        if (response.StatusCode != System.Net.HttpStatusCode.BadRequest || string.IsNullOrWhiteSpace(request.ReasoningEffort))
+            return response;
+
+        response.Dispose();
+        payload.Remove("reasoning_effort");
+        return await httpClient.PostAsJsonAsync(completionEndpoint, payload, cancellationToken).ConfigureAwait(false);
     }
 
     private static object ToWireMessage(ConversationMessage message)

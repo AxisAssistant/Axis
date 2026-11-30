@@ -13,7 +13,7 @@ public sealed record ConversationMessage(
 public sealed record ModelRequest(
     IReadOnlyList<ConversationMessage> Messages,
     IReadOnlyList<ToolDefinition> Tools,
-    bool DisableThinking = true,
+    string? ReasoningEffort = null,
     int MaxOutputTokens = 4096);
 
 public sealed record ModelToolCall(string Id, string Name, JsonElement Arguments);
