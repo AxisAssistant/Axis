@@ -108,12 +108,13 @@ public sealed class SearXngWebSearchProvider : IWebSearchProvider, INewsSearchPr
             var title = GetString(item, "title");
             var description = GetString(item, "content");
             var urlText = GetString(item, "url");
+            var publishedAt = GetDateTimeOffset(item, "publishedDate");
             if (title is null || urlText is null || !Uri.TryCreate(urlText, UriKind.Absolute, out var resultUri) ||
                 resultUri.Scheme is not ("https" or "http") || !string.IsNullOrEmpty(resultUri.UserInfo))
                 continue;
             var descriptionLimit = newsOnly ? 350 : 1_200;
             output.Add(new(title[..Math.Min(title.Length, 300)], resultUri.AbsoluteUri,
-                description is null ? string.Empty : description[..Math.Min(description.Length, descriptionLimit)]));
+                description is null ? string.Empty : description[..Math.Min(description.Length, descriptionLimit)], publishedAt));
         }
         return output;
     }
@@ -132,5 +133,11 @@ public sealed class SearXngWebSearchProvider : IWebSearchProvider, INewsSearchPr
     private static string? GetString(JsonElement item, string name) =>
         item.ValueKind == JsonValueKind.Object && item.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
             ? value.GetString()
+            : null;
+
+    private static DateTimeOffset? GetDateTimeOffset(JsonElement item, string name) =>
+        item.ValueKind == JsonValueKind.Object && item.TryGetProperty(name, out var value) &&
+        value.ValueKind == JsonValueKind.String && DateTimeOffset.TryParse(value.GetString(), out var parsed)
+            ? parsed
             : null;
 }

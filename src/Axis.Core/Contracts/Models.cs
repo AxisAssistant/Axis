@@ -10,7 +10,11 @@ public sealed record ConversationMessage(
     string? ToolCallId = null,
     IReadOnlyList<ModelToolCall>? ToolCalls = null);
 
-public sealed record ModelRequest(IReadOnlyList<ConversationMessage> Messages, IReadOnlyList<ToolDefinition> Tools);
+public sealed record ModelRequest(
+    IReadOnlyList<ConversationMessage> Messages,
+    IReadOnlyList<ToolDefinition> Tools,
+    bool DisableThinking = true,
+    int MaxOutputTokens = 4096);
 
 public sealed record ModelToolCall(string Id, string Name, JsonElement Arguments);
 

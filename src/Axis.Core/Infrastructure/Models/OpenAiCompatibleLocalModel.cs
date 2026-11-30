@@ -17,7 +17,9 @@ public sealed class OpenAiCompatibleLocalModel(HttpClient httpClient, Uri comple
         {
             model = modelName,
             messages = request.Messages.Select(ToWireMessage).ToArray(),
-            tools = request.Tools.Select(ToWireTool).ToArray()
+            tools = request.Tools.Select(ToWireTool).ToArray(),
+            think = !request.DisableThinking,
+            max_tokens = request.MaxOutputTokens
         };
 
         using var response = await httpClient.PostAsJsonAsync(completionEndpoint, payload, cancellationToken).ConfigureAwait(false);

@@ -23,6 +23,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("orchestrator routes tool calls through execution gateway", OrchestratorUsesGateway),
     ("terminal tool failures return without model-generated fallback", TerminalToolFailureStopsTurn),
     ("local HTTP adapter parses calls and preserves protocol IDs", LocalModelAdapterRoundTripsToolCalls),
+    ("local model adapter bounds output and disables thinking by default", LocalModelAdapterBoundsGeneration),
     ("memories persist and remain editable/deletable", MemoryPersistenceAndControls),
     ("memory search treats input as data", MemorySearchIsParameterized),
     ("memory search matches punctuated natural questions", MemorySearchMatchesNaturalQuestion),
@@ -37,6 +38,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("SearXNG adapter sends a bounded JSON query and parses results", SearXngSearchParsesResults),
     ("SearXNG news search requests news from the last day", SearXngNewsSearchFiltersRecentNews),
     ("SearXNG news snippets are bounded for the local context window", SearXngNewsSearchBoundsSnippets),
+    ("SearXNG news results preserve publication dates", SearXngNewsSearchPreservesPublicationDate),
     ("SearXNG retries an empty news search with a concise query", SearXngNewsSearchRetriesConciseQuery),
     ("Open-Meteo provider geocodes a place and parses the selected local day", OpenMeteoWeatherProviderReadsForecast),
     ("SearXNG endpoint is restricted to loopback", SearXngEndpointRequiresLoopback),
@@ -173,6 +175,21 @@ static async Task LocalModelAdapterRoundTripsToolCalls()
     using var request = JsonDocument.Parse(handler.RequestBody!);
     Equal("call-1", request.RootElement.GetProperty("messages")[1].GetProperty("tool_calls")[0].GetProperty("id").GetString());
     Equal("call-1", request.RootElement.GetProperty("messages")[2].GetProperty("tool_call_id").GetString());
+}
+
+static async Task LocalModelAdapterBoundsGeneration()
+{
+    var handler = new StubHttpHandler("""{"choices":[{"message":{"content":"Done.","tool_calls":[]}}]}""");
+    using var client = new HttpClient(handler);
+    var model = new OpenAiCompatibleLocalModel(client, new Uri("http://127.0.0.1:11434/v1/chat/completions"), "local-test");
+    await model.GenerateAsync(new([new("user", "Reply briefly")], [], MaxOutputTokens: 256), default);
+    using var request = JsonDocument.Parse(handler.RequestBody!);
+    Equal(false, request.RootElement.GetProperty("think").GetBoolean());
+    Equal(256, request.RootElement.GetProperty("max_tokens").GetInt32());
+    await model.GenerateAsync(new([new("user", "Reason carefully")], [], DisableThinking: false, MaxOutputTokens: 8192), default);
+    using var expandedRequest = JsonDocument.Parse(handler.RequestBody!);
+    Equal(true, expandedRequest.RootElement.GetProperty("think").GetBoolean());
+    Equal(8192, expandedRequest.RootElement.GetProperty("max_tokens").GetInt32());
 }
 
 static Task MemoryPersistenceAndControls()
@@ -460,6 +477,18 @@ static async Task SearXngNewsSearchBoundsSnippets()
     var results = await new SearXngWebSearchProvider(client).SearchNewsAsync("Japan economy", 2, default);
     Equal(1, results.Count);
     Equal(350, results[0].Description.Length);
+}
+
+static async Task SearXngNewsSearchPreservesPublicationDate()
+{
+    const string response = """
+        {"results":[{"title":"Dated headline","url":"https://example.com/news","content":"Snippet","publishedDate":"2026-11-30T12:00:00+09:00"}]}
+        """;
+    var handler = new StubHttpHandler(response);
+    using var client = new HttpClient(handler);
+    var results = await new SearXngWebSearchProvider(client).SearchNewsAsync("Japan news", 2, default);
+    Equal(1, results.Count);
+    Equal(new DateTimeOffset(2026, 11, 30, 12, 0, 0, TimeSpan.FromHours(9)), results[0].PublishedAt);
 }
 
 static async Task SearXngNewsSearchRetriesConciseQuery()

@@ -11,7 +11,9 @@ public sealed class AssistantOrchestrator(
     IExecutionGateway execution,
     int maxToolRounds = 4,
     int maxToolCallsPerTurn = 8,
-    Action<ToolCall>? onToolCall = null)
+    Action<ToolCall>? onToolCall = null,
+    bool disableModelThinking = true,
+    int maxModelOutputTokens = 4096)
 {
     public async Task<AssistantReply> RespondAsync(
         IReadOnlyList<ConversationMessage> priorMessages,
@@ -30,7 +32,8 @@ public sealed class AssistantOrchestrator(
         for (var round = 0; round < maxToolRounds; round++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var turn = await model.GenerateAsync(new(transcript, tools.Select(t => t.Definition).ToArray()), cancellationToken)
+            var turn = await model.GenerateAsync(new(
+                transcript, tools.Select(t => t.Definition).ToArray(), disableModelThinking, maxModelOutputTokens), cancellationToken)
                 .ConfigureAwait(false);
 
             if (turn.ToolCalls.Count == 0)

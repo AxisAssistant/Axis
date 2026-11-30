@@ -1,6 +1,6 @@
 namespace Axis.Core.Contracts;
 
-public sealed record WebSearchResult(string Title, string Url, string Description);
+public sealed record WebSearchResult(string Title, string Url, string Description, DateTimeOffset? PublishedAt = null);
 
 public interface IWebSearchProvider
 {
