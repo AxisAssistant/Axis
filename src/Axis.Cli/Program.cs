@@ -234,6 +234,18 @@ while (true)
     }
 }
 
+static bool ReadFlag(JsonElement item, string name) =>
+    !item.TryGetProperty(name, out var flag) || flag.ValueKind != JsonValueKind.False;
+
+static string FormatPublicationDate(PublicationDate date)
+{
+    if (!date.HasTimeOfDay)
+        return date.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + ", time unknown";
+    if (!date.HasExplicitTimeZone)
+        return date.Value.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) + ", time zone unknown";
+    return date.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm zzz", CultureInfo.InvariantCulture);
+}
+
 static string ComposeModelAnswer(AssistantReply reply, IReadOnlyList<ConversationMessage> currentTurnMessages)
 {
     const string limitAdvice = "Ask for a shorter answer, run /clear to reduce conversation context, or increase AXIS_MODEL_MAX_OUTPUT_TOKENS.";
@@ -270,9 +282,8 @@ static string? FormatNewsAnswer(IReadOnlyList<ConversationMessage> messages)
         return null;
 
     var now = DateTimeOffset.UtcNow;
-    var articles = new List<(string Title, string Url, string? Description, DateTimeOffset? PublishedAt)>();
+    var articles = new List<(string Title, string Url, string? Description, PublicationDate? PublishedAt, bool IsVerified)>();
     var knownUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-    var hasUnverifiedDate = false;
     foreach (var message in newsToolMessages)
     {
         try
@@ -288,27 +299,25 @@ static string? FormatNewsAnswer(IReadOnlyList<ConversationMessage> messages)
                 var title = item.TryGetProperty("Title", out var titleElement) ? titleElement.GetString() : null;
                 var url = item.TryGetProperty("Url", out var urlElement) ? urlElement.GetString() : null;
                 var description = item.TryGetProperty("Description", out var descriptionElement) ? descriptionElement.GetString() : null;
-                DateTimeOffset? publishedAt = null;
-                var hasExplicitDateTimeZone = !item.TryGetProperty("HasExplicitPublicationTimeZone", out var timeZoneElement) ||
-                    timeZoneElement.ValueKind != JsonValueKind.False;
+                PublicationDate? publishedAt = null;
                 if (item.TryGetProperty("PublishedAt", out var publishedElement) &&
                     publishedElement.ValueKind == JsonValueKind.String &&
-                    NewsPublicationDatePolicy.TryParsePublicationDate(publishedElement.GetString(), out var parsedDate, out _))
-                    publishedAt = parsedDate;
-                if (publishedAt is { } date)
+                    NewsPublicationDatePolicy.TryParsePublicationDate(publishedElement.GetString(), out var parsedDate))
                 {
-                    if (!hasExplicitDateTimeZone && date > now.AddHours(1))
+                    // The serialized value always carries an offset, so precision comes from the provider's flags.
+                    publishedAt = parsedDate with
                     {
-                        publishedAt = null;
-                        hasUnverifiedDate = true;
-                    }
-                    else if (NewsPublicationDatePolicy.IsOutsideLast24Hours(now, date, hasExplicitDateTimeZone))
-                    {
-                        continue;
-                    }
+                        HasExplicitTimeZone = ReadFlag(item, "HasExplicitPublicationTimeZone"),
+                        HasTimeOfDay = ReadFlag(item, "HasPublicationTimeOfDay")
+                    };
                 }
+                var recency = publishedAt is { } date
+                    ? NewsPublicationDatePolicy.Classify(now, date)
+                    : PublicationRecency.Unverified;
+                if (recency == PublicationRecency.OutsideLast24Hours)
+                    continue;
                 if (!string.IsNullOrWhiteSpace(title) && !string.IsNullOrWhiteSpace(url) && knownUrls.Add(url))
-                    articles.Add((title, url, description, publishedAt));
+                    articles.Add((title, url, description, publishedAt, recency == PublicationRecency.WithinLast24Hours));
             }
         }
         catch (JsonException)
@@ -320,15 +329,15 @@ static string? FormatNewsAnswer(IReadOnlyList<ConversationMessage> messages)
     if (articles.Count == 0)
         return "I couldn't verify any news articles published in the last 24 hours. Try a shorter or more specific query.";
 
-    var allHaveDates = articles.All(article => article.PublishedAt.HasValue);
-    var output = new StringBuilder(allHaveDates && !hasUnverifiedDate
+    var shownArticles = articles.Take(4).ToArray();
+    var output = new StringBuilder(shownArticles.All(article => article.IsVerified)
         ? "I can't determine a single biggest story from search ranking alone. Here are articles with source dates in the last 24 hours:"
         : "I can't verify that every result is from the last 24 hours because some sources omit dates or time zones. Here are matching search results:");
-    foreach (var article in articles.Take(4))
+    foreach (var article in shownArticles)
     {
         output.AppendLine().Append("- ").Append(article.Title);
         if (article.PublishedAt is { } publishedAt)
-            output.Append(" (").Append(publishedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm zzz", CultureInfo.InvariantCulture)).Append(')');
+            output.Append(" (").Append(FormatPublicationDate(publishedAt)).Append(')');
         output.Append(" — ").Append(article.Url);
         if (!string.IsNullOrWhiteSpace(article.Description))
             output.AppendLine().Append("  ").Append(article.Description[..Math.Min(article.Description.Length, 350)]);

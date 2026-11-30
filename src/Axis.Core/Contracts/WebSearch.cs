@@ -5,7 +5,8 @@ public sealed record WebSearchResult(
     string Url,
     string Description,
     DateTimeOffset? PublishedAt = null,
-    bool HasExplicitPublicationTimeZone = true);
+    bool HasExplicitPublicationTimeZone = true,
+    bool HasPublicationTimeOfDay = true);
 
 public interface IWebSearchProvider
 {

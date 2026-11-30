@@ -642,35 +642,43 @@ static async Task SearXngNewsSearchPreservesPublicationDate()
     Equal(DateTimeOffset.UtcNow.Offset, utcResults[0].PublishedAt!.Value.Offset);
     Equal(new DateTimeOffset(2026, 11, 30, 3, 0, 0, TimeSpan.Zero), utcResults[0].PublishedAt);
     True(!utcResults[0].HasExplicitPublicationTimeZone);
+    True(utcResults[0].HasPublicationTimeOfDay);
+
+    const string dateOnlyResponse = """
+        {"results":[{"title":"Dated only","url":"https://example.com/date-only","content":"Snippet","publishedDate":"2026-11-29"}]}
+        """;
+    using var dateOnlyClient = new HttpClient(new StubHttpHandler(dateOnlyResponse));
+    var dateOnlyResults = await new SearXngWebSearchProvider(dateOnlyClient).SearchNewsAsync("Japan news", 2, default);
+    True(!dateOnlyResults[0].HasExplicitPublicationTimeZone);
+    True(!dateOnlyResults[0].HasPublicationTimeOfDay);
 }
 
 static Task NewsPublicationDateDetectsTimeZones()
 {
-    True(NewsPublicationDatePolicy.TryParsePublicationDate("2026-11-30T03:00:00Z", out var utc, out var utcExplicit));
-    True(utcExplicit);
-    Equal(new DateTimeOffset(2026, 11, 30, 3, 0, 0, TimeSpan.Zero), utc);
+    True(NewsPublicationDatePolicy.TryParsePublicationDate("2026-11-30T03:00:00Z", out var utc));
+    True(utc.HasExplicitTimeZone && utc.HasTimeOfDay);
+    Equal(new DateTimeOffset(2026, 11, 30, 3, 0, 0, TimeSpan.Zero), utc.Value);
 
-    True(NewsPublicationDatePolicy.TryParsePublicationDate("2026-11-30 03:00:00 GMT", out var gmt, out var gmtExplicit));
-    True(gmtExplicit);
-    Equal(new DateTimeOffset(2026, 11, 30, 3, 0, 0, TimeSpan.Zero), gmt);
+    True(NewsPublicationDatePolicy.TryParsePublicationDate("2026-11-30 03:00:00 GMT", out var gmt));
+    True(gmt.HasExplicitTimeZone);
+    Equal(new DateTimeOffset(2026, 11, 30, 3, 0, 0, TimeSpan.Zero), gmt.Value);
 
-    True(NewsPublicationDatePolicy.TryParsePublicationDate("2026-11-30T12:00:00+09:00", out var jst, out var jstExplicit));
-    True(jstExplicit);
-    Equal(new DateTimeOffset(2026, 11, 30, 3, 0, 0, TimeSpan.Zero), jst);
-    Equal(TimeSpan.Zero, jst.Offset);
+    True(NewsPublicationDatePolicy.TryParsePublicationDate("2026-11-30T12:00:00+09:00", out var jst));
+    True(jst.HasExplicitTimeZone);
+    Equal(new DateTimeOffset(2026, 11, 30, 3, 0, 0, TimeSpan.Zero), jst.Value);
+    Equal(TimeSpan.Zero, jst.Value.Offset);
 
     // Hyphens in the date part are not mistaken for a negative UTC offset.
-    True(NewsPublicationDatePolicy.TryParsePublicationDate("2026-11-30 03:00", out var spaced, out var spacedExplicit));
-    True(!spacedExplicit);
-    Equal(new DateTimeOffset(2026, 11, 30, 3, 0, 0, TimeSpan.Zero), spaced);
+    True(NewsPublicationDatePolicy.TryParsePublicationDate("2026-11-30 03:00", out var spaced));
+    True(!spaced.HasExplicitTimeZone && spaced.HasTimeOfDay);
+    Equal(new DateTimeOffset(2026, 11, 30, 3, 0, 0, TimeSpan.Zero), spaced.Value);
 
-    True(NewsPublicationDatePolicy.TryParsePublicationDate("2026-11-29", out var dateOnly, out var dateOnlyExplicit));
-    True(!dateOnlyExplicit);
-    Equal(new DateTimeOffset(2026, 11, 29, 0, 0, 0, TimeSpan.Zero), dateOnly);
+    True(NewsPublicationDatePolicy.TryParsePublicationDate("2026-11-29", out var dateOnly));
+    True(!dateOnly.HasExplicitTimeZone && !dateOnly.HasTimeOfDay);
+    Equal(new DateTimeOffset(2026, 11, 29, 0, 0, 0, TimeSpan.Zero), dateOnly.Value);
 
-    True(!NewsPublicationDatePolicy.TryParsePublicationDate("not a date", out _, out var invalidExplicit));
-    True(!invalidExplicit);
-    True(!NewsPublicationDatePolicy.TryParsePublicationDate("  ", out _, out _));
+    True(!NewsPublicationDatePolicy.TryParsePublicationDate("not a date", out _));
+    True(!NewsPublicationDatePolicy.TryParsePublicationDate("  ", out _));
     return Task.CompletedTask;
 }
 
@@ -692,10 +700,27 @@ static Task ModelReasoningEffortIsNormalized()
 static Task NewsDateFilterHandlesUnknownTimeZones()
 {
     var now = new DateTimeOffset(2026, 11, 30, 12, 0, 0, TimeSpan.Zero);
-    True(!NewsPublicationDatePolicy.IsOutsideLast24Hours(now, now.AddHours(2), hasExplicitTimeZone: false));
-    True(NewsPublicationDatePolicy.IsOutsideLast24Hours(now, now.AddHours(2), hasExplicitTimeZone: true));
-    True(NewsPublicationDatePolicy.IsOutsideLast24Hours(now, now.AddHours(-25), hasExplicitTimeZone: false));
-    True(!NewsPublicationDatePolicy.IsOutsideLast24Hours(now, now.AddHours(-23), hasExplicitTimeZone: true));
+    PublicationRecency Classify(DateTimeOffset value, bool explicitZone, bool timeOfDay = true) =>
+        NewsPublicationDatePolicy.Classify(now, new PublicationDate(value, explicitZone, timeOfDay));
+
+    // Explicit time zones are checked against the exact 24-hour window.
+    Equal(PublicationRecency.WithinLast24Hours, Classify(now.AddHours(-23), explicitZone: true));
+    Equal(PublicationRecency.OutsideLast24Hours, Classify(now.AddHours(-25), explicitZone: true));
+    Equal(PublicationRecency.OutsideLast24Hours, Classify(now.AddHours(2), explicitZone: true));
+
+    // Without a time zone, nothing is reported as verified, even when it looks recent.
+    Equal(PublicationRecency.Unverified, Classify(now.AddHours(-2), explicitZone: false));
+    Equal(PublicationRecency.Unverified, Classify(now.AddHours(9), explicitZone: false));
+    // JST written without an offset: 30 hours old, but reads as 21 hours. It must not count as verified.
+    Equal(PublicationRecency.Unverified, Classify(now.AddHours(-21), explicitZone: false));
+    // Possible offsets span UTC-12..UTC+14, so 35 hours can still be within the window; 37 hours cannot.
+    Equal(PublicationRecency.Unverified, Classify(now.AddHours(-35), explicitZone: false));
+    Equal(PublicationRecency.OutsideLast24Hours, Classify(now.AddHours(-37), explicitZone: false));
+    Equal(PublicationRecency.OutsideLast24Hours, Classify(now.AddHours(16), explicitZone: false));
+
+    // A date-only value from yesterday (midnight reads as 36 hours ago) may still be within the window.
+    Equal(PublicationRecency.Unverified, Classify(new DateTimeOffset(2026, 11, 29, 0, 0, 0, TimeSpan.Zero), false, timeOfDay: false));
+    Equal(PublicationRecency.OutsideLast24Hours, Classify(new DateTimeOffset(2026, 11, 27, 0, 0, 0, TimeSpan.Zero), false, timeOfDay: false));
     return Task.CompletedTask;
 }
 

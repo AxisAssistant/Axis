@@ -121,14 +121,14 @@ public sealed class SearXngWebSearchProvider : IWebSearchProvider, INewsSearchPr
             var title = GetString(item, "title");
             var description = GetString(item, "content");
             var urlText = GetString(item, "url");
-            var publishedAt = GetDateTimeOffset(item, "publishedDate", out var hasExplicitPublicationTimeZone);
+            var publishedAt = GetPublicationDate(item, "publishedDate");
             if (title is null || urlText is null || !Uri.TryCreate(urlText, UriKind.Absolute, out var resultUri) ||
                 resultUri.Scheme is not ("https" or "http") || !string.IsNullOrEmpty(resultUri.UserInfo))
                 continue;
             var descriptionLimit = newsOnly ? 350 : 1_200;
             output.Add(new(title[..Math.Min(title.Length, 300)], resultUri.AbsoluteUri,
                 description is null ? string.Empty : description[..Math.Min(description.Length, descriptionLimit)],
-                publishedAt, hasExplicitPublicationTimeZone));
+                publishedAt?.Value, publishedAt?.HasExplicitTimeZone ?? true, publishedAt?.HasTimeOfDay ?? true));
         }
         return output;
     }
@@ -149,15 +149,10 @@ public sealed class SearXngWebSearchProvider : IWebSearchProvider, INewsSearchPr
             ? value.GetString()
             : null;
 
-    private static DateTimeOffset? GetDateTimeOffset(JsonElement item, string name, out bool hasExplicitTimeZone)
-    {
-        hasExplicitTimeZone = false;
-        if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty(name, out var value) ||
-            value.ValueKind != JsonValueKind.String)
-            return null;
-
-        return NewsPublicationDatePolicy.TryParsePublicationDate(value.GetString(), out var parsed, out hasExplicitTimeZone)
+    private static PublicationDate? GetPublicationDate(JsonElement item, string name) =>
+        item.ValueKind == JsonValueKind.Object && item.TryGetProperty(name, out var value) &&
+        value.ValueKind == JsonValueKind.String &&
+        NewsPublicationDatePolicy.TryParsePublicationDate(value.GetString(), out var parsed)
             ? parsed
             : null;
-    }
 }
