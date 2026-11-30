@@ -25,7 +25,16 @@ public static class NewsPublicationDatePolicy
     private static readonly TimeSpan FutureTolerance = TimeSpan.FromHours(1);
     private static readonly TimeSpan Window = TimeSpan.FromHours(24);
 
-    public static PublicationRecency Classify(DateTimeOffset now, PublicationDate date)
+    public static bool IsWithinRequestedWindow(DateTimeOffset now, PublicationDate date, TimeSpan window)
+    {
+        if (window <= TimeSpan.Zero || window > TimeSpan.FromDays(365))
+            throw new ArgumentOutOfRangeException(nameof(window));
+        return date.HasExplicitTimeZone && date.HasTimeOfDay &&
+               date.Value <= now + FutureTolerance && date.Value >= now - window;
+    }
+
+
+public static PublicationRecency Classify(DateTimeOffset now, PublicationDate date)
     {
         if (date.HasExplicitTimeZone && date.HasTimeOfDay)
             return date.Value > now + FutureTolerance || date.Value < now - Window

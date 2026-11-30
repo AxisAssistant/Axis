@@ -40,19 +40,27 @@ public sealed class SearXngWebSearchProvider : IWebSearchProvider, INewsSearchPr
     }
 
     public async Task<IReadOnlyList<WebSearchResult>> SearchAsync(string query, int resultCount, CancellationToken cancellationToken)
-        => await SearchCoreAsync(query, resultCount, newsOnly: false, cancellationToken).ConfigureAwait(false);
+        => await SearchCoreAsync(query, resultCount, newsOnly: false, newsDays: 0, cancellationToken).ConfigureAwait(false);
 
     public async Task<IReadOnlyList<WebSearchResult>> SearchNewsAsync(string query, int resultCount, CancellationToken cancellationToken)
-    {
-        var results = await SearchCoreAsync(query, resultCount, newsOnly: true, cancellationToken).ConfigureAwait(false);
-        if (results.Count > 0)
-            return results;
+        => await SearchNewsAsync(query, resultCount, TimeSpan.FromHours(24), false, cancellationToken).ConfigureAwait(false);
 
-        var fallbackQuery = BuildNewsFallbackQuery(query);
-        return fallbackQuery.Equals(query, StringComparison.OrdinalIgnoreCase)
-            ? results
-            : await SearchCoreAsync(fallbackQuery, resultCount, newsOnly: true, cancellationToken).ConfigureAwait(false);
+    public async Task<IReadOnlyList<WebSearchResult>> SearchNewsAsync(string query, int resultCount, TimeSpan window, bool generalNews, CancellationToken cancellationToken)
+    {
+        if (window <= TimeSpan.Zero || window > TimeSpan.FromDays(365)) throw new ArgumentOutOfRangeException(nameof(window));
+        var effectiveQuery = generalNews ? query + " -gossip -celebrity -tabloid" : query;
+        var rangeDays = (int)Math.Ceiling(window.TotalDays);
+        var results = await SearchCoreAsync(effectiveQuery, resultCount, true, rangeDays, cancellationToken).ConfigureAwait(false);
+        var filtered = FilterByWindow(results, window);
+        if (filtered.Count > 0) return filtered;
+        var fallbackQuery = BuildNewsFallbackQuery(effectiveQuery);
+        return fallbackQuery.Equals(effectiveQuery, StringComparison.OrdinalIgnoreCase) ? filtered :
+            FilterByWindow(await SearchCoreAsync(fallbackQuery, resultCount, true, rangeDays, cancellationToken).ConfigureAwait(false), window);
     }
+
+    private static IReadOnlyList<WebSearchResult> FilterByWindow(IReadOnlyList<WebSearchResult> results, TimeSpan window) =>
+        results.Where(result => result.PublishedAt is not null && NewsPublicationDatePolicy.IsWithinRequestedWindow(DateTimeOffset.UtcNow,
+            new PublicationDate(result.PublishedAt.Value, result.HasExplicitPublicationTimeZone, result.HasPublicationTimeOfDay), window)).ToArray();
 
     private static string BuildNewsFallbackQuery(string query)
     {
@@ -136,7 +144,7 @@ public sealed class SearXngWebSearchProvider : IWebSearchProvider, INewsSearchPr
         System.Text.RegularExpressions.RegexOptions.CultureInvariant);
 
     private async Task<IReadOnlyList<WebSearchResult>> SearchCoreAsync(
-        string query, int resultCount, bool newsOnly, CancellationToken cancellationToken)
+        string query, int resultCount, bool newsOnly, int newsDays, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(query);
         if (query.Length > MaxQueryLength || query.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length > MaxWords)
@@ -148,7 +156,7 @@ public sealed class SearXngWebSearchProvider : IWebSearchProvider, INewsSearchPr
         var builder = new UriBuilder(endpoint)
         {
             Query = $"q={Uri.EscapeDataString(query)}&format=json" +
-                (newsOnly ? "&categories=news&time_range=day" : string.Empty)
+                (newsOnly ? $"&categories=news&time_range={(newsDays <= 1 ? "day" : newsDays <= 7 ? "week" : newsDays <= 30 ? "month" : "year")}" : string.Empty)
         };
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(RequestTimeout);

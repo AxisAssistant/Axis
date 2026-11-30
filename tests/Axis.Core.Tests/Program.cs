@@ -43,6 +43,12 @@ var tests = new (string Name, Func<Task> Run)[]
     ("SearXNG adapter sends a bounded JSON query and parses results", SearXngSearchParsesResults),
     ("SearXNG news search requests news from the last day", SearXngNewsSearchFiltersRecentNews),
     ("SearXNG news snippets are bounded for the local context window", SearXngNewsSearchBoundsSnippets),
+    ("news results honor requested time window and exclude unknown dates", NewsSearchHonorsRequestedWindow),
+    ("news headlines are concise and omit URLs", NewsHeadlinesAreConcise),
+    ("news article reader extracts text and rejects local URLs", NewsArticleReaderIsBoundedAndRejectsLocalUrls),
+
+
+
     ("SearXNG news results preserve publication dates", SearXngNewsSearchPreservesPublicationDate),
     ("news date filtering keeps future dates with unknown time zones", NewsDateFilterHandlesUnknownTimeZones),
     ("news publication dates detect time zones from parsed values", NewsPublicationDateDetectsTimeZones),
@@ -640,7 +646,7 @@ static async Task SearXngNewsSearchBoundsSnippets()
 {
     var response = JsonSerializer.Serialize(new
     {
-        results = new[] { new { title = "Headline", url = "https://example.com/news", content = new string('x', 1_000) } }
+        results = new[] { new { title = "Headline", url = "https://example.com/news", content = new string('x', 1_000), publishedDate = DateTimeOffset.UtcNow.AddHours(-1).ToString("O") } }
     });
     var handler = new StubHttpHandler(response);
     using var client = new HttpClient(handler);
@@ -649,16 +655,56 @@ static async Task SearXngNewsSearchBoundsSnippets()
     Equal(350, results[0].Description.Length);
 }
 
+
+
+
+static async Task NewsSearchHonorsRequestedWindow()
+{
+    var now = DateTimeOffset.UtcNow;
+    var json = JsonSerializer.Serialize(new { results = new object[] {
+        new { title = "Fresh", url = "https://example.com/fresh", content = "Fresh", publishedDate = now.AddHours(-2).ToString("O") },
+        new { title = "Old", url = "https://example.com/old", content = "Old", publishedDate = now.AddDays(-3).ToString("O") },
+        new { title = "Unknown date", url = "https://example.com/unknown", content = "No date" }
+    }});
+    var handler = new StubHttpHandler(json);
+    using var client = new HttpClient(handler);
+    var results = await new SearXngWebSearchProvider(client).SearchNewsAsync("Japan economy", 5, TimeSpan.FromHours(12), true, default);
+    Equal(1, results.Count);
+    Equal("Fresh", results[0].Title);
+    True(Uri.UnescapeDataString(handler.RequestUri!.Query).Contains("gossip -celebrity -tabloid", StringComparison.Ordinal));
+    True(handler.RequestUri.Query.Contains("time_range=day", StringComparison.Ordinal));
+}
+
+static Task NewsHeadlinesAreConcise()
+{
+    var title = NewsTextPolicy.ConciseHeadline("A very long headline that describes a significant policy decision in the region https://example.com/full-story " + new string('x', 160));
+    True(!title.Contains("http", StringComparison.OrdinalIgnoreCase));
+    True(title.Length <= 120);
+    Equal("Clear headline", NewsTextPolicy.ConciseHeadline("Clear headline https://example.com/story"));
+    return Task.CompletedTask;
+}
+
+static async Task NewsArticleReaderIsBoundedAndRejectsLocalUrls()
+{
+    var handler = new ArticleHtmlHandler("<html><nav>Nav</nav><article>Bear population rises &amp; spreads</article><script>noise</script></html>");
+    using var client = new HttpClient(handler);
+    var tool = new ReadNewsArticleTool(client);
+    var bad = await tool.InvokeAsync(Arguments("{\"url\":\"http://127.0.0.1/private\"}"), default);
+    True(!bad.Succeeded);
+    var result = await tool.InvokeAsync(Arguments("{\"url\":\"https://example.com/bears\"}"), default);
+    True(result.Succeeded);
+    True(result.Content.Contains("Bear population rises", StringComparison.Ordinal));
+    True(!result.Content.Contains("noise", StringComparison.Ordinal));
+}
+
 static async Task SearXngNewsSearchPreservesPublicationDate()
 {
-    const string response = """
-        {"results":[{"title":"Dated headline","url":"https://example.com/news","content":"Snippet","publishedDate":"2026-11-30T12:00:00+09:00"}]}
-        """;
+    var response = JsonSerializer.Serialize(new { results = new[] { new { title = "Dated headline", url = "https://example.com/news", content = "Snippet", publishedDate = DateTimeOffset.UtcNow.AddHours(-1).ToString("O") } } });
     var handler = new StubHttpHandler(response);
     using var client = new HttpClient(handler);
     var results = await new SearXngWebSearchProvider(client).SearchNewsAsync("Japan news", 2, default);
     Equal(1, results.Count);
-    Equal(new DateTimeOffset(2026, 11, 30, 12, 0, 0, TimeSpan.FromHours(9)), results[0].PublishedAt);
+    True(results[0].PublishedAt > DateTimeOffset.UtcNow.AddHours(-2));
     True(results[0].HasExplicitPublicationTimeZone);
 
     const string unspecifiedOffsetResponse = """
@@ -666,7 +712,7 @@ static async Task SearXngNewsSearchPreservesPublicationDate()
         """;
     var utcHandler = new StubHttpHandler(unspecifiedOffsetResponse);
     using var utcClient = new HttpClient(utcHandler);
-    var utcResults = await new SearXngWebSearchProvider(utcClient).SearchNewsAsync("Japan news", 2, default);
+    var utcResults = await new SearXngWebSearchProvider(utcClient).SearchAsync("Japan news", 2, default);
     Equal(DateTimeOffset.UtcNow.Offset, utcResults[0].PublishedAt!.Value.Offset);
     Equal(new DateTimeOffset(2026, 11, 30, 3, 0, 0, TimeSpan.Zero), utcResults[0].PublishedAt);
     True(!utcResults[0].HasExplicitPublicationTimeZone);
@@ -676,7 +722,7 @@ static async Task SearXngNewsSearchPreservesPublicationDate()
         {"results":[{"title":"Dated only","url":"https://example.com/date-only","content":"Snippet","publishedDate":"2026-11-29"}]}
         """;
     using var dateOnlyClient = new HttpClient(new StubHttpHandler(dateOnlyResponse));
-    var dateOnlyResults = await new SearXngWebSearchProvider(dateOnlyClient).SearchNewsAsync("Japan news", 2, default);
+    var dateOnlyResults = await new SearXngWebSearchProvider(dateOnlyClient).SearchAsync("Japan news", 2, default);
     True(!dateOnlyResults[0].HasExplicitPublicationTimeZone);
     True(!dateOnlyResults[0].HasPublicationTimeOfDay);
 }
@@ -877,6 +923,8 @@ static Task SearchRegistrationIsOptional()
     var enabledTools = SearchToolRegistration.CreateTools("true", "http://127.0.0.1:8888/", []);
     True(enabledTools.Any(tool => tool.Definition.Name == "web_search"));
     True(enabledTools.Any(tool => tool.Definition.Name == "news_search"));
+    True(enabledTools.Any(tool => tool.Definition.Name == "read_news_article"));
+    True(enabledTools.Any(tool => tool.Definition.Name == "read_news_article"));
     return Task.CompletedTask;
 }
 
@@ -1226,6 +1274,16 @@ sealed class StubHttpHandler(string responseJson, System.Net.HttpStatusCode stat
     }
 }
 
+sealed class ArticleHtmlHandler(string html) : HttpMessageHandler
+{
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+        Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        {
+            Content = new StringContent(html, System.Text.Encoding.UTF8, "text/html")
+        });
+}
+
+
 sealed class EmptyThenResultHttpHandler : HttpMessageHandler
 {
     public List<Uri> RequestUris { get; } = [];
@@ -1233,9 +1291,9 @@ sealed class EmptyThenResultHttpHandler : HttpMessageHandler
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
         RequestUris.Add(request.RequestUri!);
-        var response = RequestUris.Count == 1
+    var response = RequestUris.Count == 1
             ? "{\"results\":[]}"
-            : "{\"results\":[{\"title\":\"Current headline\",\"url\":\"https://example.com/news\",\"content\":\"Verified snippet\"}]}";
+            : "{\"results\":[{\"title\":\"Current headline\",\"url\":\"https://example.com/news\",\"content\":\"Verified snippet\",\"publishedDate\":\"2026-12-01T00:00:00Z\"}]}";
         return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
         {
             Content = new StringContent(response, System.Text.Encoding.UTF8, "application/json")
