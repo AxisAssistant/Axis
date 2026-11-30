@@ -200,17 +200,20 @@ while (true)
         var newsAnswer = weatherAnswer is null && IsNewsQuestion(text) ? FormatNewsAnswer(currentTurnMessages) : null;
         var groundedAnswer = weatherAnswer ?? newsAnswer;
         var finalAnswer = groundedAnswer ?? ComposeModelAnswer(reply, currentTurnMessages);
-        transcript = reply.Transcript
-            .Where(message => message.Role is "user" or "assistant" && message.ToolCalls is null)
-            .ToList();
-        // Never replay empty model text. A truncated reply is kept without the notice, so the model does not imitate it.
-        var historyAnswer = groundedAnswer is null && reply.IsTruncated && !string.IsNullOrWhiteSpace(reply.Content)
-            ? reply.Content
-            : finalAnswer;
-        if (transcript.Count > 0 && transcript[^1].Role == "assistant" && transcript[^1].Content != historyAnswer)
+        // When the model produced no text and there is no grounded answer, only a canned notice was shown. That turn
+        // is left out of the history, so neither empty text nor the notice is replayed to the model.
+        if (groundedAnswer is not null || !string.IsNullOrWhiteSpace(reply.Content))
         {
-            transcript.RemoveAt(transcript.Count - 1);
-            transcript.Add(new("assistant", historyAnswer));
+            transcript = reply.Transcript
+                .Where(message => message.Role is "user" or "assistant" && message.ToolCalls is null)
+                .ToList();
+            // A truncated reply is kept without the cut-off notice, so the model does not imitate it.
+            var historyAnswer = groundedAnswer ?? reply.Content;
+            if (transcript.Count > 0 && transcript[^1].Role == "assistant" && transcript[^1].Content != historyAnswer)
+            {
+                transcript.RemoveAt(transcript.Count - 1);
+                transcript.Add(new("assistant", historyAnswer));
+            }
         }
         Console.WriteLine($"axis > {finalAnswer}");
     }
