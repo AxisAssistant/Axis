@@ -49,6 +49,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("model reasoning effort setting is normalized", ModelReasoningEffortIsNormalized),
     ("SearXNG retries an empty news search with a concise query", SearXngNewsSearchRetriesConciseQuery),
     ("SearXNG Japanese fallback stays in Japanese", SearXngJapaneseNewsFallbackStaysJapanese),
+    ("SearXNG fallback handles natural Japanese and non-Japanese CJK queries", SearXngNewsFallbackHandlesNaturalQueries),
     ("Open-Meteo provider geocodes a place and parses the selected local day", OpenMeteoWeatherProviderReadsForecast),
     ("SearXNG endpoint is restricted to loopback", SearXngEndpointRequiresLoopback),
     ("SearXNG HTTP failures are surfaced", SearXngHttpFailuresAreSurfaced),
@@ -745,6 +746,34 @@ static async Task SearXngJapaneseNewsFallbackStaysJapanese()
     var fallbackQuery = Uri.UnescapeDataString(handler.RequestUris[1].Query);
     True(fallbackQuery.Contains("q=日本 ニュース", StringComparison.Ordinal));
     True(!fallbackQuery.Contains(" news", StringComparison.OrdinalIgnoreCase));
+}
+
+static async Task SearXngNewsFallbackHandlesNaturalQueries()
+{
+    async Task<string?> FallbackFor(string query)
+    {
+        var handler = new EmptyThenResultHttpHandler();
+        using var client = new HttpClient(handler);
+        await new SearXngWebSearchProvider(client).SearchNewsAsync(query, 5, default);
+        if (handler.RequestUris.Count < 2)
+            return null;
+        var parameters = Uri.UnescapeDataString(handler.RequestUris[1].Query);
+        var start = parameters.IndexOf("q=", StringComparison.Ordinal) + 2;
+        return parameters[start..parameters.IndexOf('&', start)];
+    }
+
+    // Unsegmented sentences: filler phrases, particles, and full-width punctuation are removed.
+    Equal("日本 ニュース", await FallbackFor("今日の日本のニュースを教えて"));
+    Equal("円安 ニュース", await FallbackFor("円安についての最新ニュースを教えてください。"));
+    Equal("東京 天気 ニュース", await FallbackFor("東京の天気、何があった？"));
+    // One-character CJK words survive.
+    Equal("円 ニュース", await FallbackFor("円 ニュース 今日"));
+    // Particle characters inside hiragana words (the と in ひとり) are not treated as separators.
+    Equal("ひとり暮らし ニュース", await FallbackFor("ひとり暮らし 速報"));
+    // Kanji-only Chinese gets neither Japanese nor English terms added.
+    Equal("中国 新闻", await FallbackFor("中国 新闻 今日"));
+    // A query that only consists of subject words in another language is not retried unchanged.
+    Equal(null, await FallbackFor("中国 新闻"));
 }
 
 static async Task OpenMeteoWeatherProviderReadsForecast()

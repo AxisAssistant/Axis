@@ -56,32 +56,73 @@ public sealed class SearXngWebSearchProvider : IWebSearchProvider, INewsSearchPr
 
     private static string BuildNewsFallbackQuery(string query)
     {
-        var subject = query.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
+        var language = DetectQueryLanguage(query);
+        var text = language == QueryLanguage.Japanese ? StripJapaneseFillers(query) : query;
+        var subject = text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
             .Select(word => word.Trim('?', ',', '.', ':', ';', '!', '\'', '"', '(', ')').Replace("'s", string.Empty, StringComparison.OrdinalIgnoreCase))
-            .Where(word => word.Length > 1 && !word.All(char.IsDigit) && !NewsQueryStopWords.Contains(word))
+            // CJK words carry meaning in one character (円, 米, 雨), so only short Latin words are dropped.
+            .Where(word => (word.Length > 1 || (word.Length == 1 && !char.IsAscii(word[0]))) &&
+                           !word.All(char.IsDigit) && !NewsQueryStopWords.Contains(word))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .Take(5)
             .ToArray();
         var fallback = string.Join(' ', subject);
-        if (fallback.Length == 0)
-            return ContainsJapanese(query) ? "ニュース" : "news today";
-        if (ContainsJapanese(query))
+        switch (language)
         {
-            if (!fallback.Contains("ニュース", StringComparison.Ordinal))
-                fallback += " ニュース";
+            case QueryLanguage.Japanese:
+                if (fallback.Length == 0)
+                    return "ニュース";
+                return fallback.Contains("ニュース", StringComparison.Ordinal) ? fallback : fallback + " ニュース";
+            case QueryLanguage.English:
+                if (fallback.Length == 0)
+                    return "news today";
+                if (!fallback.Contains("news", StringComparison.OrdinalIgnoreCase))
+                    fallback += " news";
+                if (!fallback.Contains("today", StringComparison.OrdinalIgnoreCase))
+                    fallback += " today";
+                return fallback;
+            default:
+                // Other languages: drop filler words only; adding English or Japanese terms would change the language.
+                return fallback.Length == 0 ? query : fallback;
         }
-        else
-        {
-            if (!fallback.Contains("news", StringComparison.OrdinalIgnoreCase))
-                fallback += " news";
-            if (!fallback.Contains("today", StringComparison.OrdinalIgnoreCase))
-                fallback += " today";
-        }
-        return fallback;
     }
 
-    private static bool ContainsJapanese(string text) => text.Any(character =>
-        character is >= '\u3040' and <= '\u30ff' or >= '\u3400' and <= '\u9fff');
+    private enum QueryLanguage { English, Japanese, Other }
+
+    // Kana is unique to Japanese; kanji alone may be Chinese, so it does not count.
+    private static QueryLanguage DetectQueryLanguage(string text) =>
+        text.Any(character => character is >= '\u3040' and <= '\u30ff') ? QueryLanguage.Japanese
+        : text.All(character => char.IsAscii(character)) ? QueryLanguage.English
+        : QueryLanguage.Other;
+
+    /// <summary>
+    /// Removes request and time phrases from unsegmented Japanese text, then splits on punctuation and on
+    /// particles that sit between non-hiragana words, e.g. 「今日の日本のニュースを教えて」 becomes 「 日本 」.
+    /// </summary>
+    private static string StripJapaneseFillers(string query)
+    {
+        var builder = new System.Text.StringBuilder(query.Length);
+        foreach (var character in query)
+            builder.Append(char.IsPunctuation(character) || char.IsSymbol(character) ? ' ' : character);
+        var text = builder.ToString();
+        foreach (var phrase in JapaneseNewsFillerPhrases)
+            text = text.Replace(phrase, " ", StringComparison.Ordinal);
+        return JapaneseParticleRun.Replace(text, " ");
+    }
+
+    private static readonly string[] JapaneseNewsFillerPhrases =
+    [
+        // Longest first, so shorter phrases do not split longer ones.
+        "教えてください", "ありましたか", "知りたいです", "ありますか", "でしょうか", "ヘッドライン",
+        "について", "知りたい", "ありました", "あった", "ください", "ですか", "教えて",
+        "ニュース", "出来事", "見出し", "トップ", "最新", "最近", "速報", "話題", "今日", "本日", "昨日", "主な", "何が", "何か"
+    ];
+
+    // A run of particles bordered by non-hiragana text (or the ends) separates words; particles inside
+    // hiragana words, such as the と in ひと, are left alone.
+    private static readonly System.Text.RegularExpressions.Regex JapaneseParticleRun = new(
+        @"(?<!\p{IsHiragana})[のをはがにでとへやも]+(?!\p{IsHiragana})",
+        System.Text.RegularExpressions.RegexOptions.CultureInvariant);
 
     private async Task<IReadOnlyList<WebSearchResult>> SearchCoreAsync(
         string query, int resultCount, bool newsOnly, CancellationToken cancellationToken)
