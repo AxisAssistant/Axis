@@ -125,6 +125,9 @@ public sealed class ReadNewsArticleTool(HttpClient httpClient) : ITool
                     return ToolResult.Failure("article_unavailable", "The article server returned an invalid redirect location.", stopTurn: true);
                 if (!IsSameSiteRedirect(current, next))
                     return ToolResult.Failure("article_unavailable", "The article server redirected to a different site.", stopTurn: true);
+                // Sites send removed articles to their front page; its text must not be passed off as the article.
+                if (next.AbsolutePath == "/" && uri.AbsolutePath != "/")
+                    return ToolResult.Failure("article_unavailable", "The article is no longer available: the server redirected to the site's front page.", stopTurn: true);
                 current = string.IsNullOrEmpty(next.Fragment) ? next : new UriBuilder(next) { Fragment = string.Empty }.Uri;
             }
             if (!response.IsSuccessStatusCode)
@@ -151,7 +154,8 @@ public sealed class ReadNewsArticleTool(HttpClient httpClient) : ITool
             var text = mediaType.Equals("text/plain", StringComparison.OrdinalIgnoreCase)
                 ? body[..Math.Min(body.Length, MaxArticleCharacters)]
                 : NewsTextPolicy.HtmlToText(body, MaxArticleCharacters);
-            return ToolResult.Success(JsonSerializer.Serialize(new { url = uri.AbsoluteUri, content = text, untrusted = true }));
+            // finalUrl shows when a redirect led to a different page than the one that was asked for.
+            return ToolResult.Success(JsonSerializer.Serialize(new { url = uri.AbsoluteUri, finalUrl = current.AbsoluteUri, content = text, untrusted = true }));
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (OperationCanceledException)

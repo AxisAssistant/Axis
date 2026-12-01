@@ -16,8 +16,10 @@ public readonly record struct NewsWindow(TimeSpan Window, bool IsMixed);
 
 /// <summary>
 /// Builds grounded answers for news turns from the turn's tool results, so the small local model cannot reword,
-/// drop, or invent headlines. Article text read in the turn is untrusted; a model summary of it is shown only when
-/// the user asked for an article to be read, and always next to the search results it came from.
+/// drop, or invent headlines. Article text read in the turn is untrusted. On a news question, a model summary of
+/// an article is shown only when the user referred to a specific article, and always next to the search results;
+/// otherwise only the grounded results are shown, with a note that a summary was withheld. Questions that are not
+/// news questions keep the model's answer, as they do when no article is read.
 /// </summary>
 public static partial class NewsTurnAnswer
 {
@@ -26,13 +28,22 @@ public static partial class NewsTurnAnswer
     private static readonly TimeSpan DefaultWindow = TimeSpan.FromHours(24);
     private static readonly TimeSpan FutureTolerance = TimeSpan.FromHours(1);
 
-    private static readonly string[] JapaneseArticleRequests =
+    private const string WithheldSummaryNote =
+        "(An article was read, but its summary is not shown because the request did not name a specific article. " +
+        "Ask, for example, \"summarize the first article\" to see one.)";
+
+    // A Japanese request counts as an article request only with both an action and a reference to one article.
+    private static readonly string[] JapaneseArticleActions =
     [
-        "読んで", "読む", "読み上げ", "要約", "まとめて", "まとめを", "概要", "要点", "あらすじ",
-        "詳しく", "詳細", "もっと教えて", "掘り下げ", "深掘り", "説明", "解説",
-        "本文", "全文", "中身", "記事の内容", "内容を教えて", "何が書いて", "何て書いて", "書いてある", "書かれて",
-        "この記事", "その記事", "あの記事", "上の記事", "下の記事", "最初の記事", "最後の記事", "次の記事", "前の記事",
-        "トップの記事", "一番上の記事", "先頭の記事", "記事を開いて", "記事を見て"
+        "読んで", "読む", "読み上げ", "読みたい", "要約", "まとめ", "概要", "要点", "あらすじ", "詳しく", "詳細",
+        "教えて", "掘り下げ", "深掘り", "説明", "解説", "本文", "全文", "中身", "内容", "書いて", "書かれて", "開いて", "見て", "見せて"
+    ];
+
+    private static readonly string[] JapaneseArticleTargets =
+    [
+        "記事", "それを", "これを", "それについて", "これについて", "それの", "これの",
+        "このニュース", "そのニュース", "あのニュース", "上のニュース", "最初のニュース", "最後のニュース", "次のニュース", "前のニュース",
+        "一番上のニュース", "トップのニュース", "先頭のニュース", "最初のやつ", "最初の件", "一番上のやつ"
     ];
 
     public static bool IsNewsQuestion(string text) =>
@@ -42,11 +53,22 @@ public static partial class NewsTurnAnswer
         text.Contains("ニュース", StringComparison.Ordinal) ||
         text.Contains("今日の", StringComparison.Ordinal) && text.Contains("出来事", StringComparison.Ordinal);
 
-    /// <summary>True when the user asked for an article to be read, summarized, or explained.</summary>
-    public static bool IsArticleRequest(string text) =>
-        EnglishArticleRequest().IsMatch(text) ||
-        JapaneseOrdinalRequest().IsMatch(text) ||
-        JapaneseArticleRequests.Any(marker => text.Contains(marker, StringComparison.Ordinal));
+    /// <summary>
+    /// True when the user asked for one specific article to be read, summarized, or explained. A verb alone
+    /// ("summarize today's news") is not enough: the request must also point at an article, by naming it, by its
+    /// position, by a pronoun, or by URL.
+    /// </summary>
+    public static bool IsArticleRequest(string text)
+    {
+        if (ArticleUrl().IsMatch(text))
+            return true;
+        if (EnglishArticleAction().IsMatch(text) && EnglishArticleTarget().IsMatch(text))
+            return true;
+        // A position such as 2つ目 names one result by itself; other references also need an action.
+        return JapaneseOrdinalRequest().IsMatch(text) ||
+               (JapaneseArticleActions.Any(marker => text.Contains(marker, StringComparison.Ordinal)) &&
+                JapaneseArticleTargets.Any(marker => text.Contains(marker, StringComparison.Ordinal)));
+    }
 
     /// <summary>
     /// Returns the answer for a news turn, or null when the turn is not a news turn and the model's own answer applies.
@@ -65,65 +87,56 @@ public static partial class NewsTurnAnswer
         DateTimeOffset now,
         bool? stoppedByToolFailure = null)
     {
-        var articleRead = turnMessages.Any(message => IsToolMessage(message, ReadArticleTool) && ToolSucceeded(message));
-        var articleFailure = articleRead ? null : GetToolFailure(turnMessages, ReadArticleTool);
+        var readSucceeded = turnMessages.Any(message => IsToolMessage(message, ReadArticleTool) && ToolSucceeded(message));
+        var readFailure = GetToolFailure(turnMessages, ReadArticleTool);
+        var searchFailure = GetToolFailure(turnMessages, NewsSearchTool);
         var isNewsQuestion = IsNewsQuestion(userText);
         var isArticleRequest = IsArticleRequest(userText);
-        var newsList = isNewsQuestion || articleRead || articleFailure is not null
+
+        // When a tool failure stopped the turn, the "model answer" is the orchestrator's failure message, not a
+        // summary. It is replaced by a notice below rather than shown or kept as if the model had written it.
+        var stoppedByRead = readFailure is not null && stoppedByToolFailure != false &&
+            string.Equals(modelHistory, $"{ReadArticleTool} failed: {readFailure}", StringComparison.Ordinal);
+        var stoppedBySearch = searchFailure is not null && stoppedByToolFailure != false &&
+            string.Equals(modelHistory, $"{NewsSearchTool} failed: {searchFailure}", StringComparison.Ordinal);
+        var stopped = stoppedByToolFailure ?? (stoppedByRead || stoppedBySearch);
+        var shownModel = stopped ? string.Empty : modelDisplay;
+        var keptModel = stopped ? string.Empty : modelHistory;
+
+        // A failed read matters only when no read succeeded, or when it is what ended the turn.
+        var reportReadFailure = readFailure is not null && (!readSucceeded || stoppedByRead);
+        var readNotice = !reportReadFailure ? null
+            : isArticleRequest ? $"I couldn't read the requested article: {readFailure}"
+            : $"I couldn't read an article from the search results: {readFailure}";
+
+        var newsList = isNewsQuestion || readSucceeded || readFailure is not null
             ? FormatNewsList(turnMessages, GetRequestedWindow(turnMessages), now)
             : null;
 
-        if (articleRead)
+        if (newsList is null)
         {
-            // Without search results there is nothing grounded to show instead, so the model answer stands.
-            if (newsList is null)
-                return null;
-            // On a news-headline question where nobody asked for an article, keep to the grounded results.
-            if (isNewsQuestion && !isArticleRequest)
-                return new(newsList, newsList);
-            return new(Join(modelDisplay, newsList), Join(modelHistory, newsList));
-        }
-
-        if (articleFailure is not null)
-        {
-            var stoppedByReadFailure = (stoppedByToolFailure ?? true) &&
-                string.Equals(modelHistory, $"{ReadArticleTool} failed: {articleFailure}", StringComparison.Ordinal);
-
-            if (!isArticleRequest)
-            {
-                // The user did not ask to read an article: hide unsolicited read failures when we have a better answer.
-                if (isNewsQuestion && newsList is not null)
-                    return new(newsList, newsList);
-                if (!stoppedByReadFailure)
-                {
-                    if (!isNewsQuestion)
-                        return null;
-                }
-                else if (newsList is not null)
-                {
-                    var notice = $"I couldn't read an article from the search results: {articleFailure}";
-                    var answer = Join(notice, newsList);
-                    return new(answer, answer);
-                }
-            }
-            else
-            {
-                var notice = $"I couldn't read the requested article: {articleFailure}";
-                if (stoppedByReadFailure || string.IsNullOrWhiteSpace(modelHistory))
-                {
-                    var answer = Join(notice, newsList);
-                    return new(answer, answer);
-                }
-                return new(Join(Join(modelDisplay, notice), newsList), Join(Join(modelHistory, notice), newsList));
-            }
-        }
-
-        if (!isNewsQuestion)
+            // No search succeeded in this turn, so there is nothing grounded to put next to the answer.
+            if (readNotice is not null && (isArticleRequest || (isNewsQuestion && stoppedByRead)))
+                return isArticleRequest
+                    ? new(Join(shownModel, readNotice), Join(keptModel, readNotice))
+                    : new(readNotice, readNotice);
+            if (isNewsQuestion && searchFailure is not null)
+                return new($"The news search failed: {searchFailure}", $"The news search failed: {searchFailure}");
             return null;
-        if (newsList is not null)
-            return new(newsList, newsList);
-        var searchFailure = GetToolFailure(turnMessages, NewsSearchTool);
-        return searchFailure is null ? null : new($"The news search failed: {searchFailure}", $"The news search failed: {searchFailure}");
+        }
+
+        if (isNewsQuestion && !isArticleRequest)
+        {
+            // Nobody named an article: keep to the grounded results. An unrequested read that failed is not
+            // reported; one that succeeded is mentioned so a wanted summary is not dropped without a word.
+            var answer = readSucceeded && !string.IsNullOrWhiteSpace(keptModel) ? Join(newsList, WithheldSummaryNote) : newsList;
+            return new(answer, answer);
+        }
+
+        if (!isNewsQuestion && !isArticleRequest && (readNotice is null ? stopped : !stoppedByRead))
+            return null; // Not a news turn and nothing here improves on the model's own answer.
+
+        return new(Join(Join(shownModel, readNotice), newsList), Join(Join(keptModel, readNotice), newsList));
     }
 
     /// <summary>
@@ -288,8 +301,8 @@ public static partial class NewsTurnAnswer
         return lastFailure;
     }
 
-    private static string Join(string first, string? second) =>
-        string.IsNullOrWhiteSpace(second) ? first
+    private static string Join(string? first, string? second) =>
+        string.IsNullOrWhiteSpace(second) ? first ?? string.Empty
         : string.IsNullOrWhiteSpace(first) ? second
         : $"{first.TrimEnd()}\n\n{second}";
 
@@ -306,14 +319,23 @@ public static partial class NewsTurnAnswer
     }
 
     [GeneratedRegex(
-        @"\b(?:read|summari[sz]e|summary|tl;?dr|details?|explain|explanation|elaborate|overview|recap|breakdown|break\s+down|key\s+points|gist|in[- ]depth|tell\s+me\s+more|more\s+about|expand\s+on|full\s+(?:story|article|text)|(?:entire|whole)\s+(?:story|article))\b|" +
-        @"\b(?:this|that|the|top|first|second|third|fourth|fifth|[1-9](?:st|nd|rd|th)|next|previous|last|latest|main|linked)\s+article\b|" +
-        @"\b(?:this|that|first|second|third|fourth|fifth|[1-9](?:st|nd|rd|th)|next|previous)\s+story\b|" +
-        @"\b(?:article|story)\s+#?[1-9]\d*\b|" +
-        @"\b(?:what\s+does\s+(?:it|that|this|the\s+(?:article|story|report))\s+say|what'?s\s+in\s+(?:it|that|this|the\s+(?:article|story)))\b|" +
-        @"\b(?:open|check)\s+(?:that|this|the)\s+(?:article|story|link|url)\b",
+        @"\b(?:read|summari[sz]e|summary|tl;?dr|details?|explain|explanation|elaborate|overview|recap|breakdown|break\s+down|" +
+        @"key\s+points|gist|in[- ]depth|more|expand|says?|open|check|full|entire|whole|about)\b",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex EnglishArticleRequest();
+    private static partial Regex EnglishArticleAction();
+
+    [GeneratedRegex(
+        @"\b(?:article|piece|link|url)\b|" +
+        @"\b(?:this|that|first|second|third|fourth|fifth|[1-9](?:st|nd|rd|th)|next|previous|last)\s+(?:story|report|one|result|item)\b|" +
+        @"\b(?:top|latest|main)\s+(?:one|result|item)\b|" +
+        @"\b(?:story|report|result|item)\s+#?[1-9]\d*\b|" +
+        @"\b(?:read|summari[sz]e|explain|open|check|expand\s+on|more\s+about|elaborate\s+on)\s+(?:it|that|this)\b|" +
+        @"\bwhat\s+(?:does\s+)?(?:it|that|this)\s+says?\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex EnglishArticleTarget();
+
+    [GeneratedRegex(@"https?://\S+", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex ArticleUrl();
 
     [GeneratedRegex(@"(?:\d+|[０-９一二三四五六七八九十]+)(?:つ目|番目|件目|本目)", RegexOptions.CultureInvariant)]
     private static partial Regex JapaneseOrdinalRequest();

@@ -18,30 +18,43 @@ public static partial class NewsTextPolicy
         return cleaned.Length <= 120 ? cleaned : cleaned[..117].TrimEnd() + "…";
     }
 
+    private const int MinimumArticleCharacters = 200;
+
     public static string HtmlToText(string html, int maxCharacters = 12_000)
     {
         if (maxCharacters <= 0)
             return string.Empty;
-        var withoutNoise = Regex.Replace(html, @"<!--[\s\S]*?-->", " ", RegexOptions.NonBacktracking, TimeSpan.FromMilliseconds(500));
-        foreach (var tag in new[] { "script", "style", "nav", "footer", "header", "aside" })
-            withoutNoise = Regex.Replace(withoutNoise, $@"<{tag}\b[^>]*>[\s\S]*?</{tag}\s*>", " ", RegexOptions.IgnoreCase | RegexOptions.NonBacktracking, TimeSpan.FromMilliseconds(500));
-        var pageText = ToPlainText(withoutNoise);
-        var referenceLength = Math.Min(pageText.Length, maxCharacters);
-        // Prefer <main> before <article> so pages whose body sits in <main> with related <article> cards keep the body.
-        // Track tag nesting, pick the longest candidate, and fall back to the full page if the extraction is tiny.
+        var cleaned = Regex.Replace(html, @"<!--[\s\S]*?-->", " ", RegexOptions.NonBacktracking, TimeSpan.FromMilliseconds(500));
+        cleaned = RemoveElements(cleaned, "script", "style");
+        // The whole-page text drops every header; inside the chosen element the header is kept, because that is
+        // where most sites put the article's headline, byline, and date.
+        var pageText = ToPlainText(RemoveElements(cleaned, "nav", "footer", "header", "aside"));
+
+        // <main> comes before <article>, so a page whose body sits in <main> with related <article> cards keeps
+        // the body. A candidate must be a real body: at least 200 characters, or a fair share of a short page.
+        bool IsBody(string text) => text.Length >= MinimumArticleCharacters || (text.Length > 0 && text.Length * 5 >= pageText.Length);
         foreach (var tag in new[] { "main", "article" })
         {
-            var best = string.Empty;
-            foreach (var inner in ExtractTopLevelElements(withoutNoise, tag))
-            {
-                var candidate = ToPlainText(inner);
-                if (candidate.Length > best.Length)
-                    best = candidate;
-            }
-            if (best.Length > 0 && best.Length * 5 >= referenceLength)
-                return best[..Math.Min(best.Length, maxCharacters)];
+            var candidates = ExtractTopLevelElements(cleaned, tag)
+                .Select(inner => ToPlainText(RemoveElements(inner, "nav", "footer", "aside")))
+                .Where(IsBody)
+                .ToArray();
+            if (candidates.Length == 0)
+                continue;
+            // The story comes first in document order; a longer block further down is usually comments or related
+            // stories. Only when no block is substantial does the longest one win.
+            var body = candidates.FirstOrDefault(text => text.Length >= MinimumArticleCharacters)
+                       ?? candidates.MaxBy(text => text.Length)!;
+            return body[..Math.Min(body.Length, maxCharacters)];
         }
         return pageText[..Math.Min(pageText.Length, maxCharacters)];
+    }
+
+    private static string RemoveElements(string html, params string[] tags)
+    {
+        foreach (var tag in tags)
+            html = Regex.Replace(html, $@"<{tag}\b[^>]*>[\s\S]*?</{tag}\s*>", " ", RegexOptions.IgnoreCase | RegexOptions.NonBacktracking, TimeSpan.FromMilliseconds(500));
+        return html;
     }
 
     private static List<string> ExtractTopLevelElements(string html, string tag)

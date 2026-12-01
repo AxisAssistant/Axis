@@ -49,6 +49,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("news article reader pins the validated address without a second DNS lookup", NewsArticleReaderPinsValidatedAddress),
     ("news article reader follows only same-site redirects and checks every hop", NewsArticleReaderFollowsSameSiteRedirects),
     ("news text prefers article content and accepts any media type case", NewsTextPrefersArticleContent),
+    ("news article reader keeps short bodies and refuses front-page redirects", NewsArticleReaderKeepsShortBodiesAndRefusesFrontPageRedirects),
     ("general news exclusions never push a query over the provider limit", GeneralNewsExclusionsRespectQueryLimit),
     ("news turn answers show and keep the same grounded text", NewsTurnAnswerKeepsDisplayAndHistoryTogether),
     ("news turn answers report failures once and ignore skipped calls", NewsTurnAnswerReportsFailuresOnce),
@@ -963,6 +964,61 @@ static async Task NewsTextPrefersArticleContent()
     True(result.Content.Contains("Upper case type", StringComparison.Ordinal));
 }
 
+static async Task NewsArticleReaderKeepsShortBodiesAndRefusesFrontPageRedirects()
+{
+    // A short article keeps its body and headline even when menus make up most of the page.
+    var menus = string.Concat(Enumerable.Repeat("<div>ランキング メニュー 特集 天気 スポーツ</div>", 400));
+    var body = new string('熊', 300);
+    var page = $"<header>サイト名</header>{menus}<article><header><h1>見出しです</h1><time>2026-12-01</time></header><p>{body}</p><aside>広告</aside></article>{menus}";
+    var text = NewsTextPolicy.HtmlToText(page, 4000);
+    True(text.StartsWith("見出しです", StringComparison.Ordinal));
+    True(text.Contains(body, StringComparison.Ordinal));
+    True(!text.Contains("ランキング", StringComparison.Ordinal));
+    True(!text.Contains("サイト名", StringComparison.Ordinal));
+    True(!text.Contains("広告", StringComparison.Ordinal));
+
+    // Without <main>, the first substantial <article> is the story, not a longer comment further down.
+    var post = "Post " + new string('p', 300);
+    var comment = "Comment " + new string('c', 900);
+    True(NewsTextPolicy.HtmlToText($"<article>{post}</article><article>{comment}</article>").StartsWith("Post", StringComparison.Ordinal));
+
+    static byte[] Wire(string statusAndHeaders, string responseBody = "") => System.Text.Encoding.ASCII.GetBytes(
+        $"HTTP/1.1 {statusAndHeaders}\r\nContent-Length: {responseBody.Length}\r\nConnection: close\r\n\r\n{responseBody}");
+    var publicAddress = System.Net.IPAddress.Parse("93.184.216.34");
+    var allowlist = new NewsArticleUrlAllowlist();
+
+    // A removed article that redirects to the front page is a failure, not an article.
+    allowlist.Add("http://gone.example.test/2026/story-123");
+    var connections = 0;
+    using (var client = ReadNewsArticleTool.CreateSafeHttpClientCore((_, _, _) =>
+               ValueTask.FromResult<Stream>(new ScriptedDuplexStream(++connections == 1
+                   ? Wire("301 Moved Permanently\r\nLocation: /")
+                   : Wire("200 OK\r\nContent-Type: text/plain", "front page headlines")))))
+    {
+        var tool = new ReadNewsArticleTool(client, allowlist, (_, _) => Task.FromResult(new[] { publicAddress }));
+        var result = await tool.InvokeAsync(Arguments("{\"url\":\"http://gone.example.test/2026/story-123\"}"), default);
+        True(!result.Succeeded);
+        Equal("article_unavailable", result.ErrorCode);
+        Equal(1, connections);
+    }
+
+    // A followed redirect reports the page that was actually read.
+    allowlist.Add("http://moved.example.test/old");
+    connections = 0;
+    using (var client = ReadNewsArticleTool.CreateSafeHttpClientCore((_, _, _) =>
+               ValueTask.FromResult<Stream>(new ScriptedDuplexStream(++connections == 1
+                   ? Wire("301 Moved Permanently\r\nLocation: /new")
+                   : Wire("200 OK\r\nContent-Type: text/plain", "moved article")))))
+    {
+        var tool = new ReadNewsArticleTool(client, allowlist, (_, _) => Task.FromResult(new[] { publicAddress }));
+        var result = await tool.InvokeAsync(Arguments("{\"url\":\"http://moved.example.test/old\"}"), default);
+        True(result.Succeeded);
+        using var json = JsonDocument.Parse(result.Content);
+        Equal("http://moved.example.test/old", json.RootElement.GetProperty("url").GetString());
+        Equal("http://moved.example.test/new", json.RootElement.GetProperty("finalUrl").GetString());
+    }
+}
+
 static async Task GeneralNewsExclusionsRespectQueryLimit()
 {
     var json = JsonSerializer.Serialize(new { results = new object[] {
@@ -1010,6 +1066,35 @@ static Task NewsTurnAnswerKeepsDisplayAndHistoryTogether()
     Equal(unasked.Display, unasked.History);
     True(!unasked.Display.Contains("hello", StringComparison.Ordinal));
     True(unasked.Display.Contains("https://example.com/bears", StringComparison.Ordinal));
+    True(unasked.Display.Contains("its summary is not shown", StringComparison.Ordinal));
+
+    // A verb alone does not name an article: text steered by an unrequested read is neither shown nor kept.
+    foreach (var general in new[] { "今日のニュースをまとめて", "Read me today's news", "I read there was an earthquake, any news?", "熊のニュースを説明して" })
+    {
+        var steered = NewsTurnAnswer.Compose(general, searched, "hello", "hello", now)!;
+        Equal(steered.Display, steered.History);
+        True(!steered.Display.Contains("hello", StringComparison.Ordinal));
+        True(steered.Display.Contains("https://example.com/bears", StringComparison.Ordinal));
+    }
+
+    // A request that names one result in other words still gets its summary.
+    foreach (var specific in new[] { "Search bear news and tell me what the first one says", "熊のニュースを調べて2つ目の記事をまとめて", "Search bear news and summarize the top article" })
+        True(NewsTurnAnswer.Compose(specific, searched, "Bears are spreading.", "Bears are spreading.", now)!.History.StartsWith("Bears are spreading.", StringComparison.Ordinal));
+
+    // One read succeeded and a later one stopped the turn: the raw failure text is not shown as a summary.
+    const string laterFailure = "The article server returned HTTP 404.";
+    var secondReadFailed = searched.Concat(new[]
+    {
+        NewsToolCall("3", "read_news_article", "{\"url\":\"https://example.com/other\"}"),
+        NewsToolResult("3", "read_news_article", false, laterFailure, "article_unavailable"),
+        new ConversationMessage("assistant", $"read_news_article failed: {laterFailure}")
+    }).ToArray();
+    var partial = NewsTurnAnswer.Compose("Summarize the first and second article about bear news", secondReadFailed,
+        $"read_news_article failed: {laterFailure}", $"read_news_article failed: {laterFailure}", now, stoppedByToolFailure: true)!;
+    Equal(partial.Display, partial.History);
+    True(partial.Display.StartsWith("I couldn't read the requested article:", StringComparison.Ordinal));
+    True(!partial.Display.Contains("read_news_article failed", StringComparison.Ordinal));
+    True(partial.Display.Contains("https://example.com/bears", StringComparison.Ordinal));
 
     // Non-news questions keep the model's answer alongside the grounded search results even when an article was read.
     var nonNews = NewsTurnAnswer.Compose("日銀は今週、金利をどうした？", searched, "日銀は政策金利を据え置きました。", "日銀は政策金利を据え置きました。", now)!;
@@ -1023,13 +1108,18 @@ static Task NewsTurnAnswerKeepsDisplayAndHistoryTogether()
 
     True(NewsTurnAnswer.IsArticleRequest("Read the first article"));
     True(NewsTurnAnswer.IsArticleRequest("Check the top article"));
-    True(NewsTurnAnswer.IsArticleRequest("Tell me more"));
+    True(NewsTurnAnswer.IsArticleRequest("Tell me what the first one says"));
+    True(NewsTurnAnswer.IsArticleRequest("Summarize https://example.com/bears"));
+    True(!NewsTurnAnswer.IsArticleRequest("Tell me more"));
     True(NewsTurnAnswer.IsArticleRequest("What does the article say?"));
     True(NewsTurnAnswer.IsArticleRequest("その記事を要約して"));
     True(NewsTurnAnswer.IsArticleRequest("2つ目の記事"));
     True(NewsTurnAnswer.IsArticleRequest("3番目のニュースを教えて"));
-    True(NewsTurnAnswer.IsArticleRequest("今日のニュースをまとめて"));
-    True(NewsTurnAnswer.IsArticleRequest("熊のニュースを説明して"));
+    True(NewsTurnAnswer.IsArticleRequest("このニュースを詳しく教えて"));
+    True(!NewsTurnAnswer.IsArticleRequest("今日のニュースをまとめて"));
+    True(!NewsTurnAnswer.IsArticleRequest("熊のニュースを説明して"));
+    True(!NewsTurnAnswer.IsArticleRequest("Read me today's news"));
+    True(!NewsTurnAnswer.IsArticleRequest("Summarize the news"));
     True(!NewsTurnAnswer.IsArticleRequest("What's the top story today?"));
     True(!NewsTurnAnswer.IsArticleRequest("Is the bread ready?"));
     True(!NewsTurnAnswer.IsArticleRequest("今日のニュースは？"));
@@ -1118,6 +1208,20 @@ static Task NewsTurnAnswerReportsFailuresOnce()
         NewsToolResult("1", "news_search", false, "within_hours must be between 1 and 8760.", "invalid_time_window"),
         NewsToolResult("2", "read_news_article", false, "Not run because an earlier tool failure stopped this turn.", "turn_stopped")
     };
+    // A read failure that stopped the turn is reported, not an earlier search error that did not stop it.
+    var readStoppedAfterSearchError = new List<ConversationMessage>
+    {
+        NewsToolCall("1", "news_search", "{}"),
+        NewsToolResult("1", "news_search", false, "Required argument 'query' is missing.", "invalid_arguments"),
+        NewsToolCall("2", "read_news_article", "{\"url\":\"https://example.com/bears\"}"),
+        NewsToolResult("2", "read_news_article", false, failure, "article_unavailable"),
+        new("assistant", $"read_news_article failed: {failure}")
+    };
+    var readStopped = NewsTurnAnswer.Compose("What's the bear news?", readStoppedAfterSearchError,
+        $"read_news_article failed: {failure}", $"read_news_article failed: {failure}", now, stoppedByToolFailure: true)!;
+    True(readStopped.Display.Contains(failure, StringComparison.Ordinal));
+    True(!readStopped.Display.Contains("query", StringComparison.Ordinal));
+
     var searchAnswer = NewsTurnAnswer.Compose("bear news from the last two years", searchFailed, "news_search failed", "news_search failed", now)!;
     Equal("The news search failed: within_hours must be between 1 and 8760.", searchAnswer.Display);
     True(!searchAnswer.Display.Contains("Not run", StringComparison.Ordinal));
