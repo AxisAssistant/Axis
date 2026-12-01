@@ -41,3 +41,13 @@ public interface IPluginRegistry
     Task RegisterAsync(PluginManifest manifest, CancellationToken cancellationToken);
     Task<bool> UnregisterAsync(string pluginId, CancellationToken cancellationToken);
 }
+
+/// <summary>Stores user-approved plugin permission grants independently from plugin manifests.</summary>
+public interface IPluginGrantStore
+{
+    IReadOnlyList<PluginPermissionGrant> GetGrants(string pluginId);
+    Task SaveInstallationAsync(
+        PluginManifest manifest,
+        IReadOnlyCollection<PluginPermissionGrant> grants,
+        CancellationToken cancellationToken);
+}

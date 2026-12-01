@@ -71,6 +71,10 @@ var tests = new (string Name, Func<Task> Run)[]
     ("plugin grantable risks are an explicit allowlist", PluginGrantableRisksAreExplicitAllowlist),
     ("plugin permission evaluator rejects invalid arguments", PluginPermissionEvaluatorRejectsInvalidArguments),
     ("plugin registry validates and tracks manifests", PluginRegistryTracksManifests),
+    ("plugin catalog persists manifests and permission grants", PluginCatalogPersistsInstallation),
+    ("plugin catalog uses owner-only storage directory on Unix", PluginCatalogProtectsDirectoryOnUnix),
+    ("plugin installation asks through the gateway for new permissions", PluginInstallRequiresGatewayApprovalForNewPermissions),
+    ("plugin start and stop update gateway registry and model tools", PluginStartStopUpdatesToolSet),
     ("plugin manifest JSON example can be loaded", PluginManifestJsonLoads),
     ("plugin tool calls pass through gateway and reject out-of-scope targets", PluginToolEnforcesRuntimePermissions),
     ("orchestrator exposes active plugin tools to the model", OrchestratorExposesPluginTools),
@@ -1229,6 +1233,109 @@ static Task PluginManifestJsonLoads()
     return Task.CompletedTask;
 }
 
+static async Task PluginCatalogPersistsInstallation()
+{
+    var directory = NewDirectory();
+    var path = Path.Combine(directory, "plugins.db");
+    try
+    {
+        var manifest = SamplePluginManifest([new PluginPermission("sample", ToolRisk.ReadOnly)]);
+        var grant = new PluginPermissionGrant("sample", ToolRisk.ReadOnly);
+        var first = new PluginCatalogStore(path);
+        await first.SaveInstallationAsync(manifest, [grant], default);
+        var reopened = new PluginCatalogStore(path);
+        True(reopened.TryGet(manifest.Id, out var loaded));
+        Equal(manifest.Id, loaded!.Id);
+        Equal(grant, reopened.GetGrants(manifest.Id).Single());
+        True(await reopened.UnregisterAsync(manifest.Id, default));
+        Equal(0, new PluginCatalogStore(path).ListInstalled().Count);
+    }
+    finally { if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true); }
+}
+
+static Task PluginCatalogProtectsDirectoryOnUnix()
+{
+    var root = NewDirectory();
+    var directory = Path.Combine(root, "private", "catalog");
+    try
+    {
+        var store = new PluginCatalogStore(Path.Combine(directory, "plugins.db"));
+        True(store.ListInstalled().Count == 0);
+        if (!OperatingSystem.IsWindows())
+        {
+            Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, File.GetUnixFileMode(directory));
+            Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(Path.Combine(directory, "plugins.db")));
+        }
+    }
+    finally { if (Directory.Exists(root)) Directory.Delete(root, recursive: true); }
+    return Task.CompletedTask;
+}
+
+static async Task PluginInstallRequiresGatewayApprovalForNewPermissions()
+{
+    var directory = NewDirectory();
+    var path = Path.Combine(directory, "manifest.json");
+    try
+    {
+        var manifest = SamplePluginManifest([new PluginPermission("sample", ToolRisk.ReadOnly)]);
+        await File.WriteAllTextAsync(path, PluginManifestJson.Serialize(manifest));
+        var catalog = new PluginCatalogStore(Path.Combine(directory, "plugins.db"));
+        var manifestBytes = await File.ReadAllBytesAsync(path);
+        var arguments = Arguments(JsonSerializer.Serialize(new
+        {
+            manifest_path = path,
+            manifest_sha256 = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(manifestBytes))
+        }));
+        var noGrantInstaller = new PluginInstallTool(catalog, permitNewGrants: false);
+        var initial = await Gateway(noGrantInstaller, new FakeApproval(false)).ExecuteAsync(new(noGrantInstaller.Definition.Name, arguments), default);
+        Equal("plugin_permission_approval_required", initial.ErrorCode);
+        Equal(0, catalog.ListInstalled().Count);
+
+        var grantInstaller = new PluginInstallTool(catalog, permitNewGrants: true);
+        var denied = await Gateway(grantInstaller, new FakeApproval(false)).ExecuteAsync(new(grantInstaller.Definition.Name, arguments), default);
+        Equal("approval_denied", denied.ErrorCode);
+        Equal(0, catalog.ListInstalled().Count);
+
+        var approved = await Gateway(grantInstaller, new FakeApproval(true)).ExecuteAsync(new(grantInstaller.Definition.Name, arguments), default);
+        True(approved.Succeeded);
+        Equal(manifest.Id, catalog.ListInstalled().Single().Id);
+        Equal(1, catalog.GetGrants(manifest.Id).Count);
+    }
+    finally { if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true); }
+}
+
+static async Task PluginStartStopUpdatesToolSet()
+{
+    var directory = NewDirectory();
+    try
+    {
+        var manifest = SamplePluginManifest([new PluginPermission("sample", ToolRisk.ReadOnly)]);
+        var grant = new PluginPermissionGrant("sample", ToolRisk.ReadOnly);
+        var catalog = new PluginCatalogStore(Path.Combine(directory, "plugins.db"));
+        await catalog.SaveInstallationAsync(manifest, [grant], default);
+        var host = new FakePluginHost();
+        var modelTools = new List<ITool>();
+        var toolRegistry = new ToolRegistry([]);
+        var runtime = new PluginRuntimeManager(host, catalog, catalog, toolRegistry, modelTools);
+        var start = new PluginStartTool(runtime);
+        var startResult = await Gateway(start, new FakeApproval(true)).ExecuteAsync(
+            new(start.Definition.Name, Arguments("{\"plugin_id\":\"axis.plugin.sample\"}")), default);
+        True(startResult.Succeeded);
+        Equal(1, host.StartCount);
+        Equal(1, modelTools.Count);
+        True(toolRegistry.TryGet("sample", out _));
+
+        var stop = new PluginStopTool(runtime);
+        var stopResult = await Gateway(stop, new FakeApproval(false)).ExecuteAsync(
+            new(stop.Definition.Name, Arguments("{\"plugin_id\":\"axis.plugin.sample\"}")), default);
+        True(stopResult.Succeeded);
+        Equal(1, host.StopCount);
+        Equal(0, modelTools.Count);
+        True(!toolRegistry.TryGet("sample", out _));
+    }
+    finally { if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true); }
+}
+
 static async Task PluginToolEnforcesRuntimePermissions()
 {
     var permission = new PluginPermission("sample", ToolRisk.ReadOnly, Target: "allowed");
@@ -1472,6 +1579,26 @@ sealed class FakePluginSession(PluginManifest manifest) : IPluginSession
         return Task.FromResult(ToolResult.Success("plugin result"));
     }
     public ValueTask DisposeAsync() { State = PluginState.Stopped; return ValueTask.CompletedTask; }
+}
+
+sealed class FakePluginHost : IPluginHost
+{
+    private readonly Dictionary<string, FakePluginSession> _sessions = new(StringComparer.OrdinalIgnoreCase);
+    public int StartCount { get; private set; }
+    public int StopCount { get; private set; }
+    public Task<IPluginSession> StartAsync(PluginManifest manifest, IReadOnlyCollection<PluginPermissionGrant> grantedPermissions, CancellationToken cancellationToken)
+    {
+        StartCount++;
+        var session = new FakePluginSession(manifest);
+        _sessions.Add(manifest.Id, session);
+        return Task.FromResult<IPluginSession>(session);
+    }
+    public async Task StopAsync(string pluginId, CancellationToken cancellationToken)
+    {
+        StopCount++;
+        if (_sessions.Remove(pluginId, out var session)) await session.DisposeAsync();
+    }
+    public IReadOnlyList<IPluginSession> GetRunningSessions() => _sessions.Values.Cast<IPluginSession>().ToArray();
 }
 
 sealed class ScriptedModel(params ModelTurn[] turns) : ILocalModel

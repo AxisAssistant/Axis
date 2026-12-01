@@ -16,6 +16,8 @@ public static class PluginManifestJson
     public static PluginManifest Deserialize(string json) =>
         JsonSerializer.Deserialize<PluginManifest>(json, Options) ?? throw new JsonException("Plugin manifest was empty.");
 
+    public static string Serialize(PluginManifest manifest) => JsonSerializer.Serialize(manifest, Options);
+
     private sealed class ReadOnlyStringSetConverter : JsonConverter<IReadOnlySet<string>>
     {
         public override IReadOnlySet<string> Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)

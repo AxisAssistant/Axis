@@ -24,6 +24,7 @@ public sealed class PluginTool : ITool
     }
 
     public ToolDefinition Definition { get; }
+    public string PluginId => _session.Manifest.Id;
 
     public Task<ToolResult> InvokeAsync(JsonElement arguments, CancellationToken cancellationToken)
     {

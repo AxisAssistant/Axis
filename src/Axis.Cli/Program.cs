@@ -59,38 +59,8 @@ var dataDirectory = Environment.GetEnvironmentVariable("AXIS_DATA_DIR");
 if (string.IsNullOrWhiteSpace(dataDirectory))
     dataDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Axis", "data");
 var memory = new SqliteMemoryStore(Path.Combine(dataDirectory, "memory.db"));
-var pluginDirectory = Environment.GetEnvironmentVariable("AXIS_PLUGIN_DIR");
-if (string.IsNullOrWhiteSpace(pluginDirectory))
-    pluginDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Axis", "plugins");
+var pluginCatalog = new PluginCatalogStore(Path.Combine(dataDirectory, "plugins.db"));
 await using var pluginHost = new PluginHost();
-var pluginRegistry = new PluginRegistry();
-try
-{
-    Directory.CreateDirectory(pluginDirectory);
-    if ((File.GetAttributes(pluginDirectory) & FileAttributes.ReparsePoint) != 0)
-        throw new IOException("The plugin directory must not be a symbolic link or reparse point.");
-    foreach (var manifestPath in Directory.EnumerateFiles(pluginDirectory, "*.json", SearchOption.TopDirectoryOnly))
-    {
-        try
-        {
-            var attributes = File.GetAttributes(manifestPath);
-            var info = new FileInfo(manifestPath);
-            if ((attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0 || !info.Exists || info.Length > 1024 * 1024)
-                throw new IOException("Manifest must be a regular file no larger than 1 MB.");
-            var manifestJson = await File.ReadAllTextAsync(manifestPath);
-            var manifest = PluginManifestJson.Deserialize(manifestJson);
-            await pluginRegistry.RegisterAsync(manifest, CancellationToken.None);
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException or ArgumentException or InvalidOperationException or NotSupportedException)
-        {
-            Console.Error.WriteLine($"[Plugin skipped] {Path.GetFileName(manifestPath)}: {exception.Message}");
-        }
-    }
-}
-catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException)
-{
-    Console.Error.WriteLine($"[Plugins disabled] {exception.Message}");
-}
 var searchEnabled = SearchToolRegistration.IsEnabled(
     Environment.GetEnvironmentVariable("AXIS_SEARCH_ENABLED"),
     Environment.GetEnvironmentVariable("AXIS_SEARXNG_ENDPOINT"));
@@ -109,46 +79,31 @@ if (searchEnabled)
 }
 using var weatherHttpClient = new HttpClient();
 tools.Add(new WeatherForecastTool(new OpenMeteoWeatherProvider(weatherHttpClient)));
-var toolNames = new HashSet<string>(tools.Select(tool => tool.Definition.Name), StringComparer.OrdinalIgnoreCase);
-foreach (var manifest in pluginRegistry.ListInstalled())
+var executionRegistry = new ToolRegistry(tools);
+var permissionPolicy = new DefaultPermissionPolicy();
+var approval = new ConsoleApproval();
+var gateway = new ExecutionGateway(executionRegistry, permissionPolicy, approval);
+var pluginRuntime = new PluginRuntimeManager(pluginHost, pluginCatalog, pluginCatalog, executionRegistry, tools);
+var pluginAdminRegistry = new ToolRegistry([
+    new PluginInstallTool(pluginCatalog, permitNewGrants: false),
+    new PluginInstallTool(pluginCatalog, permitNewGrants: true),
+    new PluginStartTool(pluginRuntime),
+    new PluginStopTool(pluginRuntime),
+    new PluginUninstallTool(pluginCatalog, pluginRuntime)
+]);
+var pluginAdminGateway = new ExecutionGateway(pluginAdminRegistry, permissionPolicy, approval);
+foreach (var installedPlugin in pluginCatalog.ListInstalled())
 {
-    if (manifest.Tools.Any(tool => toolNames.Contains(tool.Name)))
-    {
-        Console.Error.WriteLine($"[Plugin skipped] {manifest.Id}: tool name conflicts with a registered tool.");
-        continue;
-    }
-    foreach (var tool in manifest.Tools) toolNames.Add(tool.Name);
-    Console.WriteLine($"Plugin: {manifest.Name} ({manifest.Id})");
-    Console.WriteLine($"Process: {manifest.Launch.Command} {string.Join(' ', manifest.Launch.Arguments)}");
-    Console.WriteLine("Requested permissions:");
-    foreach (var permission in manifest.RequiredPermissions)
-        Console.WriteLine($"  - {permission.Scope}: {permission.Risk}{(permission.Target is null ? string.Empty : $" target={permission.Target}")}{(string.IsNullOrWhiteSpace(permission.Justification) ? string.Empty : $" — {permission.Justification}")}");
-    Console.Write("Start this plugin for this session? Type yes: ");
-    if (!string.Equals(Console.ReadLine(), "yes", StringComparison.OrdinalIgnoreCase))
-    {
-        foreach (var tool in manifest.Tools) toolNames.Remove(tool.Name);
-        continue;
-    }
-    IPluginSession? startedSession = null;
-    try
-    {
-        var grants = manifest.RequiredPermissions
-            .Select(permission => new PluginPermissionGrant(permission.Scope, permission.Risk, permission.Target))
-            .ToArray();
-        startedSession = await pluginHost.StartAsync(manifest, grants, CancellationToken.None);
-        var pluginTools = startedSession.Tools.Select(tool => new PluginTool(startedSession, tool)).ToArray();
-        tools.AddRange(pluginTools);
-        Console.WriteLine($"[Plugin ready] {manifest.Id}: {pluginTools.Length} tool(s) available to the local model.");
-    }
-    catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidOperationException or NotSupportedException or System.ComponentModel.Win32Exception or ArgumentException)
-    {
-        if (startedSession is not null) await pluginHost.StopAsync(manifest.Id, CancellationToken.None);
-        foreach (var tool in manifest.Tools) toolNames.Remove(tool.Name);
-        Console.Error.WriteLine($"[Plugin failed] {manifest.Id}: {exception.Message}");
-    }
+    Console.WriteLine($"Installed plugin: {installedPlugin.Name} ({installedPlugin.Id}); command: {installedPlugin.Launch.Command} {string.Join(' ', installedPlugin.Launch.Arguments)}");
+    Console.WriteLine("Saved permissions:");
+    foreach (var grant in pluginCatalog.GetGrants(installedPlugin.Id))
+        Console.WriteLine($"  - {grant.Scope}: {grant.Risk}; target={grant.Target ?? "any"}");
+    var startResult = await pluginAdminGateway.ExecuteAsync(new("plugin_start", ToArguments(new { plugin_id = installedPlugin.Id })), CancellationToken.None);
+    if (startResult.Succeeded)
+        Console.WriteLine($"[Plugin ready] {installedPlugin.Id}: {installedPlugin.Tools.Count} tool(s) available to the local model.");
+    else
+        Console.Error.WriteLine($"[Plugin not started] {installedPlugin.Id}: {startResult.Content}");
 }
-var gateway = new ExecutionGateway(
-    new ToolRegistry(tools), new DefaultPermissionPolicy(), new ConsoleApproval());
 var orchestrator = new AssistantOrchestrator(model, tools, gateway, onToolCall: call =>
     Console.WriteLine($"[Tool call] {call.Name} {call.Arguments.GetRawText()}"),
     modelReasoningEffort: modelReasoningEffort,
@@ -166,7 +121,7 @@ Console.CancelKeyPress += (_, eventArgs) =>
     activeTurn.Cancel();
 };
 
-Console.WriteLine($"Axis text session — local model '{modelName}', platform '{platform.PlatformName}'. Commands: /remember, /memories, /edit, /forget, /clear, /exit.");
+Console.WriteLine($"Axis text session — local model '{modelName}', platform '{platform.PlatformName}'. Commands: /remember, /memories, /edit, /forget, /plugins, /plugin install|start|stop|remove, /clear, /exit.");
 Console.WriteLine(searchEnabled
     ? "Local SearXNG search is enabled. Queries may be forwarded to its configured upstream search engines."
     : "Web search is disabled. Set AXIS_SEARCH_ENABLED=true to enable the configured local search provider.");
@@ -241,6 +196,87 @@ while (true)
             Console.WriteLine($"Deleted memory #{id}.");
         else
             Console.WriteLine("Memory not found. Use /memories to see IDs.");
+        continue;
+    }
+    if (text.Equals("/plugins", StringComparison.OrdinalIgnoreCase))
+    {
+        var runningIds = pluginHost.GetRunningSessions().Select(session => session.Manifest.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var installed = pluginCatalog.ListInstalled();
+        if (installed.Count == 0) Console.WriteLine("No plugins are installed.");
+        foreach (var plugin in installed)
+            Console.WriteLine($"{plugin.Id} — {plugin.Name} ({(runningIds.Contains(plugin.Id) ? "running" : "stopped")}); {plugin.Tools.Count} tool(s), {pluginCatalog.GetGrants(plugin.Id).Count} saved grant(s)");
+        continue;
+    }
+    if (text.StartsWith("/plugin ", StringComparison.OrdinalIgnoreCase))
+    {
+        var parts = text.Split(' ', 3, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (parts.Length < 2)
+        {
+            Console.WriteLine("Usage: /plugin install <manifest.json> | start <id> | stop <id> | remove <id>");
+            continue;
+        }
+        try
+        {
+            ToolResult? result = null;
+            switch (parts[1].ToLowerInvariant())
+            {
+                case "install" when parts.Length == 3:
+                {
+                    var path = Path.GetFullPath(parts[2]);
+                    var attributes = File.GetAttributes(path);
+                    var info = new FileInfo(path);
+                    if ((attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0 || !info.Exists || info.Length > 1024 * 1024)
+                        throw new IOException("Manifest must be a regular file no larger than 1 MB.");
+                    var manifestBytes = await File.ReadAllBytesAsync(path);
+                    var manifest = PluginManifestJson.Deserialize(System.Text.Encoding.UTF8.GetString(manifestBytes));
+                    var decision = PluginPermissionEvaluator.EvaluateInstallation(manifest.Id, manifest.RequiredPermissions, pluginCatalog.GetGrants(manifest.Id));
+                    if (decision.IsProhibited)
+                    {
+                        Console.WriteLine($"Plugin rejected: {decision.Reason}");
+                        continue;
+                    }
+                    var wasRunning = pluginHost.GetRunningSessions().Any(session => string.Equals(session.Manifest.Id, manifest.Id, StringComparison.OrdinalIgnoreCase));
+                    var installedToolNames = new HashSet<string>(tools
+                        .Where(tool => tool is not PluginTool pluginTool || !string.Equals(pluginTool.PluginId, manifest.Id, StringComparison.OrdinalIgnoreCase))
+                        .Select(tool => tool.Definition.Name), StringComparer.OrdinalIgnoreCase);
+                    if (manifest.Tools.Any(tool => installedToolNames.Contains(tool.Name)))
+                        throw new InvalidOperationException("One or more plugin tool names conflict with currently registered tools.");
+                    if (decision.RequiresUserApproval)
+                    {
+                        Console.WriteLine($"New permissions requested by {manifest.Name}:");
+                        foreach (var permission in decision.UncoveredPermissions)
+                            Console.WriteLine($"  - {permission.Scope}: {permission.Risk}; target={permission.Target ?? "any"}; {permission.Justification}");
+                    }
+                    var installToolName = decision.RequiresUserApproval ? "plugin_install_with_grants" : "plugin_install";
+                    var manifestHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(manifestBytes));
+                    result = await pluginAdminGateway.ExecuteAsync(new(installToolName, ToArguments(new { manifest_path = path, manifest_sha256 = manifestHash })), CancellationToken.None);
+                    if (result.Succeeded)
+                    {
+                        if (wasRunning)
+                            await pluginAdminGateway.ExecuteAsync(new("plugin_stop", ToArguments(new { plugin_id = manifest.Id })), CancellationToken.None);
+                        result = await pluginAdminGateway.ExecuteAsync(new("plugin_start", ToArguments(new { plugin_id = manifest.Id })), CancellationToken.None);
+                    }
+                    break;
+                }
+                case "start" when parts.Length == 3:
+                    result = await pluginAdminGateway.ExecuteAsync(new("plugin_start", ToArguments(new { plugin_id = parts[2] })), CancellationToken.None);
+                    break;
+                case "stop" when parts.Length == 3:
+                    result = await pluginAdminGateway.ExecuteAsync(new("plugin_stop", ToArguments(new { plugin_id = parts[2] })), CancellationToken.None);
+                    break;
+                case "remove" when parts.Length == 3:
+                    result = await pluginAdminGateway.ExecuteAsync(new("plugin_uninstall", ToArguments(new { plugin_id = parts[2] })), CancellationToken.None);
+                    break;
+                default:
+                    Console.WriteLine("Usage: /plugin install <manifest.json> | start <id> | stop <id> | remove <id>");
+                    continue;
+            }
+            Console.WriteLine(result.Succeeded ? result.Content : $"Plugin operation failed ({result.ErrorCode}): {result.Content}");
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException or ArgumentException or InvalidOperationException)
+        {
+            Console.WriteLine($"Plugin operation failed: {exception.Message}");
+        }
         continue;
     }
     if (string.IsNullOrWhiteSpace(text))
@@ -567,6 +603,8 @@ static bool IsNewsQuestion(string text) =>
     text.Contains("ニュース", StringComparison.Ordinal) ||
     text.Contains("今日の", StringComparison.Ordinal) && text.Contains("出来事", StringComparison.Ordinal);
 
+static JsonElement ToArguments<T>(T value) => JsonDocument.Parse(JsonSerializer.Serialize(value)).RootElement.Clone();
+
 return 0;
 
 sealed class ConsoleApproval : IUserApproval
@@ -578,6 +616,8 @@ sealed class ConsoleApproval : IUserApproval
         CancellationToken cancellationToken)
     {
         Console.WriteLine($"Confirmation required: {tool.Name} — {reason}");
+        if (tool.Name == "plugin_start")
+            Console.WriteLine("The plugin process is not OS-sandboxed and may access resources available to the current user.");
         Console.WriteLine(arguments.GetRawText());
         Console.Write("Approve? Type yes: ");
         return Task.FromResult(string.Equals(Console.ReadLine(), "yes", StringComparison.OrdinalIgnoreCase));
