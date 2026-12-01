@@ -26,7 +26,7 @@ public interface IPluginHost
 {
     Task<IPluginSession> StartAsync(
         PluginManifest manifest,
-        IReadOnlyCollection<PluginPermission> grantedPermissions,
+        IReadOnlyCollection<PluginPermissionGrant> grantedPermissions,
         CancellationToken cancellationToken);
 
     Task StopAsync(string pluginId, CancellationToken cancellationToken);

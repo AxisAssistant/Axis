@@ -11,6 +11,7 @@ using Axis.Core.Infrastructure.Files;
 using Axis.Core.Infrastructure.Platform;
 using Axis.Core.Infrastructure.Web;
 using Axis.Core.Infrastructure.Weather;
+using Axis.Core.Infrastructure.Plugins;
 using Axis.Core.Models;
 
 var tests = new (string Name, Func<Task> Run)[]
@@ -69,6 +70,9 @@ var tests = new (string Name, Func<Task> Run)[]
     ("plugins requesting prohibited risks are rejected even if granted", PluginInstallRejectsProhibitedRisks),
     ("plugin grantable risks are an explicit allowlist", PluginGrantableRisksAreExplicitAllowlist),
     ("plugin permission evaluator rejects invalid arguments", PluginPermissionEvaluatorRejectsInvalidArguments),
+    ("plugin registry validates and tracks manifests", PluginRegistryTracksManifests),
+    ("plugin tool calls pass through gateway and reject out-of-scope targets", PluginToolEnforcesRuntimePermissions),
+    ("plugin host negotiates MCP stdio and stops the child process", PluginHostRunsMcpProcess),
     ("permission gateway and policy are isolated in Axis.Security", PermissionSystemIsIsolatedInSecurityAssembly),
     ("null platform adapter reports capabilities as not implemented", NullPlatformAdapterReportsNotImplemented)
 };
@@ -1199,6 +1203,64 @@ static Task PluginPermissionEvaluatorRejectsInvalidArguments()
     return Task.CompletedTask;
 }
 
+static async Task PluginRegistryTracksManifests()
+{
+    var registry = new PluginRegistry();
+    var manifest = SamplePluginManifest([new PluginPermission("sample", ToolRisk.ReadOnly)]);
+    await registry.RegisterAsync(manifest, default);
+    True(registry.TryGet(manifest.Id, out var found));
+    Equal(manifest, found);
+    Equal(1, registry.ListInstalled().Count);
+    await ThrowsAsync<InvalidOperationException>(() => registry.RegisterAsync(manifest, default));
+    True(await registry.UnregisterAsync(manifest.Id, default));
+    True(!await registry.UnregisterAsync(manifest.Id, default));
+}
+
+static async Task PluginToolEnforcesRuntimePermissions()
+{
+    var permission = new PluginPermission("sample", ToolRisk.ReadOnly, Target: "allowed");
+    var manifest = SamplePluginManifest([permission]);
+    var session = new FakePluginSession(manifest);
+    var wrapper = new PluginTool(session, manifest.Tools[0]);
+    var gateway = new ExecutionGateway(new ToolRegistry([wrapper]), new DefaultPermissionPolicy(), new FakeApproval(false));
+    var denied = await gateway.ExecuteAsync(new("sample", Arguments("{\"text\":\"blocked\"}")), default);
+    Equal("plugin_permission_denied", denied.ErrorCode);
+    Equal(0, session.InvocationCount);
+
+    // Bind target to the tool's declared argument and exercise the allowed path through the gateway.
+    var targetDefinition = manifest.Tools[0] with { ExternalDataArguments = new HashSet<string> { "text" } };
+    var targetManifest = manifest with { Tools = [targetDefinition] };
+    var targetSession = new FakePluginSession(targetManifest);
+    var targetTool = new PluginTool(targetSession, targetDefinition);
+    var targetGateway = new ExecutionGateway(new ToolRegistry([targetTool]), new DefaultPermissionPolicy(), new FakeApproval(false));
+    var allowed = await targetGateway.ExecuteAsync(new("sample", Arguments("{\"text\":\"allowed\"}")), default);
+    True(allowed.Succeeded);
+    Equal(1, targetSession.InvocationCount);
+    var wrongTarget = await targetGateway.ExecuteAsync(new("sample", Arguments("{\"text\":\"other\"}")), default);
+    Equal("plugin_permission_denied", wrongTarget.ErrorCode);
+    Equal(1, targetSession.InvocationCount);
+}
+
+static async Task PluginHostRunsMcpProcess()
+{
+    var script = "while (($line = [Console]::ReadLine()) -ne $null) { $m = $line | ConvertFrom-Json; if ($m.method -eq 'initialize') { @{jsonrpc='2.0';id=$m.id;result=@{protocolVersion='2025-03-26';capabilities=@{};serverInfo=@{name='fake';version='1'}}} | ConvertTo-Json -Depth 10 -Compress | Write-Output } elseif ($m.method -eq 'tools/list') { @{jsonrpc='2.0';id=$m.id;result=@{tools=@(@{name='sample';description='test';inputSchema=@{type='object';properties=@{text=@{type='string'}};required=@('text');additionalProperties=$false}})}} | ConvertTo-Json -Depth 10 -Compress | Write-Output } elseif ($m.method -eq 'notifications/initialized') { } elseif ($m.method -eq 'tools/call') { @{jsonrpc='2.0';id=$m.id;result=@{content=@(@{type='text';text='ok'})}} | ConvertTo-Json -Depth 10 -Compress | Write-Output } }";
+    var launch = new PluginProcessLaunchSpec("powershell", ["-NoProfile", "-NonInteractive", "-Command", script]);
+    var manifest = SamplePluginManifest([new PluginPermission("sample", ToolRisk.ReadOnly)]) with { Launch = launch };
+    var host = new PluginHost();
+    try
+    {
+        await ThrowsAsync<UnauthorizedAccessException>(() => host.StartAsync(manifest, [], default));
+        Equal(0, host.GetRunningSessions().Count);
+        var session = await host.StartAsync(manifest, [new PluginPermissionGrant("sample", ToolRisk.ReadOnly)], default);
+        Equal(PluginState.Running, session.State);
+        var result = await session.InvokeToolAsync("sample", Arguments("{\"text\":\"hello\"}"), default);
+        True(result.Succeeded);
+        await host.StopAsync(manifest.Id, default);
+        Equal(0, host.GetRunningSessions().Count);
+    }
+    finally { await host.DisposeAsync(); }
+}
+
 static Task PermissionSystemIsIsolatedInSecurityAssembly()
 {
     var securityTypes = new[]
@@ -1340,6 +1402,13 @@ static void Throws<TException>(Action action) where TException : Exception
     throw new InvalidOperationException($"Expected {typeof(TException).Name} to be thrown.");
 }
 
+static async Task ThrowsAsync<TException>(Func<Task> action) where TException : Exception
+{
+    try { await action(); }
+    catch (TException) { return; }
+    throw new InvalidOperationException($"Expected exception {typeof(TException).Name}.");
+}
+
 sealed class FakeApproval(bool approved) : IUserApproval
 {
     public int RequestCount { get; private set; }
@@ -1361,6 +1430,20 @@ sealed class FakeTool(ToolDefinition definition, ToolResult? response = null) : 
         InvocationCount++;
         return Task.FromResult(response ?? ToolResult.Success("Tool completed."));
     }
+}
+
+sealed class FakePluginSession(PluginManifest manifest) : IPluginSession
+{
+    public PluginManifest Manifest { get; } = manifest;
+    public PluginState State { get; private set; } = PluginState.Running;
+    public IReadOnlyList<ToolDefinition> Tools => Manifest.Tools;
+    public int InvocationCount { get; private set; }
+    public Task<ToolResult> InvokeToolAsync(string toolName, JsonElement arguments, CancellationToken cancellationToken)
+    {
+        InvocationCount++;
+        return Task.FromResult(ToolResult.Success("plugin result"));
+    }
+    public ValueTask DisposeAsync() { State = PluginState.Stopped; return ValueTask.CompletedTask; }
 }
 
 sealed class ScriptedModel(params ModelTurn[] turns) : ILocalModel
