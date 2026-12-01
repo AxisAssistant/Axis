@@ -12,6 +12,7 @@ public sealed class ReadNewsArticleTool(HttpClient httpClient) : ITool
 {
     private const int MaxResponseBytes = 1_000_000;
     private const int MaxArticleCharacters = 4_000;
+    private const int MaxRedirects = 3;
     private static readonly HttpRequestOptionsKey<IReadOnlyList<IPAddress>> PinnedAddressesKey = new("Axis.ArticleReader.PinnedAddresses");
 
     public ToolDefinition Definition { get; } = new(
@@ -83,23 +84,41 @@ public sealed class ReadNewsArticleTool(HttpClient httpClient) : ITool
         if (!Allowlist.Contains(uri.AbsoluteUri))
             return ToolResult.Failure("invalid_article_url", "Only article URLs returned by news_search in this session can be read.", stopTurn: true);
 
+        HttpResponseMessage? response = null;
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(TimeSpan.FromSeconds(12));
-            var addresses = IPAddress.TryParse(uri.Host, out var literal)
-                ? [literal]
-                : await _resolveHost(uri.DnsSafeHost, timeout.Token).ConfigureAwait(false);
-            if (addresses.Length == 0 || addresses.Any(IsNonPublicAddress))
-                return ToolResult.Failure("invalid_article_url", "The article host resolves to a local or reserved network address.", stopTurn: true);
-            using var request = new HttpRequestMessage(HttpMethod.Get, uri);
-            request.Options.Set(PinnedAddressesKey, addresses);
-            request.Headers.Accept.ParseAdd("text/html,application/xhtml+xml,text/plain;q=0.9");
-            request.Headers.UserAgent.ParseAdd("Axis/0.1 (news reader)");
-            using var response = await httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
+            // Redirects are followed by hand so every hop is resolved, checked, and pinned like the first request.
+            // Only same-site hops are followed: the server picks the target, so the model cannot steer it elsewhere.
+            var current = uri;
+            for (var redirects = 0; ; redirects++)
+            {
+                var addresses = IPAddress.TryParse(current.DnsSafeHost, out var literal)
+                    ? [literal]
+                    : await _resolveHost(current.DnsSafeHost, timeout.Token).ConfigureAwait(false);
+                if (addresses.Length == 0 || addresses.Any(IsNonPublicAddress))
+                    return ToolResult.Failure("invalid_article_url", "The article host resolves to a local or reserved network address.", stopTurn: true);
+                using var request = new HttpRequestMessage(HttpMethod.Get, current);
+                request.Options.Set(PinnedAddressesKey, addresses);
+                request.Headers.Accept.ParseAdd("text/html,application/xhtml+xml,text/plain;q=0.9");
+                request.Headers.UserAgent.ParseAdd("Axis/0.1 (news reader)");
+                response = await httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
+                if (!IsRedirect(response.StatusCode))
+                    break;
+                var location = response.Headers.Location;
+                response.Dispose();
+                response = null;
+                if (redirects == MaxRedirects)
+                    return ToolResult.Failure("article_unavailable", "The article server redirected too many times.", stopTurn: true);
+                var next = location is null ? null : location.IsAbsoluteUri ? location : new Uri(current, location);
+                if (next is null || !IsSameSiteRedirect(current, next))
+                    return ToolResult.Failure("article_unavailable", "The article server redirected to a different site.", stopTurn: true);
+                current = string.IsNullOrEmpty(next.Fragment) ? next : new UriBuilder(next) { Fragment = string.Empty }.Uri;
+            }
             if (!response.IsSuccessStatusCode)
                 return ToolResult.Failure("article_unavailable", $"The article server returned HTTP {(int)response.StatusCode}.", stopTurn: true);
-            var mediaType = response.Content.Headers.ContentType?.MediaType;
+            var mediaType = response.Content.Headers.ContentType?.MediaType?.ToLowerInvariant();
             if (mediaType is not ("text/html" or "application/xhtml+xml" or "text/plain"))
                 return ToolResult.Failure("unsupported_article_type", "Only HTML and plain-text articles can be read.", stopTurn: true);
             if (response.Content.Headers.ContentLength is > MaxResponseBytes)
@@ -148,6 +167,31 @@ public sealed class ReadNewsArticleTool(HttpClient httpClient) : ITool
         {
             return ToolResult.Failure("article_unavailable", "The article took too long to process.", stopTurn: true);
         }
+        finally
+        {
+            response?.Dispose();
+        }
+    }
+
+    private static bool IsRedirect(HttpStatusCode status) =>
+        status is HttpStatusCode.MovedPermanently or HttpStatusCode.Found or HttpStatusCode.SeeOther
+            or HttpStatusCode.TemporaryRedirect or HttpStatusCode.PermanentRedirect;
+
+    /// <summary>
+    /// A redirect stays on the same host (or its <c>www.</c> twin), never downgrades HTTPS to HTTP, and moves to
+    /// another port only by dropping to the scheme's default port.
+    /// </summary>
+    internal static bool IsSameSiteRedirect(Uri from, Uri to)
+    {
+        if (to.Scheme is not ("http" or "https") || !string.IsNullOrEmpty(to.UserInfo) ||
+            (from.Scheme == "https" && to.Scheme == "http") ||
+            to.IsLoopback || to.IsUnc || to.HostNameType is UriHostNameType.Unknown)
+            return false;
+        if (!to.IsDefaultPort && to.Port != from.Port)
+            return false;
+        static string SiteHost(Uri uri) =>
+            uri.IdnHost.StartsWith("www.", StringComparison.OrdinalIgnoreCase) ? uri.IdnHost[4..] : uri.IdnHost;
+        return string.Equals(SiteHost(from), SiteHost(to), StringComparison.OrdinalIgnoreCase);
     }
 
     private static async Task<IPAddress[]> ResolveHostAsync(string host, CancellationToken cancellationToken) =>
