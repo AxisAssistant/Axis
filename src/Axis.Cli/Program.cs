@@ -10,6 +10,8 @@ using Axis.Core.Infrastructure.Memory;
 using Axis.Core.Infrastructure.Files;
 using Axis.Core.Infrastructure.Web;
 using Axis.Core.Infrastructure.Weather;
+using Axis.Core.Infrastructure.Plugins;
+using Axis.Core.Contracts.Plugins;
 using Axis.Core.Models;
 
 var endpointText = Environment.GetEnvironmentVariable("AXIS_MODEL_ENDPOINT");
@@ -57,6 +59,38 @@ var dataDirectory = Environment.GetEnvironmentVariable("AXIS_DATA_DIR");
 if (string.IsNullOrWhiteSpace(dataDirectory))
     dataDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Axis", "data");
 var memory = new SqliteMemoryStore(Path.Combine(dataDirectory, "memory.db"));
+var pluginDirectory = Environment.GetEnvironmentVariable("AXIS_PLUGIN_DIR");
+if (string.IsNullOrWhiteSpace(pluginDirectory))
+    pluginDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Axis", "plugins");
+await using var pluginHost = new PluginHost();
+var pluginRegistry = new PluginRegistry();
+try
+{
+    Directory.CreateDirectory(pluginDirectory);
+    if ((File.GetAttributes(pluginDirectory) & FileAttributes.ReparsePoint) != 0)
+        throw new IOException("The plugin directory must not be a symbolic link or reparse point.");
+    foreach (var manifestPath in Directory.EnumerateFiles(pluginDirectory, "*.json", SearchOption.TopDirectoryOnly))
+    {
+        try
+        {
+            var attributes = File.GetAttributes(manifestPath);
+            var info = new FileInfo(manifestPath);
+            if ((attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0 || !info.Exists || info.Length > 1024 * 1024)
+                throw new IOException("Manifest must be a regular file no larger than 1 MB.");
+            var manifestJson = await File.ReadAllTextAsync(manifestPath);
+            var manifest = PluginManifestJson.Deserialize(manifestJson);
+            await pluginRegistry.RegisterAsync(manifest, CancellationToken.None);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException or ArgumentException or InvalidOperationException or NotSupportedException)
+        {
+            Console.Error.WriteLine($"[Plugin skipped] {Path.GetFileName(manifestPath)}: {exception.Message}");
+        }
+    }
+}
+catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException)
+{
+    Console.Error.WriteLine($"[Plugins disabled] {exception.Message}");
+}
 var searchEnabled = SearchToolRegistration.IsEnabled(
     Environment.GetEnvironmentVariable("AXIS_SEARCH_ENABLED"),
     Environment.GetEnvironmentVariable("AXIS_SEARXNG_ENDPOINT"));
@@ -75,6 +109,44 @@ if (searchEnabled)
 }
 using var weatherHttpClient = new HttpClient();
 tools.Add(new WeatherForecastTool(new OpenMeteoWeatherProvider(weatherHttpClient)));
+var toolNames = new HashSet<string>(tools.Select(tool => tool.Definition.Name), StringComparer.OrdinalIgnoreCase);
+foreach (var manifest in pluginRegistry.ListInstalled())
+{
+    if (manifest.Tools.Any(tool => toolNames.Contains(tool.Name)))
+    {
+        Console.Error.WriteLine($"[Plugin skipped] {manifest.Id}: tool name conflicts with a registered tool.");
+        continue;
+    }
+    foreach (var tool in manifest.Tools) toolNames.Add(tool.Name);
+    Console.WriteLine($"Plugin: {manifest.Name} ({manifest.Id})");
+    Console.WriteLine($"Process: {manifest.Launch.Command} {string.Join(' ', manifest.Launch.Arguments)}");
+    Console.WriteLine("Requested permissions:");
+    foreach (var permission in manifest.RequiredPermissions)
+        Console.WriteLine($"  - {permission.Scope}: {permission.Risk}{(permission.Target is null ? string.Empty : $" target={permission.Target}")}{(string.IsNullOrWhiteSpace(permission.Justification) ? string.Empty : $" — {permission.Justification}")}");
+    Console.Write("Start this plugin for this session? Type yes: ");
+    if (!string.Equals(Console.ReadLine(), "yes", StringComparison.OrdinalIgnoreCase))
+    {
+        foreach (var tool in manifest.Tools) toolNames.Remove(tool.Name);
+        continue;
+    }
+    IPluginSession? startedSession = null;
+    try
+    {
+        var grants = manifest.RequiredPermissions
+            .Select(permission => new PluginPermissionGrant(permission.Scope, permission.Risk, permission.Target))
+            .ToArray();
+        startedSession = await pluginHost.StartAsync(manifest, grants, CancellationToken.None);
+        var pluginTools = startedSession.Tools.Select(tool => new PluginTool(startedSession, tool)).ToArray();
+        tools.AddRange(pluginTools);
+        Console.WriteLine($"[Plugin ready] {manifest.Id}: {pluginTools.Length} tool(s) available to the local model.");
+    }
+    catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidOperationException or NotSupportedException or System.ComponentModel.Win32Exception or ArgumentException)
+    {
+        if (startedSession is not null) await pluginHost.StopAsync(manifest.Id, CancellationToken.None);
+        foreach (var tool in manifest.Tools) toolNames.Remove(tool.Name);
+        Console.Error.WriteLine($"[Plugin failed] {manifest.Id}: {exception.Message}");
+    }
+}
 var gateway = new ExecutionGateway(
     new ToolRegistry(tools), new DefaultPermissionPolicy(), new ConsoleApproval());
 var orchestrator = new AssistantOrchestrator(model, tools, gateway, onToolCall: call =>

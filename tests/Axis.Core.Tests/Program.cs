@@ -71,7 +71,9 @@ var tests = new (string Name, Func<Task> Run)[]
     ("plugin grantable risks are an explicit allowlist", PluginGrantableRisksAreExplicitAllowlist),
     ("plugin permission evaluator rejects invalid arguments", PluginPermissionEvaluatorRejectsInvalidArguments),
     ("plugin registry validates and tracks manifests", PluginRegistryTracksManifests),
+    ("plugin manifest JSON example can be loaded", PluginManifestJsonLoads),
     ("plugin tool calls pass through gateway and reject out-of-scope targets", PluginToolEnforcesRuntimePermissions),
+    ("orchestrator exposes active plugin tools to the model", OrchestratorExposesPluginTools),
     ("plugin host negotiates MCP stdio and stops the child process", PluginHostRunsMcpProcess),
     ("permission gateway and policy are isolated in Axis.Security", PermissionSystemIsIsolatedInSecurityAssembly),
     ("null platform adapter reports capabilities as not implemented", NullPlatformAdapterReportsNotImplemented)
@@ -1216,6 +1218,17 @@ static async Task PluginRegistryTracksManifests()
     True(!await registry.UnregisterAsync(manifest.Id, default));
 }
 
+static Task PluginManifestJsonLoads()
+{
+    const string json = """{"Id":"example.echo","Name":"Echo plugin","Version":"1.0.0","Description":"Returns a message.","Launch":{"Command":"example-plugin","Arguments":[],"Transport":"Stdio"},"RequiredPermissions":[{"Scope":"echo","Risk":"ReadOnly"}],"Tools":[{"Name":"echo","Description":"Return text.","InputSchema":{"Properties":{"text":"String"},"Required":["text"]},"Risk":"ReadOnly"}],"Protocol":"mcp"}""";
+    var manifest = PluginManifestJson.Deserialize(json);
+    True(manifest is not null);
+    Equal("echo", manifest!.Tools.Single().Name);
+    True(manifest.Tools.Single().InputSchema.Required.Contains("text"));
+    Equal(ToolValueType.String, manifest.Tools.Single().InputSchema.Properties["text"]);
+    return Task.CompletedTask;
+}
+
 static async Task PluginToolEnforcesRuntimePermissions()
 {
     var permission = new PluginPermission("sample", ToolRisk.ReadOnly, Target: "allowed");
@@ -1259,6 +1272,21 @@ static async Task PluginHostRunsMcpProcess()
         Equal(0, host.GetRunningSessions().Count);
     }
     finally { await host.DisposeAsync(); }
+}
+
+static async Task OrchestratorExposesPluginTools()
+{
+    var manifest = SamplePluginManifest([new PluginPermission("sample", ToolRisk.ReadOnly)]);
+    var session = new FakePluginSession(manifest);
+    var tool = new PluginTool(session, manifest.Tools[0]);
+    var model = new ScriptedModel(
+        new ModelTurn(null, [new ModelToolCall("plugin-call", "sample", Arguments("{\"text\":\"hello\"}"))]),
+        ModelTurn.Reply("Plugin finished."));
+    var reply = await new AssistantOrchestrator(model, [tool], Gateway(tool, new FakeApproval(false)))
+        .RespondAsync([], "use the plugin", default);
+    Equal("sample", model.Requests[0].Tools.Single().Name);
+    Equal(1, session.InvocationCount);
+    Equal("Plugin finished.", reply.Content);
 }
 
 static Task PermissionSystemIsIsolatedInSecurityAssembly()
@@ -1450,10 +1478,12 @@ sealed class ScriptedModel(params ModelTurn[] turns) : ILocalModel
 {
     private readonly Queue<ModelTurn> _turns = new(turns);
     public int RequestCount { get; private set; }
+    public List<ModelRequest> Requests { get; } = [];
 
     public Task<ModelTurn> GenerateAsync(ModelRequest request, CancellationToken cancellationToken)
     {
         RequestCount++;
+        Requests.Add(request);
         return Task.FromResult(_turns.Dequeue());
     }
 }

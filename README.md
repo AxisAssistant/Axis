@@ -42,6 +42,30 @@ The launcher verifies Ollama and the selected model, builds Axis, then starts th
 
 The manual configuration below is also available if you prefer to launch Axis directly.
 
+### MCP plugins (session only)
+
+Axis reads plugin manifests from `%LOCALAPPDATA%\Axis\plugins` on Windows or the equivalent `Environment.SpecialFolder.LocalApplicationData/Axis/plugins` directory on macOS. Set `AXIS_PLUGIN_DIR` to use another folder. Put one UTF-8 JSON manifest per `.json` file in that directory. On startup, Axis displays the plugin command and declared permissions and asks before launching it. Approved MCP tools are then included in the local model's tool list for that session; calls still pass through `ExecutionGateway`. Grants and running plugins are not persisted, so approval is requested again on the next launch. Do not place manifests from untrusted sources in this directory.
+
+Example manifest (enum names are strings):
+
+```json
+{
+  "Id": "example.echo",
+  "Name": "Echo plugin",
+  "Version": "1.0.0",
+  "Description": "Returns a message.",
+  "Launch": { "Command": "example-plugin", "Arguments": [], "Transport": "Stdio" },
+  "RequiredPermissions": [{ "Scope": "echo", "Risk": "ReadOnly" }],
+  "Tools": [{
+    "Name": "echo",
+    "Description": "Return the supplied text.",
+    "InputSchema": { "Properties": { "text": "String" }, "Required": ["text"] },
+    "Risk": "ReadOnly"
+  }],
+  "Protocol": "mcp"
+}
+```
+
 The CLI needs `AXIS_MODEL_ENDPOINT` and `AXIS_MODEL_NAME`; it accepts only loopback HTTP endpoints and therefore cannot send conversation text to a remote host. `AXIS_MODEL_REASONING_EFFORT` sends `none`, `low`, `medium`, or `high` (case-insensitive; a blank value counts as unset) to the server; it defaults to `none`, so thinking stays off whether or not you use the launch scripts. Set it to `omit` to send no `reasoning_effort` field at all. If a server rejects the field (HTTP 400 or 422 with an error that names `reasoning_effort` or says thinking is unsupported), Axis prints a notice, retries without it, and stops sending it for the rest of the session; other errors are reported as-is. `AXIS_MODEL_THINKING=true` remains a compatibility alias for `AXIS_MODEL_REASONING_EFFORT=high`. `AXIS_MODEL_MAX_OUTPUT_TOKENS` sets the response cap (default 4096, range 128–32768). These are adjustable runtime trade-offs, not a fixed model capability restriction. The user confirmed the Ollama + Qwen3.5 4B setup works. File reading defaults to the process working directory; set `AXIS_FILE_ROOTS` to a semicolon-separated list of allowed directories. It reads UTF-8 files up to 256 KB and rejects paths outside those roots and paths through symlinks/junctions. When explicitly enabled, search uses local SearXNG at `http://127.0.0.1:8888`; its container port is loopback-only, and Axis rejects non-loopback search endpoints. Search is not registered by default. Current-news questions use a dedicated search restricted to the news category and the last 24 hours; current-weather questions use Open-Meteo geocoding and forecast APIs, which receive the requested location. Axis prints each tool name and its arguments before running it, then displays weather data directly. SearXNG sends queries to its configured upstream engines, so search terms still leave the machine for those engines. Sensitive-looking queries require confirmation. Memories are stored under `Environment.SpecialFolder.LocalApplicationData` (`%LOCALAPPDATA%\Axis\data\memory.db` on Windows, `~/Library/Application Support/Axis/data/memory.db` on macOS); set `AXIS_DATA_DIR` to choose a different folder. Memory commands are `/remember [category] <text>`, `/memories [search]`, `/edit <id> <text>` and `/forget <id>`. Only explicit notes are persisted; full conversation turns are not.
 
 ```powershell
