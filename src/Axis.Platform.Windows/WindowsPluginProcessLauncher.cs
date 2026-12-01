@@ -68,23 +68,24 @@ public sealed class WindowsPluginProcessLauncher : IPluginProcessLauncher
             var temporaryDirectory = Path.Combine(appContainerFolder, "Temp");
             Directory.CreateDirectory(workingDirectory);
             Directory.CreateDirectory(temporaryDirectory);
-            var command = ResolveCommand(manifest.Launch.Command);
-            var arguments = manifest.Launch.Arguments;
-            if (Path.GetExtension(command).Equals(".cmd", StringComparison.OrdinalIgnoreCase) ||
-                Path.GetExtension(command).Equals(".bat", StringComparison.OrdinalIgnoreCase))
+            var executable = ResolveCommand(manifest.Launch.Command);
+            var command = executable;
+            var commandLine = BuildCommandLine(executable, manifest.Launch.Arguments);
+            if (Path.GetExtension(executable).Equals(".cmd", StringComparison.OrdinalIgnoreCase) ||
+                Path.GetExtension(executable).Equals(".bat", StringComparison.OrdinalIgnoreCase))
             {
                 command = ResolveCommand(Environment.GetEnvironmentVariable("ComSpec") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe"));
-                arguments = BuildCmdArguments(ResolveCommand(manifest.Launch.Command), arguments);
+                commandLine = BuildBatchCommandLine(command, executable, manifest.Launch.Arguments);
             }
 
-            return CreateSuspendedAndVerify(command, arguments, workingDirectory, temporaryDirectory, sid, manifest.Launch.EnvironmentVariables, cancellationToken);
+            return CreateSuspendedAndVerify(command, commandLine, workingDirectory, temporaryDirectory, sid, manifest.Launch.EnvironmentVariables, cancellationToken);
         }
         finally { _ = FreeSid(sid); }
     }
 
     private static SafeProcessPlugin CreateSuspendedAndVerify(
         string command,
-        IReadOnlyList<string> arguments,
+        string commandLine,
         string workingDirectory,
         string temporaryDirectory,
         IntPtr appContainerSid,
@@ -152,7 +153,6 @@ public sealed class WindowsPluginProcessLauncher : IPluginProcessLauncher
                 var environment = BuildEnvironment(temporaryDirectory, pluginEnvironment);
                 try
                 {
-                    var commandLine = BuildCommandLine(command, arguments);
                     var mutableCommandLine = new StringBuilder(commandLine);
                     if (!CreateProcessW(command, mutableCommandLine, IntPtr.Zero, IntPtr.Zero, true,
                             ExtendedStartupInfoPresent | CreateSuspended | CreateUnicodeEnvironment,
@@ -296,22 +296,29 @@ public sealed class WindowsPluginProcessLauncher : IPluginProcessLauncher
         if (Path.IsPathFullyQualified(command) && File.Exists(command)) return Path.GetFullPath(command);
         var systemCommand = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), command);
         if (File.Exists(systemCommand)) return Path.GetFullPath(systemCommand);
-        var result = SearchPathW(null, command, null, 0, null, out _);
-        if (result == 0) ThrowLastWin32($"Plugin executable '{command}' was not found.");
-        var buffer = new StringBuilder(checked((int)result + 1));
-        if (SearchPathW(null, command, null, (uint)buffer.Capacity, buffer, out _) == 0)
-            ThrowLastWin32($"Plugin executable '{command}' could not be resolved.");
-        return Path.GetFullPath(buffer.ToString());
+        var extensions = Path.HasExtension(command) ? new string?[] { null } : [".exe", ".com", ".bat", ".cmd"];
+        foreach (var extension in extensions)
+        {
+            var requiredLength = SearchPathW(null, command, extension, 0, null, out _);
+            if (requiredLength == 0) continue;
+            var buffer = new StringBuilder(checked((int)requiredLength + 1));
+            if (SearchPathW(null, command, extension, (uint)buffer.Capacity, buffer, out _) != 0)
+                return Path.GetFullPath(buffer.ToString());
+        }
+        ThrowLastWin32($"Plugin executable '{command}' was not found.");
+        return string.Empty;
     }
 
-    private static IReadOnlyList<string> BuildCmdArguments(string batchFile, IReadOnlyList<string> arguments)
+    private static string BuildBatchCommandLine(string commandProcessor, string batchFile, IReadOnlyList<string> arguments)
     {
         foreach (var value in arguments)
             if (value.IndexOfAny(['"', '&', '|', '<', '>', '^', '%', '!', '\r', '\n']) >= 0)
                 throw new ArgumentException("Batch plugin arguments may not contain shell metacharacters.", nameof(arguments));
         if (batchFile.IndexOfAny(['"', '&', '|', '<', '>', '^', '%', '!', '\r', '\n']) >= 0)
             throw new ArgumentException("Batch plugin path may not contain shell metacharacters.", nameof(batchFile));
-        return ["/d", "/s", "/c", $"\"\"{batchFile}\" {string.Join(' ', arguments.Select(QuoteArgument))}\""];
+        var tail = string.Join(' ', arguments.Select(QuoteArgument));
+        var command = $"\"\"{batchFile}\"{(tail.Length == 0 ? string.Empty : " " + tail)}\"";
+        return $"{QuoteArgument(commandProcessor)} /d /s /c {command}";
     }
 
     private static string BuildCommandLine(string command, IReadOnlyList<string> arguments) =>
@@ -440,7 +447,7 @@ public sealed class WindowsPluginProcessLauncher : IPluginProcessLauncher
     [DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool TerminateProcess(IntPtr process, uint exitCode);
     [DllImport("kernel32.dll", SetLastError = true)] private static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
     [DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool CloseHandle(IntPtr handle);
-    [DllImport("kernel32.dll", SetLastError = true)] private static extern uint SearchPathW(string? path, string fileName, string? extension, uint bufferLength, StringBuilder? buffer, out IntPtr filePart);
+    [DllImport("kernel32.dll", EntryPoint = "SearchPathW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)] private static extern uint SearchPathW(string? path, string fileName, string? extension, uint bufferLength, StringBuilder? buffer, out IntPtr filePart);
     [DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool OpenProcessToken(IntPtr process, uint access, out SafeAccessTokenHandle token);
     [DllImport("advapi32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool GetTokenInformation(SafeAccessTokenHandle token, int informationClass, IntPtr information, int informationLength, out int returnLength);
     [DllImport("advapi32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool EqualSid(IntPtr sid1, IntPtr sid2);

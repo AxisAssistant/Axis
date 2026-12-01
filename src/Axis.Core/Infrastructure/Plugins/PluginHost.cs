@@ -86,7 +86,7 @@ public sealed class PluginHost(IPluginProcessLauncher processLauncher) : IPlugin
             {
                 if (!process.IsSandboxed)
                     throw new UnauthorizedAccessException("The platform launcher did not confirm that the plugin process is sandboxed.");
-                transport = new StreamClientTransport(process.StandardOutput, process.StandardInput);
+                transport = new StreamClientTransport(process.StandardInput, process.StandardOutput);
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 timeout.CancelAfter(TimeSpan.FromSeconds(30));
                 client = await McpClient.CreateAsync(transport, cancellationToken: timeout.Token).ConfigureAwait(false);
@@ -103,12 +103,12 @@ public sealed class PluginHost(IPluginProcessLauncher processLauncher) : IPlugin
             }
             catch
             {
-                if (client is not null) await client.DisposeAsync().ConfigureAwait(false);
-                if (transport is IDisposable disposableTransport) disposableTransport.Dispose();
+                try { if (client is not null) await client.DisposeAsync().ConfigureAwait(false); } catch { }
+                try { if (transport is IDisposable disposableTransport) disposableTransport.Dispose(); } catch { }
                 try { if (!process.HasExited) process.Kill(); } catch { }
-                try { await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false); } catch (InvalidOperationException) { }
-                try { await standardErrorDrain.ConfigureAwait(false); } catch (IOException) { }
-                await process.DisposeAsync().ConfigureAwait(false);
+                try { await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false); } catch { }
+                try { await standardErrorDrain.ConfigureAwait(false); } catch { }
+                try { await process.DisposeAsync().ConfigureAwait(false); } catch { }
                 throw;
             }
         }
@@ -124,7 +124,12 @@ public sealed class PluginHost(IPluginProcessLauncher processLauncher) : IPlugin
                 var values = new Dictionary<string, object?>(StringComparer.Ordinal);
                 foreach (var property in arguments.EnumerateObject()) values.Add(property.Name, property.Value.Clone());
                 var result = await tool.CallAsync(values, cancellationToken: cancellationToken).ConfigureAwait(false);
-                return ToolResult.Success(JsonSerializer.Serialize(result));
+                var serialized = JsonSerializer.Serialize(result);
+                if (Encoding.UTF8.GetByteCount(serialized) > 256 * 1024)
+                    return ToolResult.Failure("plugin_result_too_large", "The plugin result exceeded the 256 KB limit.", stopTurn: true);
+                if (result.IsError == true)
+                    return ToolResult.Failure("plugin_tool_failed", serialized, stopTurn: true);
+                return ToolResult.Success(serialized);
             }
             catch (OperationCanceledException) { throw; }
             catch (Exception exception)
@@ -136,12 +141,12 @@ public sealed class PluginHost(IPluginProcessLauncher processLauncher) : IPlugin
         public async Task StopAsync(CancellationToken cancellationToken)
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-            await _client.DisposeAsync().ConfigureAwait(false);
-            if (_transport is IDisposable disposableTransport) disposableTransport.Dispose();
-            try { if (!_process.HasExited) _process.Kill(); } catch (InvalidOperationException) { }
-            try { await _process.WaitForExitAsync(cancellationToken).ConfigureAwait(false); } catch (OperationCanceledException) { }
-            try { await _standardErrorDrain.ConfigureAwait(false); } catch (IOException) { }
-            await _process.DisposeAsync().ConfigureAwait(false);
+            try { await _client.DisposeAsync().ConfigureAwait(false); } catch { }
+            try { if (_transport is IDisposable disposableTransport) disposableTransport.Dispose(); } catch { }
+            try { if (!_process.HasExited) _process.Kill(); } catch { }
+            try { await _process.WaitForExitAsync(cancellationToken).ConfigureAwait(false); } catch { }
+            try { await _standardErrorDrain.ConfigureAwait(false); } catch { }
+            try { await _process.DisposeAsync().ConfigureAwait(false); } catch { }
         }
 
         private static async Task DrainStandardErrorAsync(Stream standardError)

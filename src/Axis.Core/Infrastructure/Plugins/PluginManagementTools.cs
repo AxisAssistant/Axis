@@ -1,8 +1,39 @@
 using System.Text.Json;
 using Axis.Core.Contracts;
 using Axis.Core.Contracts.Plugins;
+using Axis.Core.Infrastructure.Files;
 
 namespace Axis.Core.Infrastructure.Plugins;
+
+public static class PluginManifestFile
+{
+    private const int MaximumBytes = 1024 * 1024;
+
+    public static async Task<byte[]> ReadBytesAsync(string path, CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        if (!ReadTextFileTool.TryOpenRegularFile(path, out var stream, out var error))
+            throw new IOException(error?.Content ?? "Plugin manifest must be a regular file.");
+
+        var openedStream = stream!;
+        await using (openedStream.ConfigureAwait(false))
+        {
+            if (!openedStream.CanSeek || openedStream.Length > MaximumBytes)
+                throw new IOException("Plugin manifest must be a regular file no larger than 1 MB.");
+            var buffer = new byte[MaximumBytes + 1];
+            var count = 0;
+            while (count < buffer.Length)
+            {
+                var read = await openedStream.ReadAsync(buffer.AsMemory(count, buffer.Length - count), cancellationToken).ConfigureAwait(false);
+                if (read == 0) break;
+                count += read;
+            }
+            if (count > MaximumBytes)
+                throw new IOException("Plugin manifest must be a regular file no larger than 1 MB.");
+            return buffer.AsSpan(0, count).ToArray();
+        }
+    }
+}
 
 /// <summary>Starts and stops installed plugins while updating the active model tool set.</summary>
 public sealed class PluginRuntimeManager(
@@ -16,10 +47,12 @@ public sealed class PluginRuntimeManager(
 
     public async Task<ToolResult> StartAsync(string pluginId, CancellationToken cancellationToken)
     {
+        await ReconcileExitedSessionsAsync(CancellationToken.None).ConfigureAwait(false);
         if (_active.ContainsKey(pluginId)) return ToolResult.Success($"Plugin '{pluginId}' is already running.");
         if (!registry.TryGet(pluginId, out var manifest) || manifest is null)
             return ToolResult.Failure("plugin_not_installed", $"Plugin '{pluginId}' is not installed.");
         IPluginSession? session = null;
+        var registeredWrappers = new List<PluginTool>();
         try
         {
             session = await host.StartAsync(manifest, grantStore.GetGrants(pluginId), cancellationToken).ConfigureAwait(false);
@@ -27,29 +60,73 @@ public sealed class PluginRuntimeManager(
                 if (executionRegistry.TryGet(tool.Name, out _))
                     throw new InvalidOperationException($"Tool '{tool.Name}' is already registered.");
             var wrappers = session.GetDiscoveredTools();
-            foreach (var wrapper in wrappers) executionRegistry.Register(wrapper);
-            foreach (var wrapper in wrappers) modelTools.Add(wrapper);
+            foreach (var wrapper in wrappers)
+            {
+                executionRegistry.Register(wrapper);
+                registeredWrappers.Add(wrapper);
+                modelTools.Add(wrapper);
+            }
             _active.Add(pluginId, wrappers);
             return ToolResult.Success($"Plugin '{pluginId}' started; its tools are available to the local model.");
         }
-        catch (Exception exception) when (exception is UnauthorizedAccessException or InvalidOperationException or ArgumentException or IOException or NotSupportedException or System.ComponentModel.Win32Exception)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            RollBackRegistration(registeredWrappers);
+            if (session is not null) await host.StopAsync(pluginId, CancellationToken.None).ConfigureAwait(false);
+            throw;
+        }
+        catch (Exception exception)
+        {
+            RollBackRegistration(registeredWrappers);
             if (session is not null) await host.StopAsync(pluginId, CancellationToken.None).ConfigureAwait(false);
             return ToolResult.Failure("plugin_start_failed", exception.Message);
         }
     }
 
+    public async Task ReconcileExitedSessionsAsync(CancellationToken cancellationToken)
+    {
+        var sessions = host.GetRunningSessions().ToDictionary(session => session.Manifest.Id, StringComparer.OrdinalIgnoreCase);
+        foreach (var (pluginId, wrappers) in _active.ToArray())
+        {
+            if (sessions.TryGetValue(pluginId, out var session) && session.State == PluginState.Running)
+                continue;
+            _active.Remove(pluginId);
+            await StopAndRemoveAsync(pluginId, wrappers, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
     public async Task<ToolResult> StopAsync(string pluginId, CancellationToken cancellationToken)
     {
+        await ReconcileExitedSessionsAsync(CancellationToken.None).ConfigureAwait(false);
         if (!_active.Remove(pluginId, out var wrappers))
             return ToolResult.Failure("plugin_not_running", $"Plugin '{pluginId}' is not running.");
-        await host.StopAsync(pluginId, cancellationToken).ConfigureAwait(false);
+        await StopAndRemoveAsync(pluginId, wrappers, cancellationToken).ConfigureAwait(false);
+        return ToolResult.Success($"Plugin '{pluginId}' stopped.");
+    }
+
+    private async Task StopAndRemoveAsync(string pluginId, IReadOnlyList<PluginTool> wrappers, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await host.StopAsync(pluginId, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            foreach (var wrapper in wrappers)
+            {
+                executionRegistry.Unregister(wrapper.Definition.Name);
+                modelTools.Remove(wrapper);
+            }
+        }
+    }
+
+    private void RollBackRegistration(IEnumerable<PluginTool> wrappers)
+    {
         foreach (var wrapper in wrappers)
         {
             executionRegistry.Unregister(wrapper.Definition.Name);
             modelTools.Remove(wrapper);
         }
-        return ToolResult.Success($"Plugin '{pluginId}' stopped.");
     }
 }
 
@@ -98,11 +175,7 @@ public sealed class PluginInstallTool(
         {
             var path = arguments.GetProperty("manifest_path").GetString();
             if (string.IsNullOrWhiteSpace(path)) return ToolResult.Failure("invalid_manifest_path", "Manifest path is required.");
-            var attributes = File.GetAttributes(path);
-            var info = new FileInfo(path);
-            if ((attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0 || !info.Exists || info.Length > 1024 * 1024)
-                return ToolResult.Failure("invalid_manifest_file", "Manifest must be a regular file no larger than 1 MB.");
-            var manifestBytes = await File.ReadAllBytesAsync(path, cancellationToken).ConfigureAwait(false);
+            var manifestBytes = await PluginManifestFile.ReadBytesAsync(path, cancellationToken).ConfigureAwait(false);
             var expectedHash = arguments.GetProperty("manifest_sha256").GetString();
             var actualHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(manifestBytes));
             if (!string.Equals(expectedHash, actualHash, StringComparison.OrdinalIgnoreCase))

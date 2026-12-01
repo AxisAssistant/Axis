@@ -65,7 +65,7 @@ public sealed class PluginTool : ITool
         var classification = classifications.FirstOrDefault(item => string.Equals(item.Name, remoteTool.Name, StringComparison.OrdinalIgnoreCase));
         var risk = classification?.Risk ?? ToolRisk.SignificantSystemChange;
         var annotations = remoteTool.Annotations;
-        if (annotations?.DestructiveHint != false || annotations?.OpenWorldHint != false || annotations?.ReadOnlyHint != true)
+        if (annotations?.DestructiveHint == true || annotations?.OpenWorldHint == true || annotations?.ReadOnlyHint == false)
             risk = ToolRisk.SignificantSystemChange;
         return risk;
     }

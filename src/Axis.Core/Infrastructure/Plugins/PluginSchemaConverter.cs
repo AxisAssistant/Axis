@@ -9,9 +9,20 @@ internal static class PluginSchemaConverter
     public static ToolInputSchema ToGatewaySchema(JsonElement schema)
     {
         if (schema.ValueKind != JsonValueKind.Object ||
-            !schema.TryGetProperty("type", out var type) || type.GetString() != "object" ||
-            !schema.TryGetProperty("properties", out var properties) || properties.ValueKind != JsonValueKind.Object)
-            throw new ArgumentException("MCP tool input schema must be an object with a properties object.", nameof(schema));
+            !schema.TryGetProperty("type", out var type) || type.ValueKind != JsonValueKind.String || type.GetString() != "object")
+            throw new ArgumentException("MCP tool input schema must be an object schema.", nameof(schema));
+
+        JsonElement properties;
+        if (schema.TryGetProperty("properties", out properties))
+        {
+            if (properties.ValueKind != JsonValueKind.Object)
+                throw new ArgumentException("MCP schema 'properties' must be an object.", nameof(schema));
+        }
+        else
+        {
+            using var emptySchema = JsonDocument.Parse("{}");
+            properties = emptySchema.RootElement.Clone();
+        }
 
         var converted = new Dictionary<string, ToolValueType>(StringComparer.Ordinal);
         foreach (var property in properties.EnumerateObject())

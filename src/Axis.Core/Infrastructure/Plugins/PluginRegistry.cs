@@ -53,6 +53,8 @@ internal static class PluginManifestValidator
         ArgumentException.ThrowIfNullOrWhiteSpace(manifest.Version);
         ArgumentNullException.ThrowIfNull(manifest.Launch);
         ArgumentException.ThrowIfNullOrWhiteSpace(manifest.Launch.Command);
+        if (manifest.Launch.Arguments is null || manifest.Launch.Arguments.Any(argument => argument is null))
+            throw new ArgumentException("Plugin launch arguments must be a non-null list of non-null strings.", nameof(manifest));
         if (manifest.Launch.Transport != PluginTransportKind.Stdio)
             throw new NotSupportedException("Only stdio plugin transport is currently supported.");
         if (manifest.RequiredPermissions is null || manifest.RequiredPermissions.Any(p => p is null || string.IsNullOrWhiteSpace(p.Scope)))

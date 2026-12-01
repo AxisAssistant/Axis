@@ -126,7 +126,7 @@ public sealed class ReadTextFileTool : ITool
         return candidate.StartsWith(prefix, PathComparison);
     }
 
-    private static bool TryOpenRegularFile(string path, out FileStream? stream, out ToolResult? error)
+    internal static bool TryOpenRegularFile(string path, out FileStream? stream, out ToolResult? error)
     {
         stream = null;
         error = null;

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text;
+using System.IO.Pipelines;
 using System.Xml.Linq;
 using Axis.Core.Application;
 using Axis.Core.Contracts;
@@ -77,8 +78,12 @@ var tests = new (string Name, Func<Task> Run)[]
     ("plugin installation asks through the gateway for new permissions", PluginInstallRequiresGatewayApprovalForNewPermissions),
     ("plugin start and stop update gateway registry and model tools", PluginStartStopUpdatesToolSet),
     ("plugin manifest JSON example can be loaded", PluginManifestJsonLoads),
+    ("plugin manifest files reject FIFOs and enforce a size limit", PluginManifestFilesAreBoundedRegularFiles),
     ("plugin tool calls pass through gateway and reject out-of-scope targets", PluginToolEnforcesRuntimePermissions),
     ("orchestrator exposes active plugin tools to the model", OrchestratorExposesPluginTools),
+    ("plugin host negotiates MCP stdio and surfaces errors with bounded results", PluginHostRunsMcpProcess),
+    ("plugin startup failures are returned and crashed plugins can be restarted", PluginRuntimeRecoversFailedStartsAndSessions),
+    ("plugin annotations only raise explicitly unsafe classifications", PluginAnnotationsOnlyRaiseRisk),
     ("plugin host refuses to start when an OS sandbox is unavailable and unknown tools require confirmation", PluginHostFailsClosedAndUnknownToolsRequireApproval),
     ("permission gateway and policy are isolated in Axis.Security", PermissionSystemIsIsolatedInSecurityAssembly),
     ("null platform adapter reports capabilities as not implemented", NullPlatformAdapterReportsNotImplemented)
@@ -1251,14 +1256,49 @@ static async Task PluginRegistryTracksManifests()
     True(!await registry.UnregisterAsync(manifest.Id, default));
 }
 
-static Task PluginManifestJsonLoads()
+static async Task PluginManifestJsonLoads()
 {
     const string json = """{"Id":"example.echo","Name":"Echo plugin","Version":"1.0.0","Description":"Returns a message.","Launch":{"Command":"example-plugin","Arguments":[],"Transport":"Stdio"},"RequiredPermissions":[{"Scope":"echo","Risk":"ReadOnly"}],"ToolClassifications":[{"Name":"echo","Risk":"ReadOnly"}],"Protocol":"mcp"}""";
     var manifest = PluginManifestJson.Deserialize(json);
     True(manifest is not null);
     Equal("echo", manifest!.ToolClassifications!.Single().Name);
     Equal(ToolRisk.ReadOnly, manifest.ToolClassifications!.Single().Risk);
-    return Task.CompletedTask;
+
+    using var argumentlessSchema = JsonDocument.Parse("{\"type\":\"object\"}");
+    var emptyArguments = PluginSchemaConverter.ToGatewaySchema(argumentlessSchema.RootElement);
+    Equal(0, emptyArguments.Properties.Count);
+
+    const string missingArguments = """{"Id":"example.bad","Name":"Bad plugin","Version":"1.0.0","Description":"Missing arguments.","Launch":{"Command":"example-plugin"},"RequiredPermissions":[]}""";
+    var invalid = PluginManifestJson.Deserialize(missingArguments);
+    await ThrowsAsync<ArgumentException>(() => new PluginRegistry().RegisterAsync(invalid, default));
+}
+
+static async Task PluginManifestFilesAreBoundedRegularFiles()
+{
+    var root = NewDirectory();
+    try
+    {
+        var largePath = Path.Combine(root, "large-manifest.json");
+        await File.WriteAllBytesAsync(largePath, new byte[1024 * 1024 + 1]);
+        await ThrowsAsync<IOException>(() => PluginManifestFile.ReadBytesAsync(largePath, default));
+
+        if (!OperatingSystem.IsWindows())
+        {
+            var fifoPath = Path.Combine(root, "manifest.pipe");
+            using var mkfifo = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "mkfifo",
+                ArgumentList = { fifoPath },
+                UseShellExecute = false,
+                CreateNoWindow = true
+            })!;
+            await mkfifo.WaitForExitAsync();
+            Equal(0, mkfifo.ExitCode);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            await ThrowsAsync<IOException>(() => PluginManifestFile.ReadBytesAsync(fifoPath, timeout.Token));
+        }
+    }
+    finally { if (Directory.Exists(root)) Directory.Delete(root, recursive: true); }
 }
 
 static async Task PluginCatalogPersistsInstallation()
@@ -1354,11 +1394,25 @@ static async Task PluginStartStopUpdatesToolSet()
         Equal(1, modelTools.Count);
         True(toolRegistry.TryGet("sample", out _));
 
+        var failedSession = host.GetSession(manifest.Id);
+        failedSession.MarkFaulted();
+        await runtime.ReconcileExitedSessionsAsync(default);
+        Equal(0, modelTools.Count);
+        True(!toolRegistry.TryGet("sample", out _));
+        Equal(1, host.StopCount);
+
+        var restarted = await Gateway(start, new FakeApproval(true)).ExecuteAsync(
+            new(start.Definition.Name, Arguments("{\"plugin_id\":\"axis.plugin.sample\"}")), default);
+        True(restarted.Succeeded);
+        Equal(2, host.StartCount);
+        Equal(1, modelTools.Count);
+        True(toolRegistry.TryGet("sample", out _));
+
         var stop = new PluginStopTool(runtime);
         var stopResult = await Gateway(stop, new FakeApproval(false)).ExecuteAsync(
             new(stop.Definition.Name, Arguments("{\"plugin_id\":\"axis.plugin.sample\"}")), default);
         True(stopResult.Succeeded);
-        Equal(1, host.StopCount);
+        Equal(2, host.StopCount);
         Equal(0, modelTools.Count);
         True(!toolRegistry.TryGet("sample", out _));
     }
@@ -1390,6 +1444,79 @@ static async Task PluginToolEnforcesRuntimePermissions()
     Equal(1, targetSession.InvocationCount);
 }
 
+static async Task PluginHostRunsMcpProcess()
+{
+    var manifest = SamplePluginManifest(Array.Empty<PluginPermission>()) with
+    {
+        ToolClassifications = [new PluginToolClassification("echo", ToolRisk.ReadOnly)]
+    };
+    var launcher = new FakeMcpPluginProcessLauncher();
+    await using var host = new PluginHost(launcher);
+    var session = await host.StartAsync(manifest, [], default);
+    Equal(PluginState.Running, session.State);
+    Equal(3, session.Tools.Count);
+
+    var echo = session.GetDiscoveredTools().Single(tool => tool.Definition.Name == "echo");
+    var echoApproval = new FakeApproval(false);
+    var echoGateway = new ExecutionGateway(new ToolRegistry([echo]), new DefaultPermissionPolicy(), echoApproval);
+    var success = await echoGateway.ExecuteAsync(new("echo", Arguments("{\"text\":\"hello\"}")), default);
+    True(success.Succeeded);
+    Equal(0, echoApproval.RequestCount);
+
+    var pluginTools = session.GetDiscoveredTools();
+    var errorApproval = new FakeApproval(true);
+    var errorGateway = new ExecutionGateway(new ToolRegistry(pluginTools), new DefaultPermissionPolicy(), errorApproval);
+    var failed = await errorGateway.ExecuteAsync(new("error", Arguments("{}")), default);
+    True(!failed.Succeeded);
+    Equal("plugin_tool_failed", failed.ErrorCode);
+    var oversized = await errorGateway.ExecuteAsync(new("large", Arguments("{}")), default);
+    True(!oversized.Succeeded);
+    Equal("plugin_result_too_large", oversized.ErrorCode);
+
+    await host.StopAsync(manifest.Id, default);
+}
+
+static async Task PluginRuntimeRecoversFailedStartsAndSessions()
+{
+    var manifest = SamplePluginManifest([new PluginPermission("sample", ToolRisk.ReadOnly)]);
+    var registry = new PluginRegistry();
+    await registry.RegisterAsync(manifest, default);
+    var host = new FakePluginHost { StartFailure = new OperationCanceledException("MCP handshake timed out.") };
+    var runtime = new PluginRuntimeManager(host, registry, new FakePluginGrantStore(), new ToolRegistry([]), new List<ITool>());
+    var failedStart = await runtime.StartAsync(manifest.Id, default);
+    True(!failedStart.Succeeded);
+    Equal("plugin_start_failed", failedStart.ErrorCode);
+
+    using var externalCancellation = new CancellationTokenSource();
+    externalCancellation.Cancel();
+    host.StartFailure = new OperationCanceledException(externalCancellation.Token);
+    await ThrowsAsync<OperationCanceledException>(() => runtime.StartAsync(manifest.Id, externalCancellation.Token));
+}
+
+static Task PluginAnnotationsOnlyRaiseRisk()
+{
+    var manifest = SamplePluginManifest(Array.Empty<PluginPermission>()) with
+    {
+        ToolClassifications = [new PluginToolClassification("sample", ToolRisk.ReadOnly)]
+    };
+    var session = new FakePluginSession(manifest);
+    using var schema = JsonDocument.Parse("{\"type\":\"object\"}");
+    var withoutHints = new ModelContextProtocol.Protocol.Tool
+    {
+        Name = "sample",
+        InputSchema = schema.RootElement.Clone()
+    };
+    Equal(ToolRisk.ReadOnly, new PluginTool(session, withoutHints).Definition.Risk);
+    var withDestructiveHint = new ModelContextProtocol.Protocol.Tool
+    {
+        Name = "sample",
+        InputSchema = schema.RootElement.Clone(),
+        Annotations = new ModelContextProtocol.Protocol.ToolAnnotations { DestructiveHint = true }
+    };
+    Equal(ToolRisk.SignificantSystemChange, new PluginTool(session, withDestructiveHint).Definition.Risk);
+    return Task.CompletedTask;
+}
+
 static async Task PluginHostFailsClosedAndUnknownToolsRequireApproval()
 {
     var manifest = SamplePluginManifest([new PluginPermission("sample", ToolRisk.ReadOnly)]);
@@ -1398,26 +1525,16 @@ static async Task PluginHostFailsClosedAndUnknownToolsRequireApproval()
     await ThrowsAsync<PlatformNotSupportedException>(() => host.StartAsync(manifest, [new PluginPermissionGrant("sample", ToolRisk.ReadOnly)], default));
     Equal(0, launcher.StartCount);
 
-    var session = new FakePluginSession(manifest);
+    var unknownManifest = SamplePluginManifest(Array.Empty<PluginPermission>()) with { ToolClassifications = null };
+    var session = new FakePluginSession(unknownManifest);
     using var schema = JsonDocument.Parse("{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"],\"additionalProperties\":false}");
     var unclassified = new ModelContextProtocol.Protocol.Tool { Name = "sample", Description = "dynamic tool", InputSchema = schema.RootElement.Clone() };
     var tool = new PluginTool(session, unclassified);
+    Equal(ToolRisk.SignificantSystemChange, tool.Definition.Risk);
     var denied = await new ExecutionGateway(new ToolRegistry([tool]), new DefaultPermissionPolicy(), new FakeApproval(false))
         .ExecuteAsync(new("sample", Arguments("{\"text\":\"hello\"}")), default);
     Equal("approval_denied", denied.ErrorCode);
     Equal(0, session.InvocationCount);
-
-    // MCP tool names and schemas are discovered from the running server. A
-    // manifest with no duplicated tool entries still exposes unknown tools only
-    // through the gateway, where the conservative risk requires approval.
-    var dynamicManifest = SamplePluginManifest(Array.Empty<PluginPermission>()) with { ToolClassifications = null };
-    var dynamicSession = new FakePluginSession(dynamicManifest);
-    var dynamicTool = new PluginTool(dynamicSession, unclassified);
-    Equal(ToolRisk.SignificantSystemChange, dynamicTool.Definition.Risk);
-    var dynamicDenied = await new ExecutionGateway(new ToolRegistry([dynamicTool]), new DefaultPermissionPolicy(), new FakeApproval(false))
-        .ExecuteAsync(new("sample", Arguments("{\"text\":\"hello\"}")), default);
-    Equal("approval_denied", dynamicDenied.ErrorCode);
-    Equal(0, dynamicSession.InvocationCount);
 
     using var complexDocument = JsonDocument.Parse("{\"type\":\"object\",\"properties\":{\"nested\":{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\"}}}}}");
     Throws<ArgumentException>(() => PluginSchemaConverter.ToGatewaySchema(complexDocument.RootElement));
@@ -1434,7 +1551,7 @@ static async Task WindowsPluginProcessIsSandboxed()
         "AppContainer test",
         "1.0",
         "Verifies a child process starts under an AppContainer token.",
-        new PluginProcessLaunchSpec("cmd.exe", ["/d", "/c", "more"]),
+        new PluginProcessLaunchSpec("cmd", ["/d", "/c", "more"]),
         Array.Empty<PluginPermission>());
     await using var process = await launcher.StartAsync(manifest, default);
     True(process.IsSandboxed);
@@ -1447,6 +1564,15 @@ static async Task WindowsPluginProcessIsSandboxed()
     await process.WaitForExitAsync(CancellationToken.None);
     True(process.HasExited);
     True(Encoding.UTF8.GetString(output.ToArray()).Contains("axis-sandbox-stdio", StringComparison.Ordinal));
+
+    var builder = typeof(Axis.Platform.Windows.WindowsPluginProcessLauncher).GetMethod(
+        "BuildBatchCommandLine", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+    const string commandProcessor = @"C:\Windows\System32\cmd.exe";
+    const string batchFile = @"C:\tools with spaces\server.cmd";
+    var commandLine = (string)builder.Invoke(null, [commandProcessor, batchFile, new[] { "--stdio", "two words" }])!;
+    var expected = commandProcessor + " /d /s /c \"\"" + batchFile + "\" --stdio \"two words\"\"";
+    Equal(expected, commandLine);
+    True(!commandLine.Contains("\\\"", StringComparison.Ordinal));
 }
 #endif
 
@@ -1649,10 +1775,120 @@ sealed class FakeUnavailablePluginProcessLauncher : IPluginProcessLauncher
     }
 }
 
+sealed class FakeMcpPluginProcessLauncher : IPluginProcessLauncher
+{
+    public string CapabilityName => "fake_mcp_plugin_sandbox";
+    public PlatformCapabilityAvailability GetAvailability() => PlatformCapabilityAvailability.Available();
+    public Task<IPluginProcess> StartAsync(PluginManifest manifest, CancellationToken cancellationToken) =>
+        Task.FromResult<IPluginProcess>(new FakeMcpPluginProcess());
+}
+
+sealed class FakeMcpPluginProcess : IPluginProcess
+{
+    private readonly Pipe _clientToServer = new();
+    private readonly Pipe _serverToClient = new();
+    private readonly CancellationTokenSource _shutdown = new();
+    private readonly Task _serverTask;
+
+    public FakeMcpPluginProcess()
+    {
+        StandardInput = _clientToServer.Writer.AsStream(leaveOpen: true);
+        StandardOutput = _serverToClient.Reader.AsStream(leaveOpen: true);
+        _serverTask = RunServerAsync();
+    }
+
+    public Stream StandardInput { get; }
+    public Stream StandardOutput { get; }
+    public Stream StandardError => Stream.Null;
+    public bool IsSandboxed => true;
+    public bool HasExited => _serverTask.IsCompleted;
+    public void Kill() => _shutdown.Cancel();
+    public Task WaitForExitAsync(CancellationToken cancellationToken) => _serverTask.WaitAsync(cancellationToken);
+
+    public async ValueTask DisposeAsync()
+    {
+        _shutdown.Cancel();
+        try { await _clientToServer.Writer.CompleteAsync(); } catch (InvalidOperationException) { }
+        try { await _serverToClient.Writer.CompleteAsync(); } catch (InvalidOperationException) { }
+        try { await _serverTask.ConfigureAwait(false); } catch (OperationCanceledException) { }
+        await _clientToServer.Reader.CompleteAsync();
+        await _serverToClient.Reader.CompleteAsync();
+        StandardInput.Dispose();
+        StandardOutput.Dispose();
+        _shutdown.Dispose();
+    }
+
+    private async Task RunServerAsync()
+    {
+        var input = _clientToServer.Reader.AsStream(leaveOpen: true);
+        var output = _serverToClient.Writer.AsStream(leaveOpen: true);
+        using var reader = new StreamReader(input, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, leaveOpen: true);
+        await using var writer = new StreamWriter(output, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
+        try
+        {
+            while (await reader.ReadLineAsync(_shutdown.Token).ConfigureAwait(false) is { } line)
+            {
+                using var request = JsonDocument.Parse(line);
+                var root = request.RootElement;
+                if (!root.TryGetProperty("id", out var requestId)) continue;
+                var id = requestId.Clone();
+                var method = root.GetProperty("method").GetString();
+                if (method == "server/discover")
+                {
+                    await writer.WriteLineAsync(JsonSerializer.Serialize(new
+                    {
+                        jsonrpc = "2.0",
+                        id,
+                        error = new { code = -32601, message = "Method not found" }
+                    })).ConfigureAwait(false);
+                    continue;
+                }
+                object result = method switch
+                {
+                    "initialize" => new
+                    {
+                        protocolVersion = "2025-03-26",
+                        capabilities = new { tools = new { listChanged = false } },
+                        serverInfo = new { name = "fake-plugin", version = "1.0" }
+                    },
+                    "tools/list" => new
+                    {
+                        tools = new object[]
+                        {
+                            new { name = "echo", description = "Echo text", inputSchema = new { type = "object", properties = new { text = new { type = "string" } }, required = new[] { "text" } } },
+                            new { name = "error", description = "Return an MCP error", inputSchema = new { type = "object" } },
+                            new { name = "large", description = "Return an oversized result", inputSchema = new { type = "object" } }
+                        }
+                    },
+                    "tools/call" => CreateToolResult(root),
+                    _ => new { }
+                };
+                await writer.WriteLineAsync(JsonSerializer.Serialize(new { jsonrpc = "2.0", id, result })).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (_shutdown.IsCancellationRequested) { }
+        catch (IOException) when (_shutdown.IsCancellationRequested) { }
+    }
+
+    private static object CreateToolResult(JsonElement request)
+    {
+        var name = request.GetProperty("params").GetProperty("name").GetString();
+        var text = name switch
+        {
+            "echo" => request.GetProperty("params").GetProperty("arguments").GetProperty("text").GetString() ?? "",
+            "error" => "plugin reported failure",
+            "large" => new string('x', 256 * 1024),
+            _ => "unknown tool"
+        };
+        return new { content = new[] { new { type = "text", text } }, isError = name == "error" };
+    }
+}
+
 sealed class FakePluginSession(PluginManifest manifest) : IPluginSession
 {
     public PluginManifest Manifest { get; } = manifest;
     public PluginState State { get; private set; } = PluginState.Running;
+    public void MarkFaulted() => State = PluginState.Faulted;
     private static ToolDefinition SampleTool() => new("sample", "sample", new ToolInputSchema(
         new Dictionary<string, ToolValueType> { ["text"] = ToolValueType.String }, new HashSet<string> { "text" }), ToolRisk.ReadOnly);
     public IReadOnlyList<ToolDefinition> Tools => [SampleTool()];
@@ -1671,9 +1907,12 @@ sealed class FakePluginHost : IPluginHost
     private readonly Dictionary<string, FakePluginSession> _sessions = new(StringComparer.OrdinalIgnoreCase);
     public int StartCount { get; private set; }
     public int StopCount { get; private set; }
+    public Exception? StartFailure { get; set; }
+    public FakePluginSession GetSession(string pluginId) => _sessions[pluginId];
     public Task<IPluginSession> StartAsync(PluginManifest manifest, IReadOnlyCollection<PluginPermissionGrant> grantedPermissions, CancellationToken cancellationToken)
     {
         StartCount++;
+        if (StartFailure is not null) return Task.FromException<IPluginSession>(StartFailure);
         var session = new FakePluginSession(manifest);
         _sessions.Add(manifest.Id, session);
         return Task.FromResult<IPluginSession>(session);
@@ -1684,6 +1923,12 @@ sealed class FakePluginHost : IPluginHost
         if (_sessions.Remove(pluginId, out var session)) await session.DisposeAsync();
     }
     public IReadOnlyList<IPluginSession> GetRunningSessions() => _sessions.Values.Cast<IPluginSession>().ToArray();
+}
+
+sealed class FakePluginGrantStore : IPluginGrantStore
+{
+    public IReadOnlyList<PluginPermissionGrant> GetGrants(string pluginId) => Array.Empty<PluginPermissionGrant>();
+    public Task SaveInstallationAsync(PluginManifest manifest, IReadOnlyCollection<PluginPermissionGrant> grants, CancellationToken cancellationToken) => Task.CompletedTask;
 }
 
 sealed class ScriptedModel(params ModelTurn[] turns) : ILocalModel
