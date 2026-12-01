@@ -158,6 +158,7 @@ static async Task OrchestratorUsesGateway()
         onToolCall: call => observedCall = call);
     var reply = await orchestrator.RespondAsync([], "Find something", default);
     Equal("Done.", reply.Content);
+    True(!reply.StoppedByToolFailure);
     Equal(1, tool.InvocationCount);
     Equal(2, model.RequestCount);
     Equal(tool.Definition.Name, observedCall?.Name);
@@ -173,6 +174,7 @@ static async Task TerminalToolFailureStopsTurn()
     var reply = await new AssistantOrchestrator(model, [tool], Gateway(tool, new FakeApproval(true)))
         .RespondAsync([], "Search the web", default);
     Equal("sample failed: Ollama returned HTTP 402.", reply.Content);
+    True(reply.StoppedByToolFailure);
     Equal(1, model.RequestCount);
 }
 
@@ -890,6 +892,31 @@ static async Task NewsArticleReaderFollowsSameSiteRedirects()
         Equal(4, connections);
     }
 
+    // A malformed redirect Location is returned as article_unavailable instead of crashing with UriFormatException.
+    allowlist.Add("http://malformed.example.test/a");
+    using (var client = ReadNewsArticleTool.CreateSafeHttpClientCore((_, _, _) =>
+               ValueTask.FromResult<Stream>(new ScriptedDuplexStream(Wire("302 Found\r\nLocation: ///story/123")))))
+    {
+        var tool = new ReadNewsArticleTool(client, allowlist, (_, _) => Task.FromResult(new[] { publicAddress }));
+        var result = await tool.InvokeAsync(Arguments("{\"url\":\"http://malformed.example.test/a\"}"), default);
+        True(!result.Succeeded);
+        Equal("article_unavailable", result.ErrorCode);
+        True(result.Content.Contains("invalid redirect", StringComparison.OrdinalIgnoreCase));
+    }
+
+    // A redirect with no Location header explains the missing target instead of claiming a cross-site redirect.
+    allowlist.Add("http://noloc.example.test/a");
+    using (var client = ReadNewsArticleTool.CreateSafeHttpClientCore((_, _, _) =>
+               ValueTask.FromResult<Stream>(new ScriptedDuplexStream(Wire("302 Found")))))
+    {
+        var tool = new ReadNewsArticleTool(client, allowlist, (_, _) => Task.FromResult(new[] { publicAddress }));
+        var result = await tool.InvokeAsync(Arguments("{\"url\":\"http://noloc.example.test/a\"}"), default);
+        True(!result.Succeeded);
+        Equal("article_unavailable", result.ErrorCode);
+        True(!result.Content.Contains("different site", StringComparison.OrdinalIgnoreCase));
+        True(result.Content.Contains("without a target location", StringComparison.OrdinalIgnoreCase));
+    }
+
     // A URL that news_search did not return is refused with its own error code.
     var unknown = await new ReadNewsArticleTool(new HttpClient(), new NewsArticleUrlAllowlist())
         .InvokeAsync(Arguments("{\"url\":\"https://example.com/not-returned\"}"), default);
@@ -901,6 +928,31 @@ static async Task NewsTextPrefersArticleContent()
     Equal("Body text", NewsTextPolicy.HtmlToText("<div>Home Sports Weather Login</div><article><h1>Body</h1> text</article><div>Related</div>"));
     Equal("Main body", NewsTextPolicy.HtmlToText("<div>Menu</div><main>Main body</main><aside>Ads</aside>"));
     Equal("Whole page", NewsTextPolicy.HtmlToText("<div>Whole page</div><article> </article>"));
+
+    // Nested <article> elements (such as embedded comments) must not cut off the remainder of the outer article.
+    var nested = NewsTextPolicy.HtmlToText(
+        "<div>Menu</div><article><p>Opening paragraph.</p><section><article>Reader comment</article></section><p>Closing details.</p></article>");
+    True(nested.Contains("Opening paragraph.", StringComparison.Ordinal));
+    True(nested.Contains("Closing details.", StringComparison.Ordinal));
+
+    // When the article body lives in <main> and related cards use <article>, <main> wins over the cards.
+    var mainWithCards = NewsTextPolicy.HtmlToText(
+        "<div>Nav</div><main><div class=\"story\">Full main story body with important facts.</div></main><section><article>Related 1</article><article>Related 2</article></section>");
+    Equal("Full main story body with important facts.", mainWithCards);
+
+    // When the real body is in plain <div>s and only short related cards use <article>, fall back to the full page.
+    var longDivBody = "Main article body in a plain div: " + new string('a', 300);
+    var divWithSmallCards = NewsTextPolicy.HtmlToText(
+        $"<div class=\"body\">{longDivBody}</div><section><article>Related card 1</article><article>Related card 2</article></section>");
+    True(divWithSmallCards.Contains(longDivBody, StringComparison.Ordinal));
+
+    // When multiple sibling <article> elements exist without <main>, pick the longest candidate.
+    var siblingArticles = NewsTextPolicy.HtmlToText(
+        "<article>Teaser 1</article><article>This is the primary news article with full details.</article><article>Teaser 2</article>");
+    Equal("This is the primary news article with full details.", siblingArticles);
+
+    // Custom elements whose tag name merely starts with "article" are not treated as <article>.
+    Equal("Card text and real body", NewsTextPolicy.HtmlToText("<article-card>Card text</article-card><div>and real body</div>"));
 
     var allowlist = new NewsArticleUrlAllowlist();
     allowlist.Add("https://example.com/upper");
@@ -959,15 +1011,30 @@ static Task NewsTurnAnswerKeepsDisplayAndHistoryTogether()
     True(!unasked.Display.Contains("hello", StringComparison.Ordinal));
     True(unasked.Display.Contains("https://example.com/bears", StringComparison.Ordinal));
 
+    // Non-news questions keep the model's answer alongside the grounded search results even when an article was read.
+    var nonNews = NewsTurnAnswer.Compose("日銀は今週、金利をどうした？", searched, "日銀は政策金利を据え置きました。", "日銀は政策金利を据え置きました。", now)!;
+    True(nonNews.Display.StartsWith("日銀は政策金利を据え置きました。", StringComparison.Ordinal));
+    True(nonNews.Display.Contains("https://example.com/bears", StringComparison.Ordinal));
+    True(nonNews.History.StartsWith("日銀は政策金利を据え置きました。", StringComparison.Ordinal));
+
     // A follow-up read with no search in the turn leaves the model answer in place.
     Equal<TurnAnswer?>(null, NewsTurnAnswer.Compose("その記事を要約して", searched.Skip(2).ToArray(), "Summary", "Summary", now));
     Equal<TurnAnswer?>(null, NewsTurnAnswer.Compose("Hello there", [], "Hi", "Hi", now));
 
     True(NewsTurnAnswer.IsArticleRequest("Read the first article"));
+    True(NewsTurnAnswer.IsArticleRequest("Check the top article"));
+    True(NewsTurnAnswer.IsArticleRequest("Tell me more"));
+    True(NewsTurnAnswer.IsArticleRequest("What does the article say?"));
     True(NewsTurnAnswer.IsArticleRequest("その記事を要約して"));
+    True(NewsTurnAnswer.IsArticleRequest("2つ目の記事"));
+    True(NewsTurnAnswer.IsArticleRequest("3番目のニュースを教えて"));
+    True(NewsTurnAnswer.IsArticleRequest("今日のニュースをまとめて"));
+    True(NewsTurnAnswer.IsArticleRequest("熊のニュースを説明して"));
     True(!NewsTurnAnswer.IsArticleRequest("What's the top story today?"));
     True(!NewsTurnAnswer.IsArticleRequest("Is the bread ready?"));
     True(!NewsTurnAnswer.IsArticleRequest("今日のニュースは？"));
+    True(!NewsTurnAnswer.IsArticleRequest("今週のニュースを3つ教えて"));
+    True(!NewsTurnAnswer.IsArticleRequest("日銀は今週、金利をどうした？"));
     return Task.CompletedTask;
 }
 
@@ -983,11 +1050,62 @@ static Task NewsTurnAnswerReportsFailuresOnce()
         NewsToolResult("2", "read_news_article", false, failure, "article_unavailable"),
         new("assistant", $"read_news_article failed: {failure}")
     };
-    var answer = NewsTurnAnswer.Compose("Summarize the top bear news article", readFailed, $"read_news_article failed: {failure}", $"read_news_article failed: {failure}", now)!;
+    var answer = NewsTurnAnswer.Compose("Summarize the top bear news article", readFailed, $"read_news_article failed: {failure}", $"read_news_article failed: {failure}", now, stoppedByToolFailure: true)!;
     Equal(answer.Display, answer.History);
     Equal(1, answer.Display.Split(failure).Length - 1);
     True(answer.Display.StartsWith("I couldn't read the requested article:", StringComparison.Ordinal));
     True(answer.Display.Contains("https://example.com/bears", StringComparison.Ordinal));
+
+    // When a read failure did NOT stop the turn (e.g. gateway denied approval or rejected arguments),
+    // the model's answer from snippets is kept and the read-failure notice is attached.
+    var nonStoppingFailure = new List<ConversationMessage>
+    {
+        NewsToolCall("1", "news_search", "{\"query\":\"bears\"}"),
+        NewsToolResult("1", "news_search", true, NewsResultsJson("https://example.com/bears")),
+        NewsToolCall("2", "read_news_article", "{}"),
+        NewsToolResult("2", "read_news_article", false, "Missing required argument 'url'.", "invalid_arguments"),
+        new("assistant", "From the snippet, bear sightings rose.")
+    };
+    var keptModel = NewsTurnAnswer.Compose(
+        "Summarize the top bear news article",
+        nonStoppingFailure,
+        "From the snippet, bear sightings rose.\n[cut off]",
+        "From the snippet, bear sightings rose.",
+        now,
+        stoppedByToolFailure: false)!;
+    True(keptModel.Display.StartsWith("From the snippet, bear sightings rose.", StringComparison.Ordinal));
+    True(keptModel.Display.Contains("I couldn't read the requested article: Missing required argument 'url'.", StringComparison.Ordinal));
+    True(keptModel.Display.Contains("https://example.com/bears", StringComparison.Ordinal));
+    True(keptModel.History.StartsWith("From the snippet, bear sightings rose.", StringComparison.Ordinal));
+    True(!keptModel.History.Contains("[cut off]", StringComparison.Ordinal));
+
+    // Unsolicited read failures on plain news-headline questions are hidden; only the grounded headlines are shown.
+    var unsolicitedNewsFailure = NewsTurnAnswer.Compose("今日の熊のニュースは？", readFailed, $"read_news_article failed: {failure}", $"read_news_article failed: {failure}", now, stoppedByToolFailure: true)!;
+    Equal(unsolicitedNewsFailure.Display, unsolicitedNewsFailure.History);
+    True(!unsolicitedNewsFailure.Display.Contains("couldn't read", StringComparison.OrdinalIgnoreCase));
+    True(unsolicitedNewsFailure.Display.Contains("https://example.com/bears", StringComparison.Ordinal));
+
+    // Unsolicited non-stopping read failure on a non-news question leaves the model's answer untouched.
+    Equal<TurnAnswer?>(null, NewsTurnAnswer.Compose(
+        "日銀は今週、金利をどうした？",
+        nonStoppingFailure,
+        "日銀は金利を据え置きました。",
+        "日銀は金利を据え置きました。",
+        now,
+        stoppedByToolFailure: false));
+
+    // Unsolicited stopping read failure on a non-news question preserves the search results alongside a neutral notice.
+    var unsolicitedStoppingNonNews = NewsTurnAnswer.Compose(
+        "日銀は今週、金利をどうした？",
+        readFailed,
+        $"read_news_article failed: {failure}",
+        $"read_news_article failed: {failure}",
+        now,
+        stoppedByToolFailure: true)!;
+    Equal(unsolicitedStoppingNonNews.Display, unsolicitedStoppingNonNews.History);
+    True(!unsolicitedStoppingNonNews.Display.Contains("requested article", StringComparison.OrdinalIgnoreCase));
+    True(unsolicitedStoppingNonNews.Display.Contains(failure, StringComparison.Ordinal));
+    True(unsolicitedStoppingNonNews.Display.Contains("https://example.com/bears", StringComparison.Ordinal));
 
     // A search failure is reported as such; the read skipped after it is not reported as an article failure.
     var searchFailed = new List<ConversationMessage>
@@ -1036,6 +1154,41 @@ static Task NewsTurnWindowCountsSuccessfulSearches()
     Equal(TimeSpan.FromHours(1.5), single.Window);
     True(!single.IsMixed);
     True(NewsTurnAnswer.FormatNewsList(repeatedIds, single, DateTimeOffset.UtcNow)!.Contains("requested 1.5 hour window", StringComparison.Ordinal));
+
+    // Repeated IDs across rounds with different windows match each result to its own round's call.
+    var now = DateTimeOffset.UtcNow;
+    var threeDaysOldJson = JsonSerializer.Serialize(new[]
+    {
+        new WebSearchResult("Weekly update", "https://example.com/weekly", "Snippet", now.AddHours(-72))
+    });
+    var repeatedDifferentWindows = new List<ConversationMessage>
+    {
+        NewsToolCall("same", "news_search", "{\"query\":\"a\",\"within_hours\":24}"),
+        NewsToolResult("same", "news_search", true, "[]"),
+        NewsToolCall("same", "news_search", "{\"query\":\"b\",\"within_hours\":168}"),
+        NewsToolResult("same", "news_search", true, threeDaysOldJson)
+    };
+    var widened = NewsTurnAnswer.GetRequestedWindow(repeatedDifferentWindows);
+    Equal(TimeSpan.FromHours(168), widened.Window);
+    True(widened.IsMixed);
+    var formatted = NewsTurnAnswer.FormatNewsList(repeatedDifferentWindows, widened, now)!;
+    True(formatted.Contains("up to 168 hours", StringComparison.Ordinal));
+    True(formatted.Contains("https://example.com/weekly", StringComparison.Ordinal));
+
+    // Repeated IDs within the same assistant message also resolve in call order (failed 24h ignored, succeeded 168h kept).
+    var repeatedInSameRound = new List<ConversationMessage>
+    {
+        new("assistant", string.Empty, ToolCalls:
+        [
+            new ModelToolCall("dup", "news_search", Arguments("{\"query\":\"a\",\"within_hours\":24}")),
+            new ModelToolCall("dup", "news_search", Arguments("{\"query\":\"b\",\"within_hours\":168}"))
+        ]),
+        NewsToolResult("dup", "news_search", false, "failed", "search_provider_error"),
+        NewsToolResult("dup", "news_search", true, threeDaysOldJson)
+    };
+    var sameRoundWindow = NewsTurnAnswer.GetRequestedWindow(repeatedInSameRound);
+    Equal(TimeSpan.FromHours(168), sameRoundWindow.Window);
+    True(!sameRoundWindow.IsMixed);
     return Task.CompletedTask;
 }
 

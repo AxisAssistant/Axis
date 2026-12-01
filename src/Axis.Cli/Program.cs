@@ -201,7 +201,7 @@ while (true)
         var modelAnswer = ComposeModelAnswer(reply, currentTurnMessages);
         // A truncated reply is kept in history without the cut-off notice, so the model does not imitate it.
         var newsAnswer = weatherAnswer is null
-            ? NewsTurnAnswer.Compose(text, currentTurnMessages, modelAnswer, reply.Content, DateTimeOffset.UtcNow)
+            ? NewsTurnAnswer.Compose(text, currentTurnMessages, modelAnswer, reply.Content, DateTimeOffset.UtcNow, reply.StoppedByToolFailure)
             : null;
         var finalAnswer = weatherAnswer ?? newsAnswer?.Display ?? modelAnswer;
         var historyAnswer = weatherAnswer ?? newsAnswer?.History ?? reply.Content;

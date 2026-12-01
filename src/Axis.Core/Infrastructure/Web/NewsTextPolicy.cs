@@ -20,20 +20,59 @@ public static partial class NewsTextPolicy
 
     public static string HtmlToText(string html, int maxCharacters = 12_000)
     {
+        if (maxCharacters <= 0)
+            return string.Empty;
         var withoutNoise = Regex.Replace(html, @"<!--[\s\S]*?-->", " ", RegexOptions.NonBacktracking, TimeSpan.FromMilliseconds(500));
         foreach (var tag in new[] { "script", "style", "nav", "footer", "header", "aside" })
             withoutNoise = Regex.Replace(withoutNoise, $@"<{tag}\b[^>]*>[\s\S]*?</{tag}\s*>", " ", RegexOptions.IgnoreCase | RegexOptions.NonBacktracking, TimeSpan.FromMilliseconds(500));
-        // Prefer the page's own article or main content, so menus built from plain <div>s do not fill the budget.
-        foreach (var tag in new[] { "article", "main" })
-        {
-            var inner = Regex.Matches(withoutNoise, $@"<{tag}\b[^>]*>([\s\S]*?)</{tag}\s*>", RegexOptions.IgnoreCase | RegexOptions.NonBacktracking, TimeSpan.FromMilliseconds(500))
-                .Select(match => match.Groups[1].Value);
-            var text = ToPlainText(string.Join(" ", inner));
-            if (text.Length > 0)
-                return text[..Math.Min(text.Length, maxCharacters)];
-        }
         var pageText = ToPlainText(withoutNoise);
+        var referenceLength = Math.Min(pageText.Length, maxCharacters);
+        // Prefer <main> before <article> so pages whose body sits in <main> with related <article> cards keep the body.
+        // Track tag nesting, pick the longest candidate, and fall back to the full page if the extraction is tiny.
+        foreach (var tag in new[] { "main", "article" })
+        {
+            var best = string.Empty;
+            foreach (var inner in ExtractTopLevelElements(withoutNoise, tag))
+            {
+                var candidate = ToPlainText(inner);
+                if (candidate.Length > best.Length)
+                    best = candidate;
+            }
+            if (best.Length > 0 && best.Length * 5 >= referenceLength)
+                return best[..Math.Min(best.Length, maxCharacters)];
+        }
         return pageText[..Math.Min(pageText.Length, maxCharacters)];
+    }
+
+    private static List<string> ExtractTopLevelElements(string html, string tag)
+    {
+        var results = new List<string>();
+        var depth = 0;
+        var contentStart = -1;
+        var matches = Regex.Matches(html, $@"<(/?){tag}(?:\s[^>]*)?>",
+            RegexOptions.IgnoreCase | RegexOptions.NonBacktracking, TimeSpan.FromMilliseconds(500));
+        foreach (Match match in matches)
+        {
+            var isClosing = match.Groups[1].Length > 0;
+            if (!isClosing)
+            {
+                if (match.Value.EndsWith("/>", StringComparison.Ordinal))
+                    continue;
+                if (depth == 0)
+                    contentStart = match.Index + match.Length;
+                depth++;
+            }
+            else if (depth > 0)
+            {
+                depth--;
+                if (depth == 0 && contentStart >= 0)
+                {
+                    results.Add(html[contentStart..match.Index]);
+                    contentStart = -1;
+                }
+            }
+        }
+        return results;
     }
 
     private static string ToPlainText(string html)

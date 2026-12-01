@@ -107,12 +107,23 @@ public sealed class ReadNewsArticleTool(HttpClient httpClient) : ITool
                 if (!IsRedirect(response.StatusCode))
                     break;
                 var location = response.Headers.Location;
+                var hasLocationHeader = response.Headers.Contains("Location");
                 response.Dispose();
                 response = null;
                 if (redirects == MaxRedirects)
                     return ToolResult.Failure("article_unavailable", "The article server redirected too many times.", stopTurn: true);
-                var next = location is null ? null : location.IsAbsoluteUri ? location : new Uri(current, location);
-                if (next is null || !IsSameSiteRedirect(current, next))
+                if (location is null)
+                    return ToolResult.Failure("article_unavailable",
+                        hasLocationHeader
+                            ? "The article server returned an invalid redirect location."
+                            : "The article server returned a redirect without a target location.",
+                        stopTurn: true);
+                Uri? next;
+                if (location.IsAbsoluteUri)
+                    next = location;
+                else if (!Uri.TryCreate(current, location, out next))
+                    return ToolResult.Failure("article_unavailable", "The article server returned an invalid redirect location.", stopTurn: true);
+                if (!IsSameSiteRedirect(current, next))
                     return ToolResult.Failure("article_unavailable", "The article server redirected to a different site.", stopTurn: true);
                 current = string.IsNullOrEmpty(next.Fragment) ? next : new UriBuilder(next) { Fragment = string.Empty }.Uri;
             }
@@ -158,6 +169,10 @@ public sealed class ReadNewsArticleTool(HttpClient httpClient) : ITool
         catch (IOException)
         {
             return ToolResult.Failure("article_unavailable", "The article response could not be read.", stopTurn: true);
+        }
+        catch (UriFormatException)
+        {
+            return ToolResult.Failure("article_unavailable", "The article server returned an invalid redirect location.", stopTurn: true);
         }
         catch (ArgumentException)
         {

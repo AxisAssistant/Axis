@@ -28,7 +28,11 @@ public static partial class NewsTurnAnswer
 
     private static readonly string[] JapaneseArticleRequests =
     [
-        "読んで", "読み上げ", "要約", "詳しく", "詳細", "本文", "記事の内容", "この記事", "その記事", "あの記事", "最初の記事", "1つ目の記事"
+        "読んで", "読む", "読み上げ", "要約", "まとめて", "まとめを", "概要", "要点", "あらすじ",
+        "詳しく", "詳細", "もっと教えて", "掘り下げ", "深掘り", "説明", "解説",
+        "本文", "全文", "中身", "記事の内容", "内容を教えて", "何が書いて", "何て書いて", "書いてある", "書かれて",
+        "この記事", "その記事", "あの記事", "上の記事", "下の記事", "最初の記事", "最後の記事", "次の記事", "前の記事",
+        "トップの記事", "一番上の記事", "先頭の記事", "記事を開いて", "記事を見て"
     ];
 
     public static bool IsNewsQuestion(string text) =>
@@ -41,6 +45,7 @@ public static partial class NewsTurnAnswer
     /// <summary>True when the user asked for an article to be read, summarized, or explained.</summary>
     public static bool IsArticleRequest(string text) =>
         EnglishArticleRequest().IsMatch(text) ||
+        JapaneseOrdinalRequest().IsMatch(text) ||
         JapaneseArticleRequests.Any(marker => text.Contains(marker, StringComparison.Ordinal));
 
     /// <summary>
@@ -48,16 +53,22 @@ public static partial class NewsTurnAnswer
     /// </summary>
     /// <param name="modelDisplay">The model answer as it would be shown, including any truncation notice.</param>
     /// <param name="modelHistory">The model answer as it would be kept in history, without notices.</param>
+    /// <param name="stoppedByToolFailure">
+    /// True when the orchestrator stopped the turn on a tool failure. When omitted, inferred from whether the model
+    /// history matches the orchestrator's failure message.
+    /// </param>
     public static TurnAnswer? Compose(
         string userText,
         IReadOnlyList<ConversationMessage> turnMessages,
         string modelDisplay,
         string modelHistory,
-        DateTimeOffset now)
+        DateTimeOffset now,
+        bool? stoppedByToolFailure = null)
     {
         var articleRead = turnMessages.Any(message => IsToolMessage(message, ReadArticleTool) && ToolSucceeded(message));
         var articleFailure = articleRead ? null : GetToolFailure(turnMessages, ReadArticleTool);
         var isNewsQuestion = IsNewsQuestion(userText);
+        var isArticleRequest = IsArticleRequest(userText);
         var newsList = isNewsQuestion || articleRead || articleFailure is not null
             ? FormatNewsList(turnMessages, GetRequestedWindow(turnMessages), now)
             : null;
@@ -67,18 +78,44 @@ public static partial class NewsTurnAnswer
             // Without search results there is nothing grounded to show instead, so the model answer stands.
             if (newsList is null)
                 return null;
-            // The model chose to read an article nobody asked for; keep to the grounded results.
-            if (!IsArticleRequest(userText))
+            // On a news-headline question where nobody asked for an article, keep to the grounded results.
+            if (isNewsQuestion && !isArticleRequest)
                 return new(newsList, newsList);
             return new(Join(modelDisplay, newsList), Join(modelHistory, newsList));
         }
 
         if (articleFailure is not null)
         {
-            // A failed read stops the turn, so the model answer is only the orchestrator's failure notice.
-            var notice = $"I couldn't read the requested article: {articleFailure}";
-            var answer = Join(notice, newsList);
-            return new(answer, answer);
+            var stoppedByReadFailure = (stoppedByToolFailure ?? true) &&
+                string.Equals(modelHistory, $"{ReadArticleTool} failed: {articleFailure}", StringComparison.Ordinal);
+
+            if (!isArticleRequest)
+            {
+                // The user did not ask to read an article: hide unsolicited read failures when we have a better answer.
+                if (isNewsQuestion && newsList is not null)
+                    return new(newsList, newsList);
+                if (!stoppedByReadFailure)
+                {
+                    if (!isNewsQuestion)
+                        return null;
+                }
+                else if (newsList is not null)
+                {
+                    var notice = $"I couldn't read an article from the search results: {articleFailure}";
+                    var answer = Join(notice, newsList);
+                    return new(answer, answer);
+                }
+            }
+            else
+            {
+                var notice = $"I couldn't read the requested article: {articleFailure}";
+                if (stoppedByReadFailure || string.IsNullOrWhiteSpace(modelHistory))
+                {
+                    var answer = Join(notice, newsList);
+                    return new(answer, answer);
+                }
+                return new(Join(Join(modelDisplay, notice), newsList), Join(Join(modelHistory, notice), newsList));
+            }
         }
 
         if (!isNewsQuestion)
@@ -95,18 +132,38 @@ public static partial class NewsTurnAnswer
     /// </summary>
     public static NewsWindow GetRequestedWindow(IReadOnlyList<ConversationMessage> turnMessages)
     {
-        var calls = new Dictionary<string, ModelToolCall>(StringComparer.Ordinal);
-        foreach (var call in turnMessages.Where(message => message.Role == "assistant")
-                     .SelectMany(message => message.ToolCalls ?? Array.Empty<ModelToolCall>())
-                     .Where(call => call.Name == NewsSearchTool))
-            calls.TryAdd(call.Id, call); // A server may repeat IDs; the first call with an ID wins.
+        // Match each tool result to the immediately preceding assistant tool-call round, so repeated IDs across
+        // rounds (or even within the same round) resolve to their own call's arguments.
+        var pendingCalls = new Dictionary<string, Queue<ModelToolCall>>(StringComparer.Ordinal);
+        var windows = new HashSet<TimeSpan>();
+        foreach (var message in turnMessages)
+        {
+            if (message.Role == "assistant" && message.ToolCalls is { Count: > 0 })
+            {
+                pendingCalls.Clear();
+                foreach (var call in message.ToolCalls)
+                {
+                    if (call.Name != NewsSearchTool)
+                        continue;
+                    if (!pendingCalls.TryGetValue(call.Id, out var queue))
+                        pendingCalls[call.Id] = queue = new Queue<ModelToolCall>();
+                    queue.Enqueue(call);
+                }
+                continue;
+            }
 
-        var windows = turnMessages
-            .Where(message => IsToolMessage(message, NewsSearchTool) && ToolSucceeded(message))
-            .Select(message => calls.TryGetValue(message.ToolCallId ?? string.Empty, out var call) ? WindowOf(call) : DefaultWindow)
-            .Distinct()
-            .ToArray();
-        return windows.Length == 0 ? new(DefaultWindow, false) : new(windows.Max(), windows.Length > 1);
+            if (!IsToolMessage(message, NewsSearchTool))
+                continue;
+
+            ModelToolCall? matchedCall = null;
+            if (message.ToolCallId is { } id && pendingCalls.TryGetValue(id, out var matching) && matching.Count > 0)
+                matchedCall = matching.Dequeue();
+
+            if (ToolSucceeded(message))
+                windows.Add(matchedCall is not null ? WindowOf(matchedCall) : DefaultWindow);
+        }
+
+        return windows.Count == 0 ? new(DefaultWindow, false) : new(windows.Max(), windows.Count > 1);
     }
 
     /// <summary>Formats the turn's news results, or returns null when no news search succeeded.</summary>
@@ -208,9 +265,10 @@ public static partial class NewsTurnAnswer
         }
     }
 
-    /// <summary>The first real failure of a tool in the turn; calls skipped after an earlier failure are ignored.</summary>
+    /// <summary>The last real failure of a tool in the turn; calls skipped after an earlier failure are ignored.</summary>
     private static string? GetToolFailure(IReadOnlyList<ConversationMessage> turnMessages, string toolName)
     {
+        string? lastFailure = null;
         foreach (var message in turnMessages.Where(message => IsToolMessage(message, toolName) && !ToolSucceeded(message)))
         {
             try
@@ -221,13 +279,13 @@ public static partial class NewsTurnAnswer
                     errorCode.GetString() == "turn_stopped")
                     continue;
                 if (root.TryGetProperty("content", out var content) && content.ValueKind == JsonValueKind.String)
-                    return content.GetString();
+                    lastFailure = content.GetString();
             }
             catch (JsonException)
             {
             }
         }
-        return null;
+        return lastFailure;
     }
 
     private static string Join(string first, string? second) =>
@@ -247,7 +305,16 @@ public static partial class NewsTurnAnswer
         return date.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm zzz", CultureInfo.InvariantCulture);
     }
 
-    [GeneratedRegex(@"\b(?:read|summari[sz]e|summary|tl;?dr|details?|explain|full\s+(?:story|article|text))\b|\b(?:this|that|first|second)\s+(?:article|story)\b",
+    [GeneratedRegex(
+        @"\b(?:read|summari[sz]e|summary|tl;?dr|details?|explain|explanation|elaborate|overview|recap|breakdown|break\s+down|key\s+points|gist|in[- ]depth|tell\s+me\s+more|more\s+about|expand\s+on|full\s+(?:story|article|text)|(?:entire|whole)\s+(?:story|article))\b|" +
+        @"\b(?:this|that|the|top|first|second|third|fourth|fifth|[1-9](?:st|nd|rd|th)|next|previous|last|latest|main|linked)\s+article\b|" +
+        @"\b(?:this|that|first|second|third|fourth|fifth|[1-9](?:st|nd|rd|th)|next|previous)\s+story\b|" +
+        @"\b(?:article|story)\s+#?[1-9]\d*\b|" +
+        @"\b(?:what\s+does\s+(?:it|that|this|the\s+(?:article|story|report))\s+say|what'?s\s+in\s+(?:it|that|this|the\s+(?:article|story)))\b|" +
+        @"\b(?:open|check)\s+(?:that|this|the)\s+(?:article|story|link|url)\b",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex EnglishArticleRequest();
+
+    [GeneratedRegex(@"(?:\d+|[０-９一二三四五六七八九十]+)(?:つ目|番目|件目|本目)", RegexOptions.CultureInvariant)]
+    private static partial Regex JapaneseOrdinalRequest();
 }

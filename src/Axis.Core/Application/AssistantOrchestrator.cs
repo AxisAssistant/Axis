@@ -78,7 +78,7 @@ public sealed class AssistantOrchestrator(
                     }
                     var failureMessage = $"{call.Name} failed: {result.Content}";
                     transcript.Add(new("assistant", failureMessage));
-                    return new(failureMessage, transcript);
+                    return new(failureMessage, transcript, StoppedByToolFailure: true);
                 }
             }
         }
