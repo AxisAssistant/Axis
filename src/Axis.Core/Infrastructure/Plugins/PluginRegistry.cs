@@ -57,11 +57,25 @@ internal static class PluginManifestValidator
             throw new NotSupportedException("Only stdio plugin transport is currently supported.");
         if (manifest.RequiredPermissions is null || manifest.RequiredPermissions.Any(p => p is null || string.IsNullOrWhiteSpace(p.Scope)))
             throw new ArgumentException("Plugin permissions must have non-empty scopes.", nameof(manifest));
-        if (manifest.Tools is null || manifest.Tools.Count == 0)
-            throw new ArgumentException("A plugin must declare at least one tool.", nameof(manifest));
-        if (manifest.Tools.Any(tool => tool is null || string.IsNullOrWhiteSpace(tool.Name)))
-            throw new ArgumentException("Plugin tools must have non-empty names.", nameof(manifest));
-        if (manifest.Tools.Select(tool => tool.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count() != manifest.Tools.Count)
-            throw new ArgumentException("Plugin tool names must be unique.", nameof(manifest));
+        var classifications = manifest.ToolClassifications ?? Array.Empty<PluginToolClassification>();
+        if (classifications.Any(item => item is null || string.IsNullOrWhiteSpace(item.Name)))
+            throw new ArgumentException("Plugin tool classifications must have non-empty tool names.", nameof(manifest));
+        if (classifications.Select(item => item.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count() != classifications.Count)
+            throw new ArgumentException("Plugin tool classifications must be unique.", nameof(manifest));
+        if (manifest.RequiredPermissions.Select(permission => permission.Scope).Distinct(StringComparer.OrdinalIgnoreCase).Count() != manifest.RequiredPermissions.Count)
+            throw new ArgumentException("Plugin permission scopes must be unique per manifest.", nameof(manifest));
+        foreach (var classification in classifications)
+        {
+            if (PluginPermissionEvaluator.IsProhibitedRisk(classification.Risk))
+                throw new ArgumentException($"Plugin tool '{classification.Name}' uses a prohibited risk classification.", nameof(manifest));
+            // An explicit classification is a local policy override. If a scope is
+            // declared for the same tool it must agree, but tools and schemas are
+            // discovered dynamically from the MCP server and need not be repeated
+            // in the manifest.
+            var permission = manifest.RequiredPermissions.FirstOrDefault(item =>
+                string.Equals(item.Scope, classification.Name, StringComparison.OrdinalIgnoreCase));
+            if (permission is not null && permission.Risk != classification.Risk)
+                throw new ArgumentException($"Plugin tool '{classification.Name}' classification does not match its permission risk.", nameof(manifest));
+        }
     }
 }

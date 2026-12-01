@@ -3,7 +3,7 @@ using Axis.Core.Contracts.Platform;
 namespace Axis.Platform.Windows;
 
 /// <summary>Windows platform adapter scaffold. Capabilities report NotImplemented until Win32 backends are implemented.</summary>
-public sealed class WindowsPlatformAdapter : IPlatformAdapter
+public sealed class WindowsPlatformAdapter : IPlatformAdapter, IPluginProcessLauncherProvider
 {
     public string PlatformName => "Windows";
     public IInputController Input { get; } = new WindowsInputController();
@@ -12,6 +12,7 @@ public sealed class WindowsPlatformAdapter : IPlatformAdapter
     public ICredentialStore Credentials { get; } = new WindowsCredentialStore();
     public IAutostart Autostart { get; } = new WindowsAutostart();
     public IFocusMonitor FocusMonitor { get; } = new WindowsFocusMonitor();
+    public IPluginProcessLauncher PluginProcessLauncher { get; } = new WindowsPluginProcessLauncher();
 
     private static PlatformCapabilityAvailability PendingAvailability(string capability) =>
         OperatingSystem.IsWindows()

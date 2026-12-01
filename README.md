@@ -44,9 +44,9 @@ The manual configuration below is also available if you prefer to launch Axis di
 
 ### MCP plugin management
 
-The CLI stores plugin manifests and per-plugin permission grants in `plugins.db` under the Axis data directory (`%LOCALAPPDATA%\Axis\data` on Windows or `~/Library/Application Support/Axis/data` on macOS). Use `/plugin install <manifest.json>` to register an MCP stdio plugin whose executable is already installed, `/plugins` to list plugins, `/plugin start <id>` and `/plugin stop <id>` to control the current session, and `/plugin remove <id>` to remove a plugin and its saved grants. Axis asks before starting each installed plugin at launch; it asks again for manual starts. Installing with new permissions requires confirmation; installing with only previously granted permissions does not. The manifest is hashed between review and install to detect changes. Once started, plugin tools are offered to the local model and calls pass through `ExecutionGateway`.
+The CLI stores plugin manifests and per-plugin permission grants in `plugins.db` under the Axis data directory (`%LOCALAPPDATA%\Axis\data` on Windows or `~/Library/Application Support/Axis/data` on macOS). Use `/plugin install <manifest.json>` to register an MCP stdio plugin whose executable is already installed, `/plugins` to list plugins, `/plugin start <id>` and `/plugin stop <id>` to control the current session, and `/plugin remove <id>` to remove a plugin and its saved grants. MCP tools and JSON schemas are discovered from `tools/list`; manifest entries carry Axis-managed tool classifications and permission scopes, not a duplicate schema list. Unclassified tools require confirmation on every call. MCP annotations can only raise a tool to confirmation-required. All plugin tool calls still pass through `ExecutionGateway`.
 
-**Plugins are not sandboxed by the operating system yet.** Until that work is complete, only install plugins you trust: a plugin process may be able to access resources as the current user outside Axis's tool gateway. The in-app permission checks restrict calls made through Axis; they do not confine arbitrary code in the plugin process.
+Plugin starts require confirmation. On Windows, installs whose declared permissions are already granted can proceed without another confirmation; new permissions require confirmation. Other platforms still require confirmation for every install. Each Windows plugin runs in a distinct AppContainer with no network or user-file capabilities by default. Axis verifies the suspended process token and its per-plugin AppContainer SID before resuming it, and only standard input/output/error handles are inherited. Tool calls still require gateway authorization. Windows currently does not translate individual manifest scopes into extra OS filesystem or network access; those resources stay unavailable inside the sandbox. Manifest `WorkingDirectory` is rejected until scoped filesystem access is designed. The macOS launcher is unavailable and fails closed.
 
 Example manifest (enum names are strings):
 
@@ -58,11 +58,10 @@ Example manifest (enum names are strings):
   "Description": "Returns a message.",
   "Launch": { "Command": "example-plugin", "Arguments": [], "Transport": "Stdio" },
   "RequiredPermissions": [{ "Scope": "echo", "Risk": "ReadOnly" }],
-  "Tools": [{
+  "ToolClassifications": [{
     "Name": "echo",
-    "Description": "Return the supplied text.",
-    "InputSchema": { "Properties": { "text": "String" }, "Required": ["text"] },
-    "Risk": "ReadOnly"
+    "Risk": "ReadOnly",
+    "ExternalDataArguments": ["query"]
   }],
   "Protocol": "mcp"
 }

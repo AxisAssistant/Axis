@@ -19,21 +19,20 @@ public sealed class PluginRuntimeManager(
         if (_active.ContainsKey(pluginId)) return ToolResult.Success($"Plugin '{pluginId}' is already running.");
         if (!registry.TryGet(pluginId, out var manifest) || manifest is null)
             return ToolResult.Failure("plugin_not_installed", $"Plugin '{pluginId}' is not installed.");
-        foreach (var tool in manifest.Tools)
-            if (executionRegistry.TryGet(tool.Name, out _))
-                return ToolResult.Failure("plugin_tool_conflict", $"Tool '{tool.Name}' is already registered.");
-
         IPluginSession? session = null;
         try
         {
             session = await host.StartAsync(manifest, grantStore.GetGrants(pluginId), cancellationToken).ConfigureAwait(false);
-            var wrappers = session.Tools.Select(tool => new PluginTool(session, tool)).ToArray();
+            foreach (var tool in session.Tools)
+                if (executionRegistry.TryGet(tool.Name, out _))
+                    throw new InvalidOperationException($"Tool '{tool.Name}' is already registered.");
+            var wrappers = session.GetDiscoveredTools();
             foreach (var wrapper in wrappers) executionRegistry.Register(wrapper);
             foreach (var wrapper in wrappers) modelTools.Add(wrapper);
             _active.Add(pluginId, wrappers);
             return ToolResult.Success($"Plugin '{pluginId}' started; its tools are available to the local model.");
         }
-        catch (Exception exception) when (exception is UnauthorizedAccessException or InvalidOperationException or ArgumentException or IOException or System.ComponentModel.Win32Exception)
+        catch (Exception exception) when (exception is UnauthorizedAccessException or InvalidOperationException or ArgumentException or IOException or NotSupportedException or System.ComponentModel.Win32Exception)
         {
             if (session is not null) await host.StopAsync(pluginId, CancellationToken.None).ConfigureAwait(false);
             return ToolResult.Failure("plugin_start_failed", exception.Message);
@@ -57,7 +56,7 @@ public sealed class PluginRuntimeManager(
 public sealed class PluginStartTool(PluginRuntimeManager runtime) : ITool
 {
     public ToolDefinition Definition { get; } = new(
-        "plugin_start", "Start an installed plugin for the current Axis session.",
+        "plugin_start", "Start an installed plugin for the current Axis session. Plugin tools are discovered from its MCP server and unclassified tools require confirmation on each call.",
         new(new Dictionary<string, ToolValueType> { ["plugin_id"] = ToolValueType.String }, new HashSet<string> { "plugin_id" }),
         ToolRisk.SignificantSystemChange);
 
@@ -78,17 +77,20 @@ public sealed class PluginStopTool(PluginRuntimeManager runtime) : ITool
 
 public sealed class PluginInstallTool(
     PluginCatalogStore catalog,
-    bool permitNewGrants) : ITool
+    bool permitNewGrants,
+    bool allowAutonomousCoveredInstall = false) : ITool
 {
     public ToolDefinition Definition { get; } = new(
         permitNewGrants ? "plugin_install_with_grants" : "plugin_install",
-        permitNewGrants ? "Install a plugin and save its newly approved permissions." : "Install a plugin using only previously approved permissions.",
+        permitNewGrants ? "Install a plugin and save its newly approved permissions." : allowAutonomousCoveredInstall
+            ? "Install a plugin using only previously approved permissions."
+            : "Install a plugin using only previously approved permissions. Installation requires confirmation until OS sandboxing is available.",
         new(new Dictionary<string, ToolValueType>
         {
             ["manifest_path"] = ToolValueType.String,
             ["manifest_sha256"] = ToolValueType.String
         }, new HashSet<string> { "manifest_path", "manifest_sha256" }),
-        permitNewGrants ? ToolRisk.SignificantSystemChange : ToolRisk.ReversibleWrite);
+        permitNewGrants || !allowAutonomousCoveredInstall ? ToolRisk.SignificantSystemChange : ToolRisk.ReversibleWrite);
 
     public async Task<ToolResult> InvokeAsync(JsonElement arguments, CancellationToken cancellationToken)
     {
@@ -116,6 +118,8 @@ public sealed class PluginInstallTool(
             if (decision.RequiresUserApproval && permitNewGrants)
                 existing = existing.Concat(decision.UncoveredPermissions.Select(permission =>
                     new PluginPermissionGrant(permission.Scope, permission.Risk, permission.Target))).ToArray();
+            if (!permitNewGrants && !allowAutonomousCoveredInstall && decision.UncoveredPermissions.Count == 0)
+                return ToolResult.Failure("plugin_sandbox_required", "No-new-permission installation is deferred until the plugin OS sandbox is available.");
             await catalog.SaveInstallationAsync(manifest, existing, cancellationToken).ConfigureAwait(false);
             return ToolResult.Success($"Installed plugin '{manifest.Name}' ({manifest.Id}).");
         }

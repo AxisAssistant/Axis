@@ -2,6 +2,7 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using Axis.Core.Contracts;
 using Axis.Core.Models;
+using Axis.Core.Infrastructure.Plugins;
 
 namespace Axis.Core.Infrastructure.Models;
 
@@ -167,6 +168,12 @@ public sealed class OpenAiCompatibleLocalModel(
 
     private static object ToWireTool(ToolDefinition tool)
     {
+        if (PluginTool.TryGetRawSchema(tool, out var rawSchema) && rawSchema is not null)
+            return new
+            {
+                type = "function",
+                function = new { name = tool.Name, description = tool.Description, parameters = JsonDocument.Parse(rawSchema).RootElement }
+            };
         var properties = tool.InputSchema.Properties.ToDictionary(
             pair => pair.Key,
             pair => (object)new { type = ToJsonType(pair.Value) });

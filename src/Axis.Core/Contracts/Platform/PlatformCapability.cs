@@ -24,6 +24,29 @@ public interface IPlatformCapability
     PlatformCapabilityAvailability GetAvailability();
 }
 
+/// <summary>OS-specific launcher that must create plugin processes inside an enforced sandbox.</summary>
+public interface IPluginProcessLauncher : IPlatformCapability
+{
+    Task<IPluginProcess> StartAsync(Axis.Core.Contracts.Plugins.PluginManifest manifest, CancellationToken cancellationToken);
+}
+
+/// <summary>Standard streams and lifecycle for a sandboxed plugin process.</summary>
+public interface IPluginProcess : IAsyncDisposable
+{
+    Stream StandardInput { get; }
+    Stream StandardOutput { get; }
+    Stream StandardError { get; }
+    bool IsSandboxed { get; }
+    bool HasExited { get; }
+    void Kill();
+    Task WaitForExitAsync(CancellationToken cancellationToken);
+}
+
+public interface IPluginProcessLauncherProvider
+{
+    IPluginProcessLauncher PluginProcessLauncher { get; }
+}
+
 /// <summary>Aggregates OS-specific platform capabilities. Execution must still pass through ExecutionGateway.</summary>
 public interface IPlatformAdapter
 {

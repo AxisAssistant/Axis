@@ -60,7 +60,8 @@ if (string.IsNullOrWhiteSpace(dataDirectory))
     dataDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Axis", "data");
 var memory = new SqliteMemoryStore(Path.Combine(dataDirectory, "memory.db"));
 var pluginCatalog = new PluginCatalogStore(Path.Combine(dataDirectory, "plugins.db"));
-await using var pluginHost = new PluginHost();
+var pluginProcessLauncher = PlatformRegistration.CreatePluginProcessLauncher();
+await using var pluginHost = new PluginHost(pluginProcessLauncher);
 var searchEnabled = SearchToolRegistration.IsEnabled(
     Environment.GetEnvironmentVariable("AXIS_SEARCH_ENABLED"),
     Environment.GetEnvironmentVariable("AXIS_SEARXNG_ENDPOINT"));
@@ -85,7 +86,7 @@ var approval = new ConsoleApproval();
 var gateway = new ExecutionGateway(executionRegistry, permissionPolicy, approval);
 var pluginRuntime = new PluginRuntimeManager(pluginHost, pluginCatalog, pluginCatalog, executionRegistry, tools);
 var pluginAdminRegistry = new ToolRegistry([
-    new PluginInstallTool(pluginCatalog, permitNewGrants: false),
+    new PluginInstallTool(pluginCatalog, permitNewGrants: false, allowAutonomousCoveredInstall: pluginProcessLauncher.GetAvailability().IsAvailable),
     new PluginInstallTool(pluginCatalog, permitNewGrants: true),
     new PluginStartTool(pluginRuntime),
     new PluginStopTool(pluginRuntime),
@@ -94,13 +95,13 @@ var pluginAdminRegistry = new ToolRegistry([
 var pluginAdminGateway = new ExecutionGateway(pluginAdminRegistry, permissionPolicy, approval);
 foreach (var installedPlugin in pluginCatalog.ListInstalled())
 {
-    Console.WriteLine($"Installed plugin: {installedPlugin.Name} ({installedPlugin.Id}); command: {installedPlugin.Launch.Command} {string.Join(' ', installedPlugin.Launch.Arguments)}");
-    Console.WriteLine("Saved permissions:");
+        Console.WriteLine($"Installed plugin: {installedPlugin.Name} ({installedPlugin.Id}); command: {installedPlugin.Launch.Command} {string.Join(' ', installedPlugin.Launch.Arguments)}");
+        Console.WriteLine("Saved locally configured tool scopes and permissions:");
     foreach (var grant in pluginCatalog.GetGrants(installedPlugin.Id))
         Console.WriteLine($"  - {grant.Scope}: {grant.Risk}; target={grant.Target ?? "any"}");
     var startResult = await pluginAdminGateway.ExecuteAsync(new("plugin_start", ToArguments(new { plugin_id = installedPlugin.Id })), CancellationToken.None);
     if (startResult.Succeeded)
-        Console.WriteLine($"[Plugin ready] {installedPlugin.Id}: {installedPlugin.Tools.Count} tool(s) available to the local model.");
+            Console.WriteLine($"[Plugin ready] {installedPlugin.Id}: {pluginHost.GetRunningSessions().Single(session => session.Manifest.Id == installedPlugin.Id).Tools.Count} tool(s) discovered and available to the local model.");
     else
         Console.Error.WriteLine($"[Plugin not started] {installedPlugin.Id}: {startResult.Content}");
 }
@@ -204,7 +205,7 @@ while (true)
         var installed = pluginCatalog.ListInstalled();
         if (installed.Count == 0) Console.WriteLine("No plugins are installed.");
         foreach (var plugin in installed)
-            Console.WriteLine($"{plugin.Id} — {plugin.Name} ({(runningIds.Contains(plugin.Id) ? "running" : "stopped")}); {plugin.Tools.Count} tool(s), {pluginCatalog.GetGrants(plugin.Id).Count} saved grant(s)");
+            Console.WriteLine($"{plugin.Id} — {plugin.Name} ({(runningIds.Contains(plugin.Id) ? "running" : "stopped")}); {(pluginHost.GetRunningSessions().FirstOrDefault(session => session.Manifest.Id == plugin.Id)?.Tools.Count ?? 0)} discovered tool(s), {pluginCatalog.GetGrants(plugin.Id).Count} saved grant(s)");
         continue;
     }
     if (text.StartsWith("/plugin ", StringComparison.OrdinalIgnoreCase))
@@ -236,11 +237,6 @@ while (true)
                         continue;
                     }
                     var wasRunning = pluginHost.GetRunningSessions().Any(session => string.Equals(session.Manifest.Id, manifest.Id, StringComparison.OrdinalIgnoreCase));
-                    var installedToolNames = new HashSet<string>(tools
-                        .Where(tool => tool is not PluginTool pluginTool || !string.Equals(pluginTool.PluginId, manifest.Id, StringComparison.OrdinalIgnoreCase))
-                        .Select(tool => tool.Definition.Name), StringComparer.OrdinalIgnoreCase);
-                    if (manifest.Tools.Any(tool => installedToolNames.Contains(tool.Name)))
-                        throw new InvalidOperationException("One or more plugin tool names conflict with currently registered tools.");
                     if (decision.RequiresUserApproval)
                     {
                         Console.WriteLine($"New permissions requested by {manifest.Name}:");

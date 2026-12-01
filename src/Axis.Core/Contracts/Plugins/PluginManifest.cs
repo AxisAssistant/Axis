@@ -14,7 +14,10 @@ public sealed record PluginProcessLaunchSpec(
     string? WorkingDirectory = null,
     IReadOnlyDictionary<string, string>? EnvironmentVariables = null);
 
-/// <summary>Declarative metadata, tools, and required permissions for an out-of-process plugin.</summary>
+/// <summary>Axis-owned classification for an MCP tool. Missing entries always require confirmation.</summary>
+public sealed record PluginToolClassification(string Name, ToolRisk Risk, IReadOnlySet<string>? ExternalDataArguments = null);
+
+/// <summary>Declarative metadata, launch settings, and locally classified permissions for a plugin. Tool names and schemas are discovered from MCP at runtime.</summary>
 public sealed record PluginManifest(
     string Id,
     string Name,
@@ -22,5 +25,5 @@ public sealed record PluginManifest(
     string Description,
     PluginProcessLaunchSpec Launch,
     IReadOnlyList<PluginPermission> RequiredPermissions,
-    IReadOnlyList<ToolDefinition> Tools,
-    string? Protocol = null);
+    string? Protocol = null,
+    IReadOnlyList<PluginToolClassification>? ToolClassifications = null);

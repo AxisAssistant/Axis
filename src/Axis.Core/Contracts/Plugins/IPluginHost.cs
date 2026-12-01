@@ -18,6 +18,7 @@ public interface IPluginSession : IAsyncDisposable
     PluginManifest Manifest { get; }
     PluginState State { get; }
     IReadOnlyList<ToolDefinition> Tools { get; }
+    IReadOnlyList<Axis.Core.Infrastructure.Plugins.PluginTool> GetDiscoveredTools();
     Task<ToolResult> InvokeToolAsync(string toolName, JsonElement arguments, CancellationToken cancellationToken);
 }
 
