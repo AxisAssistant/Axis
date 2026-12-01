@@ -33,7 +33,10 @@ public sealed class ReadNewsArticleTool(HttpClient httpClient) : ITool
 
     private NewsArticleUrlAllowlist Allowlist { get; } = NewsArticleUrlAllowlist.ProcessSession;
 
-    public static HttpClient CreateSafeHttpClient()
+    public static HttpClient CreateSafeHttpClient() => CreateSafeHttpClientCore(null);
+
+    internal static HttpClient CreateSafeHttpClientCore(
+        Func<IPAddress, int, CancellationToken, ValueTask<Stream>>? testConnector = null)
     {
         var handler = new SocketsHttpHandler
         {
@@ -46,6 +49,8 @@ public sealed class ReadNewsArticleTool(HttpClient httpClient) : ITool
                 Exception? lastError = null;
                 foreach (var address in addresses)
                 {
+                    if (testConnector is not null)
+                        return await testConnector(address, context.DnsEndPoint.Port, cancellationToken).ConfigureAwait(false);
                     var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
                     try
                     {

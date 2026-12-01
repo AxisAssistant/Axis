@@ -46,6 +46,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("news results honor requested time window and preserve imprecise dates as unverified", NewsSearchHonorsRequestedWindow),
     ("news headlines are concise and omit URLs", NewsHeadlinesAreConcise),
     ("news article reader extracts text and rejects local URLs", NewsArticleReaderIsBoundedAndRejectsLocalUrls),
+    ("news article reader pins the validated address without a second DNS lookup", NewsArticleReaderPinsValidatedAddress),
 
 
 
@@ -729,6 +730,47 @@ static async Task NewsArticleReaderIsBoundedAndRejectsLocalUrls()
     True(allowlist.Contains("https://example.com/article/500"));
 }
 
+static async Task NewsArticleReaderPinsValidatedAddress()
+{
+    var allowlist = new NewsArticleUrlAllowlist();
+    const string url = "http://news.example.test/article";
+    allowlist.Add(url);
+    var publicAddress = System.Net.IPAddress.Parse("93.184.216.34");
+    var privateAddress = System.Net.IPAddress.Parse("192.168.1.25");
+    var resolveCalls = 0;
+    System.Net.IPAddress? connectedAddress = null;
+    const string body = "article";
+    var wireResponse = System.Text.Encoding.ASCII.GetBytes(
+        $"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n{body}");
+    using var client = ReadNewsArticleTool.CreateSafeHttpClientCore((address, _, _) =>
+    {
+        connectedAddress = address;
+        return ValueTask.FromResult<Stream>(new ScriptedDuplexStream(wireResponse));
+    });
+    var tool = new ReadNewsArticleTool(client, allowlist, (_, _) =>
+    {
+        resolveCalls++;
+        return Task.FromResult(resolveCalls == 1 ? new[] { publicAddress } : new[] { privateAddress });
+    });
+    var result = await tool.InvokeAsync(Arguments("{\"url\":\"http://news.example.test/article\"}"), default);
+    True(result.Succeeded);
+    Equal(1, resolveCalls);
+    Equal(publicAddress, connectedAddress);
+
+    const string privateUrl = "http://private.example.test/article";
+    allowlist.Add(privateUrl);
+    var connectorCalls = 0;
+    using var privateClient = ReadNewsArticleTool.CreateSafeHttpClientCore((_, _, _) =>
+    {
+        connectorCalls++;
+        return ValueTask.FromResult<Stream>(new ScriptedDuplexStream(wireResponse));
+    });
+    var privateTool = new ReadNewsArticleTool(privateClient, allowlist, (_, _) => Task.FromResult(new[] { privateAddress }));
+    var privateResult = await privateTool.InvokeAsync(Arguments("{\"url\":\"http://private.example.test/article\"}"), default);
+    True(!privateResult.Succeeded);
+    Equal(0, connectorCalls);
+}
+
 static async Task SearXngNewsSearchPreservesPublicationDate()
 {
     var response = JsonSerializer.Serialize(new { results = new[] { new { title = "Dated headline", url = "https://example.com/news", content = "Snippet", publishedDate = DateTimeOffset.UtcNow.AddHours(-1).ToString("O") } } });
@@ -1336,6 +1378,34 @@ sealed class ArticleBytesHandler(byte[] bytes) : HttpMessageHandler
         {
             Content = new ByteArrayContent(bytes) { Headers = { ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("text/html") } }
         });
+}
+
+sealed class ScriptedDuplexStream(byte[] response) : Stream
+{
+    private readonly MemoryStream _input = new(response, writable: false);
+    public override bool CanRead => true;
+    public override bool CanSeek => false;
+    public override bool CanWrite => true;
+    public override long Length => throw new NotSupportedException();
+    public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+    public override void Flush() { }
+    public override int Read(byte[] buffer, int offset, int count) => _input.Read(buffer, offset, count);
+    public override int Read(Span<byte> buffer) => _input.Read(buffer);
+    public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+        _input.ReadAsync(buffer, offset, count, cancellationToken);
+    public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+        _input.ReadAsync(buffer, cancellationToken);
+    public override void Write(byte[] buffer, int offset, int count) { }
+    public override void Write(ReadOnlySpan<byte> buffer) { }
+    public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) => Task.CompletedTask;
+    public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) => ValueTask.CompletedTask;
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+    public override void SetLength(long value) => throw new NotSupportedException();
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) _input.Dispose();
+        base.Dispose(disposing);
+    }
 }
 
 
