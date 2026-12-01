@@ -686,6 +686,9 @@ static Task NewsHeadlinesAreConcise()
     True(!title.Contains("http", StringComparison.OrdinalIgnoreCase));
     True(title.Length <= 120);
     Equal("Clear headline", NewsTextPolicy.ConciseHeadline("Clear headline https://example.com/story"));
+    Equal("Headline 続き", NewsTextPolicy.ConciseHeadline("Headline https://example.com/path続き"));
+    Equal("example.com", NewsTextPolicy.ConciseHeadline("https://example.com/story"));
+    Equal("Article text", NewsTextPolicy.HtmlToText("<!-- hidden -->Article text<nav>menu</nav><header>masthead</header><footer>footer</footer>"));
     return Task.CompletedTask;
 }
 
@@ -724,10 +727,48 @@ static async Task NewsArticleReaderIsBoundedAndRejectsLocalUrls()
     using var articleJson = JsonDocument.Parse(japaneseResult.Content);
     True(articleJson.RootElement.GetProperty("content").GetString()!.Contains("熊が増えた", StringComparison.Ordinal));
 
+    foreach (var (charsetHeader, bytes) in new[]
+    {
+        ("text/plain; charset=utf-7", System.Text.Encoding.UTF8.GetBytes("UTF-7 fallback")),
+        ("text/html", System.Text.Encoding.UTF8.GetBytes("<meta charset=\"utf-7\"><article>Meta UTF-7 fallback</article>"))
+    })
+    {
+        allowlist.Add("https://example.com/utf7");
+        using var utf7Client = new HttpClient(new ArticleBytesHandler(bytes, charsetHeader));
+        var utf7Tool = new ReadNewsArticleTool(utf7Client, allowlist,
+            (_, _) => Task.FromResult(new[] { System.Net.IPAddress.Parse("93.184.216.34") }));
+        var utf7Result = await utf7Tool.InvokeAsync(Arguments("{\"url\":\"https://example.com/utf7\"}"), default);
+        True(utf7Result.Succeeded);
+        True(utf7Result.Content.Contains("fallback", StringComparison.Ordinal));
+    }
+
+    allowlist.Add("https://example.com/CaseSensitive");
+    True(allowlist.Contains("https://example.com/CaseSensitive#section"));
+    True(!allowlist.Contains("https://example.com/casesensitive"));
+    foreach (var address in new[] { "2002:c0a8:0101::1", "2001:0:c0a8:0101::1", "198.51.100.22" })
+        True(IsArticleHostRejected(address));
+    True(!IsArticleHostRejected("198.51.50.22"));
+
     allowlist.Add("https://example.com/old");
     for (var index = 0; index < 501; index++) allowlist.Add($"https://example.com/article/{index}");
     True(!allowlist.Contains("https://example.com/old"));
     True(allowlist.Contains("https://example.com/article/500"));
+}
+
+static bool IsArticleHostRejected(string address)
+{
+    var allowlist = new NewsArticleUrlAllowlist();
+    var url = "http://address.example.test/article";
+    allowlist.Add(url);
+    var connectorCalled = false;
+    using var client = ReadNewsArticleTool.CreateSafeHttpClientCore((_, _, _) =>
+    {
+        connectorCalled = true;
+        return ValueTask.FromResult<Stream>(new MemoryStream());
+    });
+    var tool = new ReadNewsArticleTool(client, allowlist, (_, _) => Task.FromResult(new[] { System.Net.IPAddress.Parse(address) }));
+    var result = tool.InvokeAsync(Arguments("{\"url\":\"" + url + "\"}"), default).GetAwaiter().GetResult();
+    return !result.Succeeded && !connectorCalled;
 }
 
 static async Task NewsArticleReaderPinsValidatedAddress()
@@ -1371,12 +1412,12 @@ sealed class ArticleHtmlHandler(string html) : HttpMessageHandler
         });
 }
 
-sealed class ArticleBytesHandler(byte[] bytes) : HttpMessageHandler
+sealed class ArticleBytesHandler(byte[] bytes, string contentType = "text/html") : HttpMessageHandler
 {
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
         Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
         {
-            Content = new ByteArrayContent(bytes) { Headers = { ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("text/html") } }
+            Content = new ByteArrayContent(bytes) { Headers = { ContentType = System.Net.Http.Headers.MediaTypeHeaderValue.Parse(contentType) } }
         });
 }
 

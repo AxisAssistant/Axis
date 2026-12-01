@@ -200,9 +200,17 @@ while (true)
         var weatherAnswer = FormatWeatherAnswer(currentTurnMessages);
         var requestedNewsWindow = GetRequestedNewsWindow(currentTurnMessages);
         var hasReadArticle = currentTurnMessages.Any(message => message.ToolName == "read_news_article" && ToolSucceeded(message));
-        var newsAnswer = weatherAnswer is null && !hasReadArticle && IsNewsQuestion(text) ? FormatNewsAnswer(currentTurnMessages, requestedNewsWindow) : null;
-        var groundedAnswer = weatherAnswer ?? newsAnswer;
-        var finalAnswer = groundedAnswer ?? ComposeModelAnswer(reply, currentTurnMessages);
+        var hasFailedArticleRead = currentTurnMessages.Any(message => message.ToolName == "read_news_article" && !ToolSucceeded(message));
+        var newsAnswer = weatherAnswer is null && IsNewsQuestion(text) ? FormatNewsAnswer(currentTurnMessages, requestedNewsWindow) : null;
+        var failedNewsSearch = GetToolFailure(currentTurnMessages, "news_search");
+        var articleReadFailure = GetToolFailure(currentTurnMessages, "read_news_article");
+        var groundedAnswer = weatherAnswer ?? newsAnswer ?? (IsNewsQuestion(text) ? failedNewsSearch : null);
+        var modelAnswer = ComposeModelAnswer(reply, currentTurnMessages);
+        var finalAnswer = hasReadArticle && newsAnswer is not null
+            ? $"{modelAnswer.TrimEnd()}\n\n{newsAnswer}"
+            : hasFailedArticleRead && articleReadFailure is not null
+                ? $"{modelAnswer.TrimEnd()}\n\nI couldn't read the requested article: {articleReadFailure}"
+                : groundedAnswer ?? modelAnswer;
         // When the model produced no text and there is no grounded answer, only a canned notice was shown. That turn
         // is left out of the history, so neither empty text nor the notice is replayed to the model.
         if (groundedAnswer is not null || !string.IsNullOrWhiteSpace(reply.Content))
@@ -283,15 +291,32 @@ static bool ToolSucceeded(ConversationMessage toolMessage)
     }
 }
 
+static string? GetToolFailure(IReadOnlyList<ConversationMessage> messages, string toolName)
+{
+    foreach (var message in messages.Where(message => message.Role == "tool" && message.ToolName == toolName && !ToolSucceeded(message)))
+    {
+        try
+        {
+            using var envelope = JsonDocument.Parse(message.Content);
+            if (envelope.RootElement.TryGetProperty("content", out var content) && content.ValueKind == JsonValueKind.String)
+                return content.GetString();
+        }
+        catch (JsonException) { }
+    }
+    return null;
+}
+
 static TimeSpan GetRequestedNewsWindow(IReadOnlyList<ConversationMessage> messages)
 {
-    var requestedHours = messages.Where(message => message.Role == "assistant")
+    var calls = messages.Where(message => message.Role == "assistant")
         .SelectMany(message => message.ToolCalls ?? Array.Empty<ModelToolCall>())
-        .Where(call => call.Name == "news_search" && call.Arguments.ValueKind == JsonValueKind.Object &&
-                       call.Arguments.TryGetProperty("within_hours", out _))
-        .Select(call => call.Arguments.GetProperty("within_hours"))
-        .Where(value => value.ValueKind == JsonValueKind.Number && value.TryGetDouble(out var hours) && hours is >= 1 and <= 8760)
-        .Select(value => value.GetDouble())
+        .Where(call => call.Name == "news_search").ToDictionary(call => call.Id);
+    var requestedHours = messages.Where(message => message.Role == "tool" && message.ToolName == "news_search" && ToolSucceeded(message))
+        .Select(message => calls.TryGetValue(message.ToolCallId ?? string.Empty, out var call) ? call : null)
+        .Where(call => call is not null)
+        .Select(call => call!.Arguments.ValueKind == JsonValueKind.Object && call.Arguments.TryGetProperty("within_hours", out var value) &&
+                        value.ValueKind == JsonValueKind.Number && value.TryGetDouble(out var hours) && hours is >= 1 and <= 8760
+            ? hours : 24d)
         .DefaultIfEmpty(24)
         .Max();
     return TimeSpan.FromHours(requestedHours);
@@ -300,12 +325,12 @@ static TimeSpan GetRequestedNewsWindow(IReadOnlyList<ConversationMessage> messag
 static string? FormatNewsAnswer(IReadOnlyList<ConversationMessage> messages, TimeSpan window)
 {
     var newsToolMessages = messages.Where(message => message.Role == "tool" && message.ToolName == "news_search").ToArray();
-    if (newsToolMessages.Length == 0)
+    if (!newsToolMessages.Any(ToolSucceeded))
         return null;
 
     var now = DateTimeOffset.UtcNow;
     var articles = new List<(string Title, string Url, string? Description, PublicationDate? PublishedAt, bool IsVerified)>();
-    var knownUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    var knownUrls = new HashSet<string>(StringComparer.Ordinal);
     foreach (var message in newsToolMessages)
     {
         try
@@ -351,13 +376,13 @@ static string? FormatNewsAnswer(IReadOnlyList<ConversationMessage> messages, Tim
     }
 
     if (articles.Count == 0)
-        return $"I couldn't verify any news articles within the requested {window.TotalHours:0} hour window. Try a shorter or more specific query.";
+        return $"I couldn't verify any news articles within the requested {window.TotalHours:0.##} hour window. Try a shorter or more specific query.";
 
     // Verified articles first (OrderBy is stable, so search ranking is kept within each group).
     var shownArticles = articles.OrderByDescending(article => article.IsVerified).Take(4).ToArray();
     var output = new StringBuilder(shownArticles.All(article => article.IsVerified)
-        ? $"I can't determine a single biggest story from search ranking alone. Here are articles with source dates within the requested {window.TotalHours:0} hour window:"
-        : $"I can't verify that every result is within the requested {window.TotalHours:0} hour window because some sources omit dates or time zones. Here are matching search results:");
+        ? $"I can't determine a single biggest story from search ranking alone. Here are articles with source dates within the requested {window.TotalHours:0.##} hour window:"
+        : $"I can't verify that every result is within the requested {window.TotalHours:0.##} hour window because some sources omit dates or time zones. Here are matching search results:");
     foreach (var article in shownArticles)
     {
         output.AppendLine().Append("- ").Append(article.Title);

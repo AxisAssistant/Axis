@@ -74,8 +74,10 @@ public sealed class ReadNewsArticleTool(HttpClient httpClient) : ITool
     {
         var value = arguments.GetProperty("url").GetString();
         if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https") ||
-            !string.IsNullOrEmpty(uri.UserInfo) || !string.IsNullOrEmpty(uri.Fragment))
+            !string.IsNullOrEmpty(uri.UserInfo))
             return ToolResult.Failure("invalid_article_url", "Provide an HTTP(S) article URL returned by news_search.", stopTurn: true);
+        if (!string.IsNullOrEmpty(uri.Fragment))
+            uri = new UriBuilder(uri) { Fragment = string.Empty }.Uri;
         if (uri.IsLoopback || uri.IsUnc || uri.HostNameType is UriHostNameType.Unknown)
             return ToolResult.Failure("invalid_article_url", "Local and invalid article URLs cannot be fetched.", stopTurn: true);
         if (!Allowlist.Contains(uri.AbsoluteUri))
@@ -166,6 +168,7 @@ public sealed class ReadNewsArticleTool(HttpClient httpClient) : ITool
         Encoding encoding;
         try { encoding = bomEncoding ?? (string.IsNullOrWhiteSpace(charset) ? Encoding.UTF8 : Encoding.GetEncoding(charset)); }
         catch (ArgumentException) { encoding = Encoding.UTF8; }
+        catch (NotSupportedException) { encoding = Encoding.UTF8; }
         return encoding.GetString(bytes, bomLength, bytes.Length - bomLength);
     }
 
@@ -191,12 +194,15 @@ public sealed class ReadNewsArticleTool(HttpClient httpClient) : ITool
                    (b[0] == 172 && b[1] is >= 16 and <= 31) || (b[0] == 192 && b[1] == 168) ||
                    (b[0] == 100 && b[1] is >= 64 and <= 127) ||
                    (b[0] == 192 && b[1] == 0 && b[2] == 0) || (b[0] == 192 && b[1] == 0 && b[2] == 2) ||
-                   (b[0] == 198 && b[1] is 18 or 19 or 51) || (b[0] == 203 && b[1] == 0 && b[2] == 113) || b[0] >= 224;
+                   (b[0] == 198 && b[1] is 18 or 19) || (b[0] == 198 && b[1] == 51 && b[2] == 100) ||
+                   (b[0] == 203 && b[1] == 0 && b[2] == 113) || b[0] >= 224;
         }
         if (address.AddressFamily == AddressFamily.InterNetworkV6)
         {
             var b = address.GetAddressBytes();
-            return (b[0] & 0xe0) != 0x20 || (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0d && b[3] == 0xb8) || address.Equals(IPAddress.IPv6None);
+            return (b[0] & 0xe0) != 0x20 || (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0d && b[3] == 0xb8) ||
+                   (b[0] == 0x20 && b[1] == 0x02) || (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0 && b[3] == 0) ||
+                   address.Equals(IPAddress.IPv6None);
         }
         return true;
     }
@@ -206,12 +212,14 @@ public sealed class NewsArticleUrlAllowlist
 {
     private const int Capacity = 500;
     private readonly object _sync = new();
-    private readonly HashSet<string> _urls = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _urls = new(StringComparer.Ordinal);
     private readonly Queue<string> _order = new();
     public static NewsArticleUrlAllowlist ProcessSession { get; } = new();
 
     public void Add(string url)
     {
+        if (Uri.TryCreate(url, UriKind.Absolute, out var uri) && !string.IsNullOrEmpty(uri.Fragment))
+            url = new UriBuilder(uri) { Fragment = string.Empty }.Uri.AbsoluteUri;
         lock (_sync)
         {
             if (!_urls.Add(url)) return;
@@ -222,6 +230,8 @@ public sealed class NewsArticleUrlAllowlist
 
     public bool Contains(string url)
     {
+        if (Uri.TryCreate(url, UriKind.Absolute, out var uri) && !string.IsNullOrEmpty(uri.Fragment))
+            url = new UriBuilder(uri) { Fragment = string.Empty }.Uri.AbsoluteUri;
         lock (_sync) return _urls.Contains(url);
     }
 
