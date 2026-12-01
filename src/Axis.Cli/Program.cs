@@ -107,6 +107,7 @@ while (true)
     if (text.Equals("/clear", StringComparison.OrdinalIgnoreCase))
     {
         transcript.Clear();
+        NewsArticleUrlAllowlist.ProcessSession.Clear();
         Console.WriteLine("Conversation cleared.");
         continue;
     }
@@ -197,8 +198,9 @@ while (true)
         var reply = await orchestrator.RespondAsync(inputMessages, text, turnCancellation.Token);
         var currentTurnMessages = reply.Transcript.Skip(priorMessageCount).ToArray();
         var weatherAnswer = FormatWeatherAnswer(currentTurnMessages);
-        var requestedNewsWindow = DetectNewsWindow(text);
-        var newsAnswer = weatherAnswer is null && IsNewsQuestion(text) ? FormatNewsAnswer(currentTurnMessages, requestedNewsWindow) : null;
+        var requestedNewsWindow = GetRequestedNewsWindow(currentTurnMessages);
+        var hasReadArticle = currentTurnMessages.Any(message => message.ToolName == "read_news_article" && ToolSucceeded(message));
+        var newsAnswer = weatherAnswer is null && !hasReadArticle && IsNewsQuestion(text) ? FormatNewsAnswer(currentTurnMessages, requestedNewsWindow) : null;
         var groundedAnswer = weatherAnswer ?? newsAnswer;
         var finalAnswer = groundedAnswer ?? ComposeModelAnswer(reply, currentTurnMessages);
         // When the model produced no text and there is no grounded answer, only a canned notice was shown. That turn
@@ -281,16 +283,18 @@ static bool ToolSucceeded(ConversationMessage toolMessage)
     }
 }
 
-static TimeSpan DetectNewsWindow(string text)
+static TimeSpan GetRequestedNewsWindow(IReadOnlyList<ConversationMessage> messages)
 {
-    var hoursMatch = System.Text.RegularExpressions.Regex.Match(text, @"\b(?:last|past|within)\s+(\d{1,4})\s+hours?\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-    if (hoursMatch.Success && int.TryParse(hoursMatch.Groups[1].Value, out var hours) && hours is >= 1 and <= 8760)
-        return TimeSpan.FromHours(hours);
-    if (System.Text.RegularExpressions.Regex.IsMatch(text, @"\b(last|past)\s+week\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase) || text.Contains("先週", StringComparison.Ordinal))
-        return TimeSpan.FromDays(7);
-    if (System.Text.RegularExpressions.Regex.IsMatch(text, @"\b(last|past)\s+month\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase) || text.Contains("先月", StringComparison.Ordinal))
-        return TimeSpan.FromDays(30);
-    return TimeSpan.FromHours(24);
+    var requestedHours = messages.Where(message => message.Role == "assistant")
+        .SelectMany(message => message.ToolCalls ?? Array.Empty<ModelToolCall>())
+        .Where(call => call.Name == "news_search" && call.Arguments.ValueKind == JsonValueKind.Object &&
+                       call.Arguments.TryGetProperty("within_hours", out _))
+        .Select(call => call.Arguments.GetProperty("within_hours"))
+        .Where(value => value.ValueKind == JsonValueKind.Number && value.TryGetDouble(out var hours) && hours is >= 1 and <= 8760)
+        .Select(value => value.GetDouble())
+        .DefaultIfEmpty(24)
+        .Max();
+    return TimeSpan.FromHours(requestedHours);
 }
 
 static string? FormatNewsAnswer(IReadOnlyList<ConversationMessage> messages, TimeSpan window)
@@ -330,10 +334,9 @@ static string? FormatNewsAnswer(IReadOnlyList<ConversationMessage> messages, Tim
                     };
                 }
                 var recency = publishedAt is { } date
-                    ? NewsPublicationDatePolicy.Classify(now, date)
+                    ? NewsPublicationDatePolicy.Classify(now, date, window)
                     : PublicationRecency.Unverified;
-                var outsideRequestedWindow = publishedAt is { HasExplicitTimeZone: true, HasTimeOfDay: true } known &&
-                    (known.Value > now.AddHours(1) || known.Value < now - window);
+                var outsideRequestedWindow = recency == PublicationRecency.OutsideLast24Hours;
                 if (outsideRequestedWindow)
                     continue;
                 if (!string.IsNullOrWhiteSpace(title) && !string.IsNullOrWhiteSpace(url) && knownUrls.Add(url))

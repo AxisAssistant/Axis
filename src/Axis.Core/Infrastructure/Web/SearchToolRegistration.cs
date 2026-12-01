@@ -22,7 +22,8 @@ public static class SearchToolRegistration
         var provider = new SearXngWebSearchProvider(client, endpoint);
         tools.Add(new WebSearchTool(provider));
         tools.Add(new NewsSearchTool(provider));
-        tools.Add(new ReadNewsArticleTool(client));
+        var articleUrls = NewsArticleUrlAllowlist.ProcessSession;
+        tools.Add(new ReadNewsArticleTool(ReadNewsArticleTool.CreateSafeHttpClient(), articleUrls));
         return tools;
     }
 }

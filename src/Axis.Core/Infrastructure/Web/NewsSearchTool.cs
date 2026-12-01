@@ -4,7 +4,7 @@ using Axis.Core.Contracts;
 namespace Axis.Core.Infrastructure.Web;
 
 /// <summary>Searches news published in the last day through the configured news provider.</summary>
-public sealed class NewsSearchTool(INewsSearchProvider provider) : ITool
+public sealed class NewsSearchTool(INewsSearchProvider provider, NewsArticleUrlAllowlist? articleUrls = null) : ITool
 {
     public ToolDefinition Definition { get; } = new(
         "news_search",
@@ -28,7 +28,7 @@ public sealed class NewsSearchTool(INewsSearchProvider provider) : ITool
                 return ToolResult.Failure("invalid_time_window", "within_hours must be between 1 and 8760.", stopTurn: true);
             var generalNews = arguments.TryGetProperty("general_news", out var generalValue) && generalValue.ValueKind == JsonValueKind.True;
             var results = await provider.SearchNewsAsync(query, 2, TimeSpan.FromHours(hours), generalNews, cancellationToken).ConfigureAwait(false);
-            foreach (var result in results) NewsArticleUrlAllowlist.Add(result.Url);
+            foreach (var result in results) (articleUrls ?? NewsArticleUrlAllowlist.ProcessSession).Add(result.Url);
             return ToolResult.Success(JsonSerializer.Serialize(results.Select(result => result with { Title = NewsTextPolicy.ConciseHeadline(result.Title) })));
         }
         catch (OperationCanceledException)

@@ -27,10 +27,24 @@ public static class NewsPublicationDatePolicy
 
     public static bool IsWithinRequestedWindow(DateTimeOffset now, PublicationDate date, TimeSpan window)
     {
+        return Classify(now, date, window) != PublicationRecency.OutsideLast24Hours;
+    }
+
+    public static PublicationRecency Classify(DateTimeOffset now, PublicationDate date, TimeSpan window)
+    {
         if (window <= TimeSpan.Zero || window > TimeSpan.FromDays(365))
             throw new ArgumentOutOfRangeException(nameof(window));
-        return date.HasExplicitTimeZone && date.HasTimeOfDay &&
-               date.Value <= now + FutureTolerance && date.Value >= now - window;
+        if (date.HasExplicitTimeZone && date.HasTimeOfDay)
+            return date.Value > now + FutureTolerance || date.Value < now - window
+                ? PublicationRecency.OutsideLast24Hours
+                : PublicationRecency.WithinLast24Hours;
+
+        var earliest = date.Value - (date.HasExplicitTimeZone ? TimeSpan.Zero : EarliestOffset);
+        var latest = date.Value + (date.HasExplicitTimeZone ? TimeSpan.Zero : LatestOffset) +
+            (date.HasTimeOfDay ? TimeSpan.Zero : TimeSpan.FromDays(1));
+        return latest < now - window || earliest > now + FutureTolerance
+            ? PublicationRecency.OutsideLast24Hours
+            : PublicationRecency.Unverified;
     }
 
 

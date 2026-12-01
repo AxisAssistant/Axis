@@ -43,7 +43,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("SearXNG adapter sends a bounded JSON query and parses results", SearXngSearchParsesResults),
     ("SearXNG news search requests news from the last day", SearXngNewsSearchFiltersRecentNews),
     ("SearXNG news snippets are bounded for the local context window", SearXngNewsSearchBoundsSnippets),
-    ("news results honor requested time window and exclude unknown dates", NewsSearchHonorsRequestedWindow),
+    ("news results honor requested time window and preserve imprecise dates as unverified", NewsSearchHonorsRequestedWindow),
     ("news headlines are concise and omit URLs", NewsHeadlinesAreConcise),
     ("news article reader extracts text and rejects local URLs", NewsArticleReaderIsBoundedAndRejectsLocalUrls),
 
@@ -665,13 +665,15 @@ static async Task NewsSearchHonorsRequestedWindow()
     var json = JsonSerializer.Serialize(new { results = new object[] {
         new { title = "Fresh", url = "https://example.com/fresh", content = "Fresh", publishedDate = now.AddHours(-2).ToString("O") },
         new { title = "Old", url = "https://example.com/old", content = "Old", publishedDate = now.AddDays(-3).ToString("O") },
+        new { title = "Unzoned recent", url = "https://example.com/unzoned", content = "Unzoned", publishedDate = now.AddHours(-1).ToString("yyyy-MM-dd'T'HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture) },
         new { title = "Unknown date", url = "https://example.com/unknown", content = "No date" }
     }});
     var handler = new StubHttpHandler(json);
     using var client = new HttpClient(handler);
     var results = await new SearXngWebSearchProvider(client).SearchNewsAsync("Japan economy", 5, TimeSpan.FromHours(12), true, default);
-    Equal(2, results.Count); // Keep undated results as unverified after SearXNG applies its time range.
+    Equal(3, results.Count); // Keep undated and imprecise-date results as unverified after SearXNG applies its time range.
     True(results.Any(result => result.Title == "Fresh"));
+    True(results.Any(result => result.Title == "Unzoned recent" && !result.HasExplicitPublicationTimeZone));
     True(results.All(result => result.Title != "Old"));
     True(Uri.UnescapeDataString(handler.RequestUri!.Query).Contains("gossip -celebrity -tabloid", StringComparison.Ordinal));
     True(handler.RequestUri.Query.Contains("time_range=day", StringComparison.Ordinal));
@@ -690,20 +692,41 @@ static async Task NewsArticleReaderIsBoundedAndRejectsLocalUrls()
 {
     var handler = new ArticleHtmlHandler("<html><nav>Nav</nav><article>Bear population rises &amp; spreads</article><script>noise</script></html>");
     using var client = new HttpClient(handler);
-    var search = new NewsSearchTool(new FixedNewsSearchProvider("https://example.com/bears"));
+    var allowlist = new NewsArticleUrlAllowlist();
+    var search = new NewsSearchTool(new FixedNewsSearchProvider("https://example.com/bears"), allowlist);
     var searchResult = await search.InvokeAsync(Arguments("{\"query\":\"bears\"}"), default);
     True(searchResult.Succeeded);
-    var tool = new ReadNewsArticleTool(client);
-    var bad = await tool.InvokeAsync(Arguments("{\"url\":\"http://127.0.0.1/private\"}"), default);
-    True(!bad.Succeeded);
-    var privateSearch = new NewsSearchTool(new FixedNewsSearchProvider("http://192.168.1.1/admin"));
+    var privateSearch = new NewsSearchTool(new FixedNewsSearchProvider("http://192.168.1.1/admin"), allowlist);
     await privateSearch.InvokeAsync(Arguments("{\"query\":\"bears\"}"), default);
-    var privateResult = await tool.InvokeAsync(Arguments("{\"url\":\"http://192.168.1.1/admin\"}"), default);
+    var privateTool = new ReadNewsArticleTool(client, allowlist, (_, _) => Task.FromResult(new[] { System.Net.IPAddress.Parse("192.168.1.1") }));
+    var bad = await privateTool.InvokeAsync(Arguments("{\"url\":\"http://127.0.0.1/private\"}"), default);
+    True(!bad.Succeeded);
+    var privateResult = await privateTool.InvokeAsync(Arguments("{\"url\":\"http://192.168.1.1/admin\"}"), default);
     True(!privateResult.Succeeded);
-    var result = await tool.InvokeAsync(Arguments("{\"url\":\"https://example.com/bears\"}"), default);
+    var publicTool = new ReadNewsArticleTool(client, allowlist, (_, _) => Task.FromResult(new[] { System.Net.IPAddress.Parse("93.184.216.34") }));
+    var result = await publicTool.InvokeAsync(Arguments("{\"url\":\"https://example.com/bears\"}"), default);
     True(result.Succeeded);
     True(result.Content.Contains("Bear population rises", StringComparison.Ordinal));
     True(!result.Content.Contains("noise", StringComparison.Ordinal));
+    True(result.Content.Length < 5_000);
+    Equal(PolicyOutcome.Allow, new DefaultPermissionPolicy().Evaluate(publicTool.Definition,
+        Arguments("{\"url\":\"https://example.com/20261130/1234567890\"}")).Outcome);
+
+    System.Text.Encoding.RegisterProvider(System.Text.CodePagesEncodingProvider.Instance);
+    var shiftJis = System.Text.Encoding.GetEncoding(932).GetBytes("<meta charset=\"Shift_JIS\"><article>熊が増えた</article>");
+    allowlist.Add("https://example.com/japanese");
+    using var japaneseClient = new HttpClient(new ArticleBytesHandler(shiftJis));
+    var japaneseTool = new ReadNewsArticleTool(japaneseClient, allowlist,
+        (_, _) => Task.FromResult(new[] { System.Net.IPAddress.Parse("93.184.216.34") }));
+    var japaneseResult = await japaneseTool.InvokeAsync(Arguments("{\"url\":\"https://example.com/japanese\"}"), default);
+    True(japaneseResult.Succeeded);
+    using var articleJson = JsonDocument.Parse(japaneseResult.Content);
+    True(articleJson.RootElement.GetProperty("content").GetString()!.Contains("熊が増えた", StringComparison.Ordinal));
+
+    allowlist.Add("https://example.com/old");
+    for (var index = 0; index < 501; index++) allowlist.Add($"https://example.com/article/{index}");
+    True(!allowlist.Contains("https://example.com/old"));
+    True(allowlist.Contains("https://example.com/article/500"));
 }
 
 static async Task SearXngNewsSearchPreservesPublicationDate()
@@ -816,6 +839,11 @@ static Task NewsDateFilterHandlesUnknownTimeZones()
     // A date-only value from yesterday (midnight reads as 36 hours ago) may still be within the window.
     Equal(PublicationRecency.Unverified, Classify(new DateTimeOffset(2026, 11, 29, 0, 0, 0, TimeSpan.Zero), false, timeOfDay: false));
     Equal(PublicationRecency.OutsideLast24Hours, Classify(new DateTimeOffset(2026, 11, 27, 0, 0, 0, TimeSpan.Zero), false, timeOfDay: false));
+
+    Equal(PublicationRecency.Unverified, NewsPublicationDatePolicy.Classify(now,
+        new PublicationDate(now.AddHours(-1), HasExplicitTimeZone: false, HasTimeOfDay: true), TimeSpan.FromHours(12)));
+    Equal(PublicationRecency.OutsideLast24Hours, NewsPublicationDatePolicy.Classify(now,
+        new PublicationDate(now.AddHours(-60), HasExplicitTimeZone: false, HasTimeOfDay: true), TimeSpan.FromHours(24)));
     return Task.CompletedTask;
 }
 
@@ -1298,6 +1326,15 @@ sealed class ArticleHtmlHandler(string html) : HttpMessageHandler
         Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
         {
             Content = new StringContent(html, System.Text.Encoding.UTF8, "text/html")
+        });
+}
+
+sealed class ArticleBytesHandler(byte[] bytes) : HttpMessageHandler
+{
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+        Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        {
+            Content = new ByteArrayContent(bytes) { Headers = { ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("text/html") } }
         });
 }
 
