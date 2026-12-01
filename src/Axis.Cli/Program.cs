@@ -107,6 +107,7 @@ while (true)
     if (text.Equals("/clear", StringComparison.OrdinalIgnoreCase))
     {
         transcript.Clear();
+        NewsArticleUrlAllowlist.ProcessSession.Clear();
         Console.WriteLine("Conversation cleared.");
         continue;
     }
@@ -182,7 +183,7 @@ while (true)
         };
         var japanTimeZone = TimeZoneInfo.FindSystemTimeZoneById("Tokyo Standard Time");
         var nowInJapan = TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, japanTimeZone);
-        inputMessages.Add(new("system", $"Current date and time in Japan: {nowInJapan:yyyy-MM-dd HH:mm} JST. Be concise and follow requested length. Do not expose reasoning; return only the answer. {(searchEnabled ? "For questions about news, headlines, current events, or latest developments, you MUST call news_search before answering. news_search asks the configured provider to prioritize the last 24 hours, but source dates may be absent or unreliable. For Japan news, search both concise English and Japanese queries (for example, 'Japan news today' and '日本 ニュース 今日') to broaden coverage. Use only facts explicitly present in returned article titles and snippets; never infer details or add background from memory. Link every headline directly to its returned URL. Do not claim a result is recent unless its source provides a publication date. If results do not establish one biggest story, say so and list a few results. Do not present older stories or general news-site homepages as today's headlines." : "Web search is unavailable in this session; do not claim to have checked current news or live web sources." )} Weather requests are not news: for any weather, forecast, temperature, rain or snow question, you MUST call weather_forecast and MUST NOT use web_search or news_search. Set days_ahead=1 for tomorrow and use the requested location."));
+        inputMessages.Add(new("system", $"Current date and time in Japan: {nowInJapan:yyyy-MM-dd HH:mm} JST. Be concise and follow requested length. Do not expose reasoning; return only the answer. {(searchEnabled ? "For questions about news, headlines, current events, or latest developments, you MUST call news_search before answering. news_search accepts within_hours (1-8760) for the user-requested publication window (default 24). Set within_hours when the user asks for a time range. Set general_news=true for broad headlines with no specific topic; leave it false for specific subjects. Source dates may be absent or unreliable. For Japan news, search both concise English and Japanese queries (for example, 'Japan news today' and '日本 ニュース 今日') to broaden coverage. Use only facts explicitly present in returned article titles and snippets; never infer details or add background from memory. Link every headline directly to its returned URL. Do not claim a result is recent unless its source provides a publication date. If results do not establish one biggest story, say so and list a few results. Do not present older stories or general news-site homepages as today's headlines." : "Web search is unavailable in this session; do not claim to have checked current news or live web sources." )} Weather requests are not news: for any weather, forecast, temperature, rain or snow question, you MUST call weather_forecast and MUST NOT use web_search or news_search. Set days_ahead=1 for tomorrow and use the requested location."));
         if (recalled.Count > 0)
         {
             Console.WriteLine($"[Using {recalled.Count} saved memory note(s).]");
@@ -197,9 +198,19 @@ while (true)
         var reply = await orchestrator.RespondAsync(inputMessages, text, turnCancellation.Token);
         var currentTurnMessages = reply.Transcript.Skip(priorMessageCount).ToArray();
         var weatherAnswer = FormatWeatherAnswer(currentTurnMessages);
-        var newsAnswer = weatherAnswer is null && IsNewsQuestion(text) ? FormatNewsAnswer(currentTurnMessages) : null;
-        var groundedAnswer = weatherAnswer ?? newsAnswer;
-        var finalAnswer = groundedAnswer ?? ComposeModelAnswer(reply, currentTurnMessages);
+        var requestedNewsWindow = GetRequestedNewsWindow(currentTurnMessages);
+        var hasReadArticle = currentTurnMessages.Any(message => message.ToolName == "read_news_article" && ToolSucceeded(message));
+        var hasFailedArticleRead = currentTurnMessages.Any(message => message.ToolName == "read_news_article" && !ToolSucceeded(message));
+        var newsAnswer = weatherAnswer is null && IsNewsQuestion(text) ? FormatNewsAnswer(currentTurnMessages, requestedNewsWindow) : null;
+        var failedNewsSearch = GetToolFailure(currentTurnMessages, "news_search");
+        var articleReadFailure = GetToolFailure(currentTurnMessages, "read_news_article");
+        var groundedAnswer = weatherAnswer ?? newsAnswer ?? (IsNewsQuestion(text) ? failedNewsSearch : null);
+        var modelAnswer = ComposeModelAnswer(reply, currentTurnMessages);
+        var finalAnswer = hasReadArticle && newsAnswer is not null
+            ? $"{modelAnswer.TrimEnd()}\n\n{newsAnswer}"
+            : hasFailedArticleRead && articleReadFailure is not null
+                ? $"{modelAnswer.TrimEnd()}\n\nI couldn't read the requested article: {articleReadFailure}"
+                : groundedAnswer ?? modelAnswer;
         // When the model produced no text and there is no grounded answer, only a canned notice was shown. That turn
         // is left out of the history, so neither empty text nor the notice is replayed to the model.
         if (groundedAnswer is not null || !string.IsNullOrWhiteSpace(reply.Content))
@@ -280,15 +291,46 @@ static bool ToolSucceeded(ConversationMessage toolMessage)
     }
 }
 
-static string? FormatNewsAnswer(IReadOnlyList<ConversationMessage> messages)
+static string? GetToolFailure(IReadOnlyList<ConversationMessage> messages, string toolName)
+{
+    foreach (var message in messages.Where(message => message.Role == "tool" && message.ToolName == toolName && !ToolSucceeded(message)))
+    {
+        try
+        {
+            using var envelope = JsonDocument.Parse(message.Content);
+            if (envelope.RootElement.TryGetProperty("content", out var content) && content.ValueKind == JsonValueKind.String)
+                return content.GetString();
+        }
+        catch (JsonException) { }
+    }
+    return null;
+}
+
+static TimeSpan GetRequestedNewsWindow(IReadOnlyList<ConversationMessage> messages)
+{
+    var calls = messages.Where(message => message.Role == "assistant")
+        .SelectMany(message => message.ToolCalls ?? Array.Empty<ModelToolCall>())
+        .Where(call => call.Name == "news_search").ToDictionary(call => call.Id);
+    var requestedHours = messages.Where(message => message.Role == "tool" && message.ToolName == "news_search" && ToolSucceeded(message))
+        .Select(message => calls.TryGetValue(message.ToolCallId ?? string.Empty, out var call) ? call : null)
+        .Where(call => call is not null)
+        .Select(call => call!.Arguments.ValueKind == JsonValueKind.Object && call.Arguments.TryGetProperty("within_hours", out var value) &&
+                        value.ValueKind == JsonValueKind.Number && value.TryGetDouble(out var hours) && hours is >= 1 and <= 8760
+            ? hours : 24d)
+        .DefaultIfEmpty(24)
+        .Max();
+    return TimeSpan.FromHours(requestedHours);
+}
+
+static string? FormatNewsAnswer(IReadOnlyList<ConversationMessage> messages, TimeSpan window)
 {
     var newsToolMessages = messages.Where(message => message.Role == "tool" && message.ToolName == "news_search").ToArray();
-    if (newsToolMessages.Length == 0)
+    if (!newsToolMessages.Any(ToolSucceeded))
         return null;
 
     var now = DateTimeOffset.UtcNow;
     var articles = new List<(string Title, string Url, string? Description, PublicationDate? PublishedAt, bool IsVerified)>();
-    var knownUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    var knownUrls = new HashSet<string>(StringComparer.Ordinal);
     foreach (var message in newsToolMessages)
     {
         try
@@ -317,12 +359,14 @@ static string? FormatNewsAnswer(IReadOnlyList<ConversationMessage> messages)
                     };
                 }
                 var recency = publishedAt is { } date
-                    ? NewsPublicationDatePolicy.Classify(now, date)
+                    ? NewsPublicationDatePolicy.Classify(now, date, window)
                     : PublicationRecency.Unverified;
-                if (recency == PublicationRecency.OutsideLast24Hours)
+                var outsideRequestedWindow = recency == PublicationRecency.OutsideLast24Hours;
+                if (outsideRequestedWindow)
                     continue;
                 if (!string.IsNullOrWhiteSpace(title) && !string.IsNullOrWhiteSpace(url) && knownUrls.Add(url))
-                    articles.Add((title, url, description, publishedAt, recency == PublicationRecency.WithinLast24Hours));
+                    articles.Add((title, url, description, publishedAt,
+                        publishedAt is { HasExplicitTimeZone: true, HasTimeOfDay: true } d && d.Value <= now.AddHours(1) && d.Value >= now - window));
             }
         }
         catch (JsonException)
@@ -332,13 +376,13 @@ static string? FormatNewsAnswer(IReadOnlyList<ConversationMessage> messages)
     }
 
     if (articles.Count == 0)
-        return "I couldn't verify any news articles published in the last 24 hours. Try a shorter or more specific query.";
+        return $"I couldn't verify any news articles within the requested {window.TotalHours:0.##} hour window. Try a shorter or more specific query.";
 
     // Verified articles first (OrderBy is stable, so search ranking is kept within each group).
     var shownArticles = articles.OrderByDescending(article => article.IsVerified).Take(4).ToArray();
     var output = new StringBuilder(shownArticles.All(article => article.IsVerified)
-        ? "I can't determine a single biggest story from search ranking alone. Here are articles with source dates in the last 24 hours:"
-        : "I can't verify that every result is from the last 24 hours because some sources omit dates or time zones. Here are matching search results:");
+        ? $"I can't determine a single biggest story from search ranking alone. Here are articles with source dates within the requested {window.TotalHours:0.##} hour window:"
+        : $"I can't verify that every result is within the requested {window.TotalHours:0.##} hour window because some sources omit dates or time zones. Here are matching search results:");
     foreach (var article in shownArticles)
     {
         output.AppendLine().Append("- ").Append(article.Title);
