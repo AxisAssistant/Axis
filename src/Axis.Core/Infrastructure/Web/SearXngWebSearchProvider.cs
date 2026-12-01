@@ -48,15 +48,25 @@ public sealed class SearXngWebSearchProvider : IWebSearchProvider, INewsSearchPr
     public async Task<IReadOnlyList<WebSearchResult>> SearchNewsAsync(string query, int resultCount, TimeSpan window, bool generalNews, CancellationToken cancellationToken)
     {
         if (window <= TimeSpan.Zero || window > TimeSpan.FromDays(365)) throw new ArgumentOutOfRangeException(nameof(window));
-        var effectiveQuery = generalNews ? query + " -gossip -celebrity -tabloid" : query;
+        var effectiveQuery = generalNews ? WithGossipExclusions(query) : query;
         var fallbackBase = BuildNewsFallbackQuery(query);
         var rangeDays = (int)Math.Ceiling(window.TotalDays);
         var results = await SearchCoreAsync(effectiveQuery, 5, true, rangeDays, cancellationToken).ConfigureAwait(false);
         var filtered = FilterByWindow(results, window);
         if (filtered.Count > 0) return filtered.Take(resultCount).ToArray();
-        var fallbackQuery = generalNews ? fallbackBase + " -gossip -celebrity -tabloid" : fallbackBase;
+        var fallbackQuery = generalNews ? WithGossipExclusions(fallbackBase) : fallbackBase;
         return fallbackQuery.Equals(effectiveQuery, StringComparison.OrdinalIgnoreCase) ? filtered :
             FilterByWindow(await SearchCoreAsync(fallbackQuery, 5, true, rangeDays, cancellationToken).ConfigureAwait(false), window).Take(resultCount).ToArray();
+    }
+
+    /// <summary>Adds the gossip exclusions only when the query stays within the provider limits with them.</summary>
+    private static string WithGossipExclusions(string query)
+    {
+        var extended = query + " -gossip -celebrity -tabloid";
+        return extended.Length <= MaxQueryLength &&
+               extended.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length <= MaxWords
+            ? extended
+            : query;
     }
 
     private static IReadOnlyList<WebSearchResult> FilterByWindow(IReadOnlyList<WebSearchResult> results, TimeSpan window) =>

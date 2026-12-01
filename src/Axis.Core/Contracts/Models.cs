@@ -32,6 +32,10 @@ public interface ILocalModel
     Task<ModelTurn> GenerateAsync(ModelRequest request, CancellationToken cancellationToken);
 }
 
-public sealed record AssistantReply(string Content, IReadOnlyList<ConversationMessage> Transcript, bool IsTruncated = false);
+public sealed record AssistantReply(
+    string Content,
+    IReadOnlyList<ConversationMessage> Transcript,
+    bool IsTruncated = false,
+    bool StoppedByToolFailure = false);
 
 public sealed class ModelProtocolException(string message) : Exception(message);
