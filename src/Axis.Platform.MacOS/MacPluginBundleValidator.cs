@@ -83,9 +83,10 @@ internal static class MacPluginBundleValidator
     private static void ValidateSandboxEntitlements(string output)
     {
         var start = output.IndexOf("<plist", StringComparison.Ordinal);
-        var end = output.IndexOf("</plist>", start, StringComparison.Ordinal);
-        if (start < 0 || end < 0)
+        if (start < 0)
             throw new UnauthorizedAccessException("The plugin code signature has no readable entitlement list.");
+        var end = output.IndexOf("</plist>", start, StringComparison.Ordinal);
+        if (end < 0) throw new UnauthorizedAccessException("The plugin code signature has no readable entitlement list.");
         end += "</plist>".Length;
         var settings = new XmlReaderSettings { DtdProcessing = DtdProcessing.Ignore, XmlResolver = null, MaxCharactersInDocument = 64 * 1024 };
         using var stringReader = new StringReader(output[start..end]);
