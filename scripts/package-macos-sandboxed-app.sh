@@ -36,6 +36,7 @@ mkdir -p "$OUTPUT_DIR"
 rm -rf "$BUNDLE"
 mkdir -p "$BUNDLE/Contents/MacOS"
 cp -R "$SOURCE_DIR/." "$BUNDLE/Contents/MacOS/"
+find "$BUNDLE/Contents/MacOS" -type f -name '*.pdb' -delete
 chmod u+x "$BUNDLE/Contents/MacOS/$APP_NAME"
 
 cat > "$BUNDLE/Contents/Info.plist" <<PLIST
