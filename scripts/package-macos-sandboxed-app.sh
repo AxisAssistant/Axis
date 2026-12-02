@@ -75,7 +75,6 @@ while IFS= read -r -d '' CANDIDATE; do
     codesign --force --sign "$SIGNING_IDENTITY" "$CANDIDATE"
   fi
 done < <(find "$BUNDLE/Contents/MacOS" -type f -print0)
-codesign --force --sign "$SIGNING_IDENTITY" --entitlements "$ENTITLEMENTS" "$EXECUTABLE"
-codesign --force --sign "$SIGNING_IDENTITY" "$BUNDLE"
+codesign --force --sign "$SIGNING_IDENTITY" --entitlements "$ENTITLEMENTS" "$BUNDLE"
 codesign --verify --deep --strict --verbose=2 "$BUNDLE"
 echo "Packaged signed App Sandbox helper: $BUNDLE"
