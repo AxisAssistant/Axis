@@ -8,7 +8,7 @@ This repository is starting from the requirements in [AI_ASSISTANT_SPEC.md](AI_A
 - Environment inspected: Windows host, Node.js 24, system .NET SDK 9.0.321. Python launcher is inaccessible; WMI/CIM hardware queries are denied. No local model runtime was found on PATH.
 - Architecture and staged plan: [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md); core invariants and limits: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 - Core contracts, orchestrator shell, deterministic execution gateway, OpenAI-compatible local HTTP adapter and text CLI are implemented. Explicitly saved memories persist in SQLite; the model can also call a read-only text-file tool and a locally hosted SearXNG search service. The automated checks cover these components.
-- Ollama and `qwen3.5:4b` have been confirmed by the user as working with Axis. The CLI supports MCP plugin registration and management. On Windows, existing file, search and weather tools are served by an isolated MCP helper and brokered back through Axis. macOS now has a signed App Sandbox bundle launcher for MCP plugins and the built-in helper; the macOS-only isolation tests must still pass on macOS CI and be checked on a physical Mac. Voice, desktop UI and computer control are not implemented yet.
+- Ollama and `qwen3.5:4b` have been confirmed by the user as working with Axis. The CLI supports MCP plugin registration and management. On Windows, existing file, search and weather tools are served by an isolated MCP helper and brokered back through Axis. macOS has a signed App Sandbox bundle launcher for MCP plugins and the built-in helper; macOS CI verifies file/network denial and gateway brokering, with a physical Mac run still needed before release. Voice, desktop UI and computer control are not implemented yet.
 
 ## Architecture direction
 
@@ -41,6 +41,8 @@ From a shell on macOS:
 The launcher verifies Ollama and the selected model, builds Axis, then starts the CLI. Search is disabled by default. Add `-WithSearch` (Windows) or `--with-search` (macOS) to be asked separately about Docker/SearXNG; if declined or unavailable, Axis runs without search. It defaults to `qwen3.5:4b`; override with `.\run-axis.ps1 -ModelName <installed-model>` (Windows) or `./run-axis.sh --model <installed-model>` (macOS). When enabled, SearXNG binds to `127.0.0.1:8888` and Docker creates a private secret in ignored `searxng/.env`. Stop optional containers with `./searxng/stop.ps1` (Windows) or `./searxng/stop.sh` (macOS); persistent volumes are preserved.
 
 The manual configuration below is also available if you prefer to launch Axis directly.
+
+On macOS, `run-axis.sh` publishes the built-in MCP helper as a self-contained apphost and packages it with an ad-hoc App Sandbox signature for development. Production builds can set `AXIS_MACOS_SIGNING_IDENTITY`. For notarization, configure an Xcode `notarytool` Keychain profile and run `scripts/notarize-macos-app.sh <app-bundle>` with `AXIS_MACOS_NOTARY_PROFILE`; never commit signing or notarization credentials. See [macOS plugin isolation](docs/MACOS_PLUGIN_SANDBOX_DESIGN.md).
 
 ### MCP plugin management
 

@@ -67,14 +67,21 @@ cat > "$ENTITLEMENTS" <<'PLIST'
 PLIST
 plutil -lint "$BUNDLE/Contents/Info.plist" "$ENTITLEMENTS" >/dev/null
 SIGNING_IDENTITY="${AXIS_MACOS_SIGNING_IDENTITY:--}"
+codesign_with_identity() {
+  if [[ "$SIGNING_IDENTITY" == "-" ]]; then
+    codesign --force --sign "$SIGNING_IDENTITY" "$@"
+  else
+    codesign --force --sign "$SIGNING_IDENTITY" --options runtime --timestamp "$@"
+  fi
+}
 # Sign native code from the inside out. `--deep` during signing also treats some
 # .NET browser-WASM asset directories as nested code, which codesign rejects.
 while IFS= read -r -d '' CANDIDATE; do
   [[ "$CANDIDATE" == "$EXECUTABLE" ]] && continue
   if file -b "$CANDIDATE" | grep -q 'Mach-O'; then
-    codesign --force --sign "$SIGNING_IDENTITY" "$CANDIDATE"
+    codesign_with_identity "$CANDIDATE"
   fi
 done < <(find "$BUNDLE/Contents/MacOS" -type f -print0)
-codesign --force --sign "$SIGNING_IDENTITY" --entitlements "$ENTITLEMENTS" "$BUNDLE"
+codesign_with_identity --entitlements "$ENTITLEMENTS" "$BUNDLE"
 codesign --verify --deep --strict --verbose=2 "$BUNDLE"
 echo "Packaged signed App Sandbox helper: $BUNDLE"
