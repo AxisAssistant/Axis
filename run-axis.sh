@@ -23,6 +23,7 @@ elif [[ -x "$HOME/.dotnet/dotnet" ]] && "$HOME/.dotnet/dotnet" --list-sdks | gre
 elif command -v dotnet >/dev/null 2>&1 && dotnet --list-sdks | grep -Eq '(^|[[:space:]])10\.[0-9]+\.[0-9]+'; then DOTNET_BIN="$(command -v dotnet)"
 fi
 if [[ -z "$DOTNET_BIN" ]]; then echo "A .NET 10 SDK is required. Run ./install-macos.sh." >&2; exit 1; fi
+export DOTNET_ROOT="$(python3 -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve().parent)' "$DOTNET_BIN")"
 
 AUTHORITY="$(printf '%s' "$MODEL_ENDPOINT" | sed -E 's#^(https?://[^/]+).*#\1#')"
 OLLAMA_TAGS=""
@@ -74,4 +75,8 @@ REASONING_EFFORT="${AXIS_MODEL_REASONING_EFFORT:-}"
 if [[ -z "${REASONING_EFFORT//[[:space:]]/}" && "$THINKING_ENABLED" == false ]]; then export AXIS_MODEL_REASONING_EFFORT=none; fi
 cd "$REPO_ROOT"
 "$DOTNET_BIN" build "$REPO_ROOT/Axis.sln" --verbosity minimal
+"$REPO_ROOT/scripts/package-macos-sandboxed-app.sh" \
+  "$REPO_ROOT/src/Axis.BuiltinMcpServer/bin/Debug/net10.0" \
+  "Axis.BuiltinMcpServer" "axis.builtin.tools" \
+  "$REPO_ROOT/src/Axis.Cli/bin/Debug/net10.0"
 exec "$DOTNET_BIN" run --project "$REPO_ROOT/src/Axis.Cli/Axis.Cli.csproj" --no-build

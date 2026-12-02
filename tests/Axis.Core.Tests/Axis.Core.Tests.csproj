@@ -12,6 +12,12 @@
     <ProjectReference Include="..\..\src\Axis.Core\Axis.Core.csproj" />
     <ProjectReference Include="..\..\src\Axis.BuiltinMcpServer\Axis.BuiltinMcpServer.csproj" />
     <ProjectReference Include="..\..\src\Axis.Platform.Windows\Axis.Platform.Windows.csproj" Condition="$([MSBuild]::IsOSPlatform('Windows'))" />
+    <ProjectReference Include="..\..\src\Axis.Platform.MacOS\Axis.Platform.MacOS.csproj" Condition="$([MSBuild]::IsOSPlatform('OSX'))" />
+    <ProjectReference Include="..\Axis.MacSandboxProbe\Axis.MacSandboxProbe.csproj" Condition="$([MSBuild]::IsOSPlatform('OSX'))" />
   </ItemGroup>
+
+  <PropertyGroup Condition="$([MSBuild]::IsOSPlatform('OSX'))">
+    <DefineConstants>$(DefineConstants);AXIS_MACOS</DefineConstants>
+  </PropertyGroup>
 
 </Project>

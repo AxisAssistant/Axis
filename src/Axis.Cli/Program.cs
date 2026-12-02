@@ -92,7 +92,9 @@ await using var builtinMcpHost = pluginProcessLauncher is IBrokeredPluginProcess
 if (builtinMcpHost is not null)
 {
     var startTool = new BuiltinMcpStartupTool(builtinMcpHost, executionRegistry, tools,
-        Path.Combine(AppContext.BaseDirectory, "Axis.BuiltinMcpServer.dll"));
+        OperatingSystem.IsMacOS()
+            ? Path.Combine(AppContext.BaseDirectory, "Axis.BuiltinMcpServer.app", "Contents", "MacOS", "Axis.BuiltinMcpServer")
+            : Path.Combine(AppContext.BaseDirectory, "Axis.BuiltinMcpServer.dll"));
     var startupRegistry = new ToolRegistry([startTool]);
     var startupGateway = new ExecutionGateway(startupRegistry, permissionPolicy, approval);
     var result = await startupGateway.ExecuteAsync(new(startTool.Definition.Name, ToArguments(new { })), CancellationToken.None);

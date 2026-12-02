@@ -19,6 +19,9 @@ using Microsoft.Data.Sqlite;
 #if WINDOWS
 using Axis.Platform.Windows;
 #endif
+#if AXIS_MACOS
+using Axis.Platform.MacOS;
+#endif
 
 var tests = new (string Name, Func<Task> Run)[]
 {
@@ -104,6 +107,10 @@ var tests = new (string Name, Func<Task> Run)[]
 #if WINDOWS
     ,("Windows plugin child process has a verified AppContainer token", WindowsPluginProcessIsSandboxed)
     ,("built-in MCP helper brokers tools through gateway authorization", BuiltinMcpHelperUsesGateway)
+#endif
+#if AXIS_MACOS
+    ,("macOS signed plugin bundles cannot read user files or access the network", MacSandboxDeniesFilesAndNetwork)
+    ,("macOS built-in MCP helper brokers tools through gateway authorization", MacBuiltinMcpHelperUsesGateway)
 #endif
 };
 
@@ -2097,6 +2104,72 @@ static async Task BuiltinMcpHelperUsesGateway()
         }
     }
     finally { await launcher.RemoveProfileAsync(BuiltinMcpToolHost.PluginId, CancellationToken.None); }
+}
+#endif
+
+#if AXIS_MACOS
+static async Task MacSandboxDeniesFilesAndNetwork()
+{
+    const string pluginId = "axis.tests.sandbox-probe";
+    var executable = Path.Combine(AppContext.BaseDirectory, "Axis.MacSandboxProbe.app", "Contents", "MacOS", "Axis.MacSandboxProbe");
+    var supportDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "AxisSandboxProbe");
+    Directory.CreateDirectory(supportDirectory);
+    var filePath = Path.Combine(supportDirectory, Guid.NewGuid().ToString("N") + ".txt");
+    await File.WriteAllTextAsync(filePath, "outside the plugin container");
+    using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+    listener.Start();
+    var port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+    var launcher = new MacPluginProcessLauncher();
+    try
+    {
+        var manifest = new PluginManifest(pluginId, "macOS sandbox probe", "1.0", "Test-only signed bundle.",
+            new PluginProcessLaunchSpec(executable, [filePath, port.ToString(System.Globalization.CultureInfo.InvariantCulture)]),
+            Array.Empty<PluginPermission>());
+        await using var process = await launcher.StartAsync(manifest, CancellationToken.None);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var outputTask = new StreamReader(process.StandardOutput, leaveOpen: true).ReadToEndAsync(timeout.Token);
+        await process.WaitForExitAsync(timeout.Token);
+        var output = await outputTask;
+        True(process.IsSandboxed);
+        True(output.Contains("file=denied", StringComparison.Ordinal));
+        True(output.Contains("network=denied", StringComparison.Ordinal));
+        True(!listener.Pending());
+    }
+    finally
+    {
+        await launcher.RemoveProfileAsync(pluginId, CancellationToken.None);
+        try { File.Delete(filePath); } catch (IOException) { }
+        try { Directory.Delete(supportDirectory); } catch (IOException) { }
+    }
+}
+
+static async Task MacBuiltinMcpHelperUsesGateway()
+{
+    const string pluginId = BuiltinMcpToolHost.PluginId;
+    var readTool = new FakeTool(Definition(ToolRisk.ReadOnly), ToolResult.Success("read result"));
+    var writeDefinition = new ToolDefinition("sample_write", "A consequential test action.",
+        new ToolInputSchema(new Dictionary<string, ToolValueType> { ["text"] = ToolValueType.String }, new HashSet<string> { "text" }),
+        ToolRisk.SignificantSystemChange);
+    var writeTool = new FakeTool(writeDefinition, ToolResult.Success("write result"));
+    var launcher = new MacPluginProcessLauncher();
+    var helperPath = Path.Combine(AppContext.BaseDirectory, "Axis.BuiltinMcpServer.app", "Contents", "MacOS", "Axis.BuiltinMcpServer");
+    try
+    {
+        await using (var host = new BuiltinMcpToolHost(launcher, [readTool, writeTool]))
+        {
+            var wrappers = await host.StartAsync(helperPath, CancellationToken.None);
+            var approval = new FakeApproval(false);
+            var gateway = new ExecutionGateway(new ToolRegistry(wrappers), new DefaultPermissionPolicy(), approval);
+            var allowed = await gateway.ExecuteAsync(new("sample", Arguments("{\"text\":\"ok\"}")), CancellationToken.None);
+            var denied = await gateway.ExecuteAsync(new("sample_write", Arguments("{\"text\":\"no\"}")), CancellationToken.None);
+            True(allowed.Succeeded);
+            Equal(1, readTool.InvocationCount);
+            True(!denied.Succeeded);
+            Equal(0, writeTool.InvocationCount);
+            Equal(1, approval.RequestCount);
+        }
+    }
+    finally { await launcher.RemoveProfileAsync(pluginId, CancellationToken.None); }
 }
 #endif
 

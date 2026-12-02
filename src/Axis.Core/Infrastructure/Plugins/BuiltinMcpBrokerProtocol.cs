@@ -8,6 +8,8 @@ public sealed record BuiltinMcpToolDescriptor(string Name, string Description, J
 
 public sealed record BuiltinMcpBrokerInitialization(IReadOnlyList<BuiltinMcpToolDescriptor> Tools);
 
+public sealed record BuiltinMcpBrokerHello(string Token);
+
 public sealed record BuiltinMcpBrokerRequest(string Id, string Name, JsonElement Arguments);
 
 public sealed record BuiltinMcpBrokerResponse(string Id, bool Succeeded, string Content, string? ErrorCode = null, bool StopTurn = false);

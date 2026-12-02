@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Net.Sockets;
 using Axis.Core.Infrastructure.Plugins;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -11,12 +12,37 @@ return await RunAsync(args);
 
 static async Task<int> RunAsync(string[] arguments)
 {
-    if (arguments.Length != 3 || arguments[0] != "--builtin-mcp-server" ||
-        !TryParseHandle(arguments[1], out var hostToChildHandle) || !TryParseHandle(arguments[2], out var childToHostHandle))
+    if (arguments.Length == 3 && arguments[0] == "--builtin-mcp-server" &&
+        TryParseHandle(arguments[1], out var hostToChildHandle) && TryParseHandle(arguments[2], out var childToHostHandle))
+    {
+        await using var hostToChild = new FileStream(new SafeFileHandle(hostToChildHandle, ownsHandle: true), FileAccess.Read, 4096, isAsync: false);
+        await using var childToHost = new FileStream(new SafeFileHandle(childToHostHandle, ownsHandle: true), FileAccess.Write, 4096, isAsync: false);
+        return await RunMcpServerAsync(hostToChild, childToHost).ConfigureAwait(false);
+    }
+
+    if (arguments.Length != 1 || arguments[0] != "--builtin-mcp-server" ||
+        string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("AXIS_MCP_BROKER_SOCKET")) ||
+        string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("AXIS_MCP_BROKER_TOKEN")))
         return 2;
 
-    await using var hostToChild = new FileStream(new SafeFileHandle(hostToChildHandle, ownsHandle: true), FileAccess.Read, 4096, isAsync: false);
-    await using var childToHost = new FileStream(new SafeFileHandle(childToHostHandle, ownsHandle: true), FileAccess.Write, 4096, isAsync: false);
+    var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+    try
+    {
+        await socket.ConnectAsync(new UnixDomainSocketEndPoint(Environment.GetEnvironmentVariable("AXIS_MCP_BROKER_SOCKET")!), CancellationToken.None).ConfigureAwait(false);
+        await using var broker = new NetworkStream(socket, ownsSocket: true);
+        await BuiltinMcpBrokerProtocol.WriteAsync(broker,
+            new BuiltinMcpBrokerHello(Environment.GetEnvironmentVariable("AXIS_MCP_BROKER_TOKEN")!), CancellationToken.None).ConfigureAwait(false);
+        return await RunMcpServerAsync(broker, broker).ConfigureAwait(false);
+    }
+    catch
+    {
+        socket.Dispose();
+        return 3;
+    }
+}
+
+static async Task<int> RunMcpServerAsync(Stream hostToChild, Stream childToHost)
+{
     var initialization = await BuiltinMcpBrokerProtocol.ReadAsync<BuiltinMcpBrokerInitialization>(hostToChild, CancellationToken.None).ConfigureAwait(false);
     if (initialization is null || initialization.Tools.Count == 0)
         return 2;

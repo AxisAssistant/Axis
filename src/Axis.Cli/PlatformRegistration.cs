@@ -12,6 +12,10 @@ internal static class PlatformRegistration
         if (OperatingSystem.IsWindows())
             return new Axis.Platform.Windows.WindowsPlatformAdapter();
 #endif
+#if AXIS_MACOS
+        if (OperatingSystem.IsMacOS())
+            return new Axis.Platform.MacOS.MacPlatformAdapter();
+#endif
         if (OperatingSystem.IsMacOS())
             return new NullPlatformAdapter("macOS", "macOS platform adapter is planned after Windows.");
         if (OperatingSystem.IsLinux())

@@ -23,7 +23,7 @@ src/
     Contracts/Platform/      ← OS capability interfaces and availability contracts
     Contracts/Plugins/       ← Out-of-process plugin manifest and host contracts
   Axis.Platform.Windows/     ← net10.0-windows
-  Axis.Platform.MacOS/       ← net10.0 / P/Invoke (planned)
+  Axis.Platform.MacOS/       ← net10.0; signed App Sandbox MCP plugin launcher (other adapters planned)
   Axis.Desktop/              ← Avalonia UI (planned)
   Axis.Cli/                  ← Detects OS at startup and registers the matching Platform adapter
 ```

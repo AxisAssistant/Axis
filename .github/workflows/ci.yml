@@ -25,5 +25,22 @@ jobs:
       - name: Restore and Build
         run: dotnet build Axis.sln --configuration Release
 
+      - name: Package macOS sandboxed helpers
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          scripts/package-macos-sandboxed-app.sh \
+            src/Axis.BuiltinMcpServer/bin/Release/net10.0 \
+            Axis.BuiltinMcpServer axis.builtin.tools \
+            src/Axis.Cli/bin/Release/net10.0
+          scripts/package-macos-sandboxed-app.sh \
+            src/Axis.BuiltinMcpServer/bin/Release/net10.0 \
+            Axis.BuiltinMcpServer axis.builtin.tools \
+            tests/Axis.Core.Tests/bin/Release/net10.0
+          scripts/package-macos-sandboxed-app.sh \
+            tests/Axis.MacSandboxProbe/bin/Release/net10.0 \
+            Axis.MacSandboxProbe axis.tests.sandbox-probe \
+            tests/Axis.Core.Tests/bin/Release/net10.0
+
       - name: Run Core Tests
         run: dotnet run --project tests/Axis.Core.Tests --configuration Release --no-build
