@@ -59,7 +59,7 @@ var dataDirectory = Environment.GetEnvironmentVariable("AXIS_DATA_DIR");
 if (string.IsNullOrWhiteSpace(dataDirectory))
     dataDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Axis", "data");
 var memory = new SqliteMemoryStore(Path.Combine(dataDirectory, "memory.db"));
-var pluginCatalog = new PluginCatalogStore(Path.Combine(dataDirectory, "plugins.db"));
+var pluginCatalog = new PluginCatalogStore(Path.Combine(dataDirectory, "plugins.db"), Console.Error.WriteLine);
 var pluginProcessLauncher = PlatformRegistration.CreatePluginProcessLauncher();
 await using var pluginHost = new PluginHost(pluginProcessLauncher);
 var searchEnabled = SearchToolRegistration.IsEnabled(
@@ -90,7 +90,7 @@ var pluginAdminRegistry = new ToolRegistry([
     new PluginInstallTool(pluginCatalog, permitNewGrants: true),
     new PluginStartTool(pluginRuntime),
     new PluginStopTool(pluginRuntime),
-    new PluginUninstallTool(pluginCatalog, pluginRuntime)
+    new PluginUninstallTool(pluginCatalog, pluginRuntime, pluginProcessLauncher)
 ]);
 var pluginAdminGateway = new ExecutionGateway(pluginAdminRegistry, permissionPolicy, approval);
 foreach (var installedPlugin in pluginCatalog.ListInstalled())
@@ -253,12 +253,26 @@ while (true)
                     }
                     var installToolName = decision.RequiresUserApproval ? "plugin_install_with_grants" : "plugin_install";
                     var manifestHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(manifestBytes));
-                    result = await pluginAdminGateway.ExecuteAsync(new(installToolName, ToArguments(new { manifest_path = path, manifest_sha256 = manifestHash })), CancellationToken.None);
-                    if (result.Succeeded)
+                    var installResult = await pluginAdminGateway.ExecuteAsync(new(installToolName, ToArguments(new { manifest_path = path, manifest_sha256 = manifestHash })), CancellationToken.None);
+                    result = installResult;
+                    if (installResult.Succeeded)
                     {
+                        Console.WriteLine(installResult.Content);
                         if (wasRunning)
-                            await pluginAdminGateway.ExecuteAsync(new("plugin_stop", ToArguments(new { plugin_id = manifest.Id })), CancellationToken.None);
+                        {
+                            var stopResult = await pluginAdminGateway.ExecuteAsync(new("plugin_stop", ToArguments(new { plugin_id = manifest.Id })), CancellationToken.None);
+                            if (!stopResult.Succeeded)
+                            {
+                                Console.WriteLine($"Plugin installed, but its existing session was not stopped: {stopResult.Content}");
+                                continue;
+                            }
+                        }
                         result = await pluginAdminGateway.ExecuteAsync(new("plugin_start", ToArguments(new { plugin_id = manifest.Id })), CancellationToken.None);
+                        if (!result.Succeeded)
+                        {
+                            Console.WriteLine($"Plugin installed, but was not started ({result.ErrorCode}): {result.Content}");
+                            continue;
+                        }
                     }
                     break;
                 }
@@ -288,6 +302,7 @@ while (true)
 
     try
     {
+        await pluginRuntime.ReconcileExitedSessionsAsync(CancellationToken.None);
         var recalled = memory.Search(text);
         var inputMessages = new List<ConversationMessage>
         {
@@ -488,8 +503,6 @@ sealed class ConsoleApproval : IUserApproval
         CancellationToken cancellationToken)
     {
         Console.WriteLine($"Confirmation required: {tool.Name} — {reason}");
-        if (tool.Name == "plugin_start")
-            Console.WriteLine("The plugin process is not OS-sandboxed and may access resources available to the current user.");
         Console.WriteLine(arguments.GetRawText());
         Console.Write("Approve? Type yes: ");
         return Task.FromResult(string.Equals(Console.ReadLine(), "yes", StringComparison.OrdinalIgnoreCase));

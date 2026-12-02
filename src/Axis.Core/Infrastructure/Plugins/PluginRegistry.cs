@@ -50,7 +50,12 @@ internal static class PluginManifestValidator
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(manifest.Id);
         ArgumentException.ThrowIfNullOrWhiteSpace(manifest.Name);
+        if (manifest.Name.Length > 512)
+            throw new ArgumentException("Plugin names must not exceed 512 characters.", nameof(manifest));
         ArgumentException.ThrowIfNullOrWhiteSpace(manifest.Version);
+        ArgumentException.ThrowIfNullOrWhiteSpace(manifest.Description);
+        if (manifest.Description.Length > 2048)
+            throw new ArgumentException("Plugin descriptions must not exceed 2048 characters.", nameof(manifest));
         ArgumentNullException.ThrowIfNull(manifest.Launch);
         ArgumentException.ThrowIfNullOrWhiteSpace(manifest.Launch.Command);
         if (manifest.Launch.Arguments is null || manifest.Launch.Arguments.Any(argument => argument is null))

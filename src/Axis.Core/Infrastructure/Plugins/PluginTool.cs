@@ -28,7 +28,6 @@ public sealed class PluginTool : ITool
     {
         _session = session ?? throw new ArgumentNullException(nameof(session));
         ArgumentNullException.ThrowIfNull(remoteTool);
-        var risk = GetAxisRisk(session.Manifest, remoteTool);
         var classifiedRisk = session.Manifest.ToolClassifications?.FirstOrDefault(item =>
             string.Equals(item.Name, remoteTool.Name, StringComparison.OrdinalIgnoreCase))?.Risk ?? ToolRisk.SignificantSystemChange;
         var classification = session.Manifest.ToolClassifications?.FirstOrDefault(item =>
@@ -36,6 +35,10 @@ public sealed class PluginTool : ITool
         var schema = PluginSchemaConverter.ToGatewaySchema(remoteTool.InputSchema);
         if (classification?.ExternalDataArguments?.Any(name => !schema.Properties.ContainsKey(name)) == true)
             throw new ArgumentException($"Tool '{remoteTool.Name}' external-data argument classification refers to an undeclared property.", nameof(remoteTool));
+        _permissions = session.Manifest.RequiredPermissions
+            .Where(permission => string.Equals(permission.Scope, remoteTool.Name, StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+        var risk = _permissions.Length == 0 ? ToolRisk.SignificantSystemChange : GetAxisRisk(session.Manifest, remoteTool);
         Definition = new ToolDefinition(
             remoteTool.Name,
             remoteTool.Description ?? "",
@@ -43,16 +46,8 @@ public sealed class PluginTool : ITool
             risk,
             ExternalDataArguments: classification?.ExternalDataArguments);
         Schemas.Add(Definition, remoteTool.InputSchema.GetRawText());
-        _permissions = session.Manifest.RequiredPermissions
-            .Where(permission => string.Equals(permission.Scope, remoteTool.Name, StringComparison.OrdinalIgnoreCase))
-            .ToArray();
-        // MCP owns the tool list and schema. A manifest may therefore have no
-        // scope entry for a discovered tool; that tool receives the conservative
-        // confirmation-required risk above. If the manifest does declare scopes,
-        // however, every scoped tool must match one so target restrictions cannot
-        // be silently skipped.
-        if (_permissions.Length == 0 && session.Manifest.RequiredPermissions.Count > 0)
-            throw new ArgumentException($"Tool '{remoteTool.Name}' has no matching locally configured permission scope.", nameof(remoteTool));
+        // MCP owns discovery. Any tool without a locally declared permission
+        // scope stays available only behind per-call confirmation.
         if (_permissions.Any(permission => permission.Risk != classifiedRisk))
             throw new ArgumentException($"Tool '{remoteTool.Name}' classification does not match its configured permission.", nameof(remoteTool));
     }
@@ -86,7 +81,10 @@ public sealed class PluginTool : ITool
     {
         if (permission.Target is null) return true;
         if (definition.ExternalDataArguments is null) return false;
-        return definition.ExternalDataArguments.Any(name =>
+        if (definition.ExternalDataArguments.Count == 0) return false;
+        // A target grant applies to every declared external-data argument. Matching
+        // only one argument would let an unrelated source/destination bypass it.
+        return definition.ExternalDataArguments.All(name =>
             arguments.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String &&
             string.Equals(value.GetString(), permission.Target, StringComparison.OrdinalIgnoreCase));
     }

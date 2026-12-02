@@ -15,6 +15,7 @@ using Axis.Core.Infrastructure.Web;
 using Axis.Core.Infrastructure.Weather;
 using Axis.Core.Infrastructure.Plugins;
 using Axis.Core.Models;
+using Microsoft.Data.Sqlite;
 
 var tests = new (string Name, Func<Task> Run)[]
 {
@@ -81,12 +82,14 @@ var tests = new (string Name, Func<Task> Run)[]
     ("plugin permission evaluator rejects invalid arguments", PluginPermissionEvaluatorRejectsInvalidArguments),
     ("plugin registry validates and tracks manifests", PluginRegistryTracksManifests),
     ("plugin catalog persists manifests and permission grants", PluginCatalogPersistsInstallation),
+    ("plugin catalog skips corrupt manifests and can uninstall them by key", PluginCatalogRecoversFromCorruptManifest),
     ("plugin catalog uses owner-only storage directory on Unix", PluginCatalogProtectsDirectoryOnUnix),
     ("plugin installation asks through the gateway for new permissions", PluginInstallRequiresGatewayApprovalForNewPermissions),
     ("plugin start and stop update gateway registry and model tools", PluginStartStopUpdatesToolSet),
     ("plugin manifest JSON example can be loaded", PluginManifestJsonLoads),
     ("plugin manifest files reject FIFOs and enforce a size limit", PluginManifestFilesAreBoundedRegularFiles),
     ("plugin tool calls pass through gateway and reject out-of-scope targets", PluginToolEnforcesRuntimePermissions),
+    ("plugins without a declared tool permission require approval on every call", PluginToolsWithoutPermissionRequireApproval),
     ("orchestrator exposes active plugin tools to the model", OrchestratorExposesPluginTools),
     ("plugin host negotiates MCP stdio and surfaces errors with bounded results", PluginHostRunsMcpProcess),
     ("plugin startup failures are returned and crashed plugins can be restarted", PluginRuntimeRecoversFailedStartsAndSessions),
@@ -1633,6 +1636,12 @@ static async Task PluginInstallAutonomousWhenCovered()
         var autonomous = await Gateway(sandboxedInstaller, approval).ExecuteAsync(new(sandboxedInstaller.Definition.Name, args), default);
         True(autonomous.Succeeded);
         Equal(0, approval.RequestCount);
+
+        var unsandboxedInstaller = new PluginInstallTool(catalog, permitNewGrants: false, allowAutonomousCoveredInstall: false);
+        var confirmedApproval = new FakeApproval(true);
+        var confirmed = await Gateway(unsandboxedInstaller, confirmedApproval).ExecuteAsync(new(unsandboxedInstaller.Definition.Name, args), default);
+        True(confirmed.Succeeded);
+        Equal(1, confirmedApproval.RequestCount);
     }
     finally { if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true); }
 }
@@ -1748,13 +1757,19 @@ static async Task PluginManifestJsonLoads()
     Equal("echo", manifest!.ToolClassifications!.Single().Name);
     Equal(ToolRisk.ReadOnly, manifest.ToolClassifications!.Single().Risk);
 
+    var omittedClassificationRisk = json.Replace("\"Name\":\"echo\",\"Risk\":\"ReadOnly\"", "\"Name\":\"echo\"");
+    Throws<JsonException>(() => PluginManifestJson.Deserialize(omittedClassificationRisk));
+    var omittedPermissionRisk = json.Replace("\"Scope\":\"echo\",\"Risk\":\"ReadOnly\"", "\"Scope\":\"echo\"");
+    Throws<JsonException>(() => PluginManifestJson.Deserialize(omittedPermissionRisk));
+    var numericRisk = json.Replace("\"Risk\":\"ReadOnly\"", "\"Risk\":0");
+    Throws<JsonException>(() => PluginManifestJson.Deserialize(numericRisk));
+
     using var argumentlessSchema = JsonDocument.Parse("{\"type\":\"object\"}");
     var emptyArguments = PluginSchemaConverter.ToGatewaySchema(argumentlessSchema.RootElement);
     Equal(0, emptyArguments.Properties.Count);
 
     const string missingArguments = """{"Id":"example.bad","Name":"Bad plugin","Version":"1.0.0","Description":"Missing arguments.","Launch":{"Command":"example-plugin"},"RequiredPermissions":[]}""";
-    var invalid = PluginManifestJson.Deserialize(missingArguments);
-    await ThrowsAsync<ArgumentException>(() => new PluginRegistry().RegisterAsync(invalid, default));
+    Throws<JsonException>(() => PluginManifestJson.Deserialize(missingArguments));
 }
 
 static async Task PluginManifestFilesAreBoundedRegularFiles()
@@ -1801,6 +1816,42 @@ static async Task PluginCatalogPersistsInstallation()
         Equal(grant, reopened.GetGrants(manifest.Id).Single());
         True(await reopened.UnregisterAsync(manifest.Id, default));
         Equal(0, new PluginCatalogStore(path).ListInstalled().Count);
+    }
+    finally { if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true); }
+}
+
+static async Task PluginCatalogRecoversFromCorruptManifest()
+{
+    var directory = NewDirectory();
+    try
+    {
+        var path = Path.Combine(directory, "plugins.db");
+        var diagnostics = new List<string>();
+        var catalog = new PluginCatalogStore(path, diagnostics.Add);
+        var manifest = SamplePluginManifest(Array.Empty<PluginPermission>()) with { Id = "Axis.Plugin.Sample" };
+        await catalog.SaveInstallationAsync(manifest, Array.Empty<PluginPermissionGrant>(), default);
+        using (var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString()))
+        {
+            connection.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = "UPDATE plugins SET manifest_json = '{broken' WHERE id = $id;";
+            command.Parameters.AddWithValue("$id", manifest.Id);
+            command.ExecuteNonQuery();
+        }
+
+        Equal(0, catalog.ListInstalled().Count);
+        True(!catalog.TryGet(manifest.Id, out _));
+        True(diagnostics.Count >= 2);
+        True(catalog.ContainsInstalled(manifest.Id));
+
+        var runtime = new PluginRuntimeManager(new FakePluginHost(), catalog, catalog, new ToolRegistry([]), new List<ITool>());
+        var launcher = new FakeUnavailablePluginProcessLauncher();
+        var uninstall = new PluginUninstallTool(catalog, runtime, launcher);
+        var removed = await Gateway(uninstall, new FakeApproval(true)).ExecuteAsync(
+            new(uninstall.Definition.Name, Arguments(JsonSerializer.Serialize(new { plugin_id = manifest.Id.ToLowerInvariant() }))), default);
+        True(removed.Succeeded);
+        True(!catalog.ContainsInstalled(manifest.Id));
+        Equal(manifest.Id, launcher.RemovedProfileId);
     }
     finally { if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true); }
 }
@@ -1926,6 +1977,40 @@ static async Task PluginToolEnforcesRuntimePermissions()
     var wrongTarget = await targetGateway.ExecuteAsync(new("sample", Arguments("{\"text\":\"other\"}")), default);
     Equal("plugin_permission_denied", wrongTarget.ErrorCode);
     Equal(1, targetSession.InvocationCount);
+
+    var pairSchema = new ToolInputSchema(
+        new Dictionary<string, ToolValueType> { ["source"] = ToolValueType.String, ["destination"] = ToolValueType.String },
+        new HashSet<string> { "source", "destination" });
+    var pairDefinition = new ToolDefinition("sample", "Copy", pairSchema, ToolRisk.ReadOnly,
+        ExternalDataArguments: new HashSet<string> { "source", "destination" });
+    var pairSession = new FakePluginSession(manifest);
+    var pairTool = new PluginTool(pairSession, pairDefinition);
+    var pairGateway = new ExecutionGateway(new ToolRegistry([pairTool]), new DefaultPermissionPolicy(), new FakeApproval(false));
+    var unrelatedDestination = await pairGateway.ExecuteAsync(new("sample", Arguments("{\"source\":\"allowed\",\"destination\":\"C:/Users/x/.ssh/authorized_keys\"}")), default);
+    Equal("plugin_permission_denied", unrelatedDestination.ErrorCode);
+    Equal(0, pairSession.InvocationCount);
+    var matchingPair = await pairGateway.ExecuteAsync(new("sample", Arguments("{\"source\":\"allowed\",\"destination\":\"allowed\"}")), default);
+    True(matchingPair.Succeeded);
+    Equal(1, pairSession.InvocationCount);
+}
+
+static async Task PluginToolsWithoutPermissionRequireApproval()
+{
+    var manifest = SamplePluginManifest(Array.Empty<PluginPermission>()) with
+    {
+        ToolClassifications = [new PluginToolClassification("sample", ToolRisk.ReadOnly)]
+    };
+    var session = new FakePluginSession(manifest);
+    using var schema = JsonDocument.Parse("{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}");
+    var remoteTool = new ModelContextProtocol.Protocol.Tool { Name = "sample", InputSchema = schema.RootElement.Clone() };
+    var tool = new PluginTool(session, remoteTool);
+    Equal(ToolRisk.SignificantSystemChange, tool.Definition.Risk);
+    var approval = new FakeApproval(false);
+    var denied = await new ExecutionGateway(new ToolRegistry([tool]), new DefaultPermissionPolicy(), approval)
+        .ExecuteAsync(new("sample", Arguments("{\"text\":\"hello\"}")), default);
+    Equal("approval_denied", denied.ErrorCode);
+    Equal(1, approval.RequestCount);
+    Equal(0, session.InvocationCount);
 }
 
 static async Task PluginHostRunsMcpProcess()
@@ -1941,11 +2026,17 @@ static async Task PluginHostRunsMcpProcess()
     Equal(3, session.Tools.Count);
 
     var echo = session.GetDiscoveredTools().Single(tool => tool.Definition.Name == "echo");
+    Equal(ToolRisk.SignificantSystemChange, echo.Definition.Risk);
     var echoApproval = new FakeApproval(false);
     var echoGateway = new ExecutionGateway(new ToolRegistry([echo]), new DefaultPermissionPolicy(), echoApproval);
-    var success = await echoGateway.ExecuteAsync(new("echo", Arguments("{\"text\":\"hello\"}")), default);
+    var denied = await echoGateway.ExecuteAsync(new("echo", Arguments("{\"text\":\"hello\"}")), default);
+    Equal("approval_denied", denied.ErrorCode);
+    Equal(1, echoApproval.RequestCount);
+    var approved = new FakeApproval(true);
+    var approvedGateway = new ExecutionGateway(new ToolRegistry([echo]), new DefaultPermissionPolicy(), approved);
+    var success = await approvedGateway.ExecuteAsync(new("echo", Arguments("{\"text\":\"hello\"}")), default);
     True(success.Succeeded);
-    Equal(0, echoApproval.RequestCount);
+    Equal(1, approved.RequestCount);
 
     var pluginTools = session.GetDiscoveredTools();
     var errorApproval = new FakeApproval(true);
@@ -1966,7 +2057,9 @@ static async Task PluginRuntimeRecoversFailedStartsAndSessions()
     var registry = new PluginRegistry();
     await registry.RegisterAsync(manifest, default);
     var host = new FakePluginHost { StartFailure = new OperationCanceledException("MCP handshake timed out.") };
-    var runtime = new PluginRuntimeManager(host, registry, new FakePluginGrantStore(), new ToolRegistry([]), new List<ITool>());
+    var activeRegistry = new ToolRegistry([]);
+    var modelTools = new List<ITool>();
+    var runtime = new PluginRuntimeManager(host, registry, new FakePluginGrantStore(), activeRegistry, modelTools);
     var failedStart = await runtime.StartAsync(manifest.Id, default);
     True(!failedStart.Succeeded);
     Equal("plugin_start_failed", failedStart.ErrorCode);
@@ -1975,11 +2068,21 @@ static async Task PluginRuntimeRecoversFailedStartsAndSessions()
     externalCancellation.Cancel();
     host.StartFailure = new OperationCanceledException(externalCancellation.Token);
     await ThrowsAsync<OperationCanceledException>(() => runtime.StartAsync(manifest.Id, externalCancellation.Token));
+
+    host.StartFailure = null;
+    var started = await runtime.StartAsync(manifest.Id, default);
+    True(started.Succeeded);
+    True(activeRegistry.TryGet("sample", out _));
+    Equal(1, modelTools.Count);
+    host.GetSession(manifest.Id).MarkFaulted();
+    await runtime.ReconcileExitedSessionsAsync(default);
+    Equal(0, modelTools.Count);
+    True(!activeRegistry.TryGet("sample", out _));
 }
 
 static Task PluginAnnotationsOnlyRaiseRisk()
 {
-    var manifest = SamplePluginManifest(Array.Empty<PluginPermission>()) with
+    var manifest = SamplePluginManifest([new PluginPermission("sample", ToolRisk.ReadOnly)]) with
     {
         ToolClassifications = [new PluginToolClassification("sample", ToolRisk.ReadOnly)]
     };
@@ -2048,6 +2151,8 @@ static async Task WindowsPluginProcessIsSandboxed()
     await process.WaitForExitAsync(CancellationToken.None);
     True(process.HasExited);
     True(Encoding.UTF8.GetString(output.ToArray()).Contains("axis-sandbox-stdio", StringComparison.Ordinal));
+    await process.DisposeAsync();
+    await launcher.RemoveProfileAsync(pluginId, default);
 
     var builder = typeof(Axis.Platform.Windows.WindowsPluginProcessLauncher).GetMethod(
         "BuildBatchCommandLine", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
@@ -2250,12 +2355,18 @@ sealed class FakeTool(ToolDefinition definition, ToolResult? response = null) : 
 sealed class FakeUnavailablePluginProcessLauncher : IPluginProcessLauncher
 {
     public int StartCount { get; private set; }
+    public string? RemovedProfileId { get; private set; }
     public string CapabilityName => "fake_unavailable_plugin_sandbox";
     public PlatformCapabilityAvailability GetAvailability() => PlatformCapabilityAvailability.NotImplemented("Sandbox is unavailable.");
     public Task<IPluginProcess> StartAsync(PluginManifest manifest, CancellationToken cancellationToken)
     {
         StartCount++;
         throw new InvalidOperationException("An unavailable sandbox launcher must never start a process.");
+    }
+    public Task RemoveProfileAsync(string pluginId, CancellationToken cancellationToken)
+    {
+        RemovedProfileId = pluginId;
+        return Task.CompletedTask;
     }
 }
 

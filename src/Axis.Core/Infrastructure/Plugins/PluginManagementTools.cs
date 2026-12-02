@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Axis.Core.Contracts;
+using Axis.Core.Contracts.Platform;
 using Axis.Core.Contracts.Plugins;
 using Axis.Core.Infrastructure.Files;
 
@@ -191,8 +192,6 @@ public sealed class PluginInstallTool(
             if (decision.RequiresUserApproval && permitNewGrants)
                 existing = existing.Concat(decision.UncoveredPermissions.Select(permission =>
                     new PluginPermissionGrant(permission.Scope, permission.Risk, permission.Target))).ToArray();
-            if (!permitNewGrants && !allowAutonomousCoveredInstall && decision.UncoveredPermissions.Count == 0)
-                return ToolResult.Failure("plugin_sandbox_required", "No-new-permission installation is deferred until the plugin OS sandbox is available.");
             await catalog.SaveInstallationAsync(manifest, existing, cancellationToken).ConfigureAwait(false);
             return ToolResult.Success($"Installed plugin '{manifest.Name}' ({manifest.Id}).");
         }
@@ -203,19 +202,21 @@ public sealed class PluginInstallTool(
     }
 }
 
-public sealed class PluginUninstallTool(PluginCatalogStore catalog, PluginRuntimeManager runtime) : ITool
+public sealed class PluginUninstallTool(PluginCatalogStore catalog, PluginRuntimeManager runtime, IPluginProcessLauncher sandboxManager) : ITool
 {
     public ToolDefinition Definition { get; } = new(
-        "plugin_uninstall", "Remove an installed plugin and its saved permissions.",
+        "plugin_uninstall", "Remove an installed plugin, its saved permissions, and its OS sandbox profile data.",
         new(new Dictionary<string, ToolValueType> { ["plugin_id"] = ToolValueType.String }, new HashSet<string> { "plugin_id" }),
-        ToolRisk.ReversibleWrite);
+        ToolRisk.PermanentDeletion);
 
     public async Task<ToolResult> InvokeAsync(JsonElement arguments, CancellationToken cancellationToken)
     {
         var pluginId = arguments.GetProperty("plugin_id").GetString()!;
-        if (!catalog.TryGet(pluginId, out _)) return ToolResult.Failure("plugin_not_installed", $"Plugin '{pluginId}' is not installed.");
+        if (!catalog.TryGetInstalledId(pluginId, out var installedPluginId) || installedPluginId is null)
+            return ToolResult.Failure("plugin_not_installed", $"Plugin '{pluginId}' is not installed.");
         if (runtime is not null) await runtime.StopAsync(pluginId, cancellationToken).ConfigureAwait(false);
-        var removed = await catalog.UnregisterAsync(pluginId, cancellationToken).ConfigureAwait(false);
+        await sandboxManager.RemoveProfileAsync(installedPluginId, cancellationToken).ConfigureAwait(false);
+        var removed = await catalog.UnregisterAsync(installedPluginId, cancellationToken).ConfigureAwait(false);
         return removed ? ToolResult.Success($"Uninstalled plugin '{pluginId}' and removed its saved grants.") :
             ToolResult.Failure("plugin_uninstall_failed", $"Plugin '{pluginId}' could not be removed.");
     }

@@ -28,6 +28,9 @@ public interface IPlatformCapability
 public interface IPluginProcessLauncher : IPlatformCapability
 {
     Task<IPluginProcess> StartAsync(Axis.Core.Contracts.Plugins.PluginManifest manifest, CancellationToken cancellationToken);
+
+    /// <summary>Removes persistent per-plugin sandbox profile data when the plugin is uninstalled.</summary>
+    Task RemoveProfileAsync(string pluginId, CancellationToken cancellationToken) => Task.CompletedTask;
 }
 
 /// <summary>Standard streams and lifecycle for a sandboxed plugin process.</summary>

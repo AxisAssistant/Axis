@@ -45,6 +45,17 @@ public sealed class WindowsPluginProcessLauncher : IPluginProcessLauncher
         return Task.FromResult<IPluginProcess>(StartInAppContainer(manifest, cancellationToken));
     }
 
+    public Task RemoveProfileAsync(string pluginId, CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(pluginId);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!OperatingSystem.IsWindows())
+            throw new PlatformNotSupportedException(GetAvailability().Reason);
+        var result = DeleteAppContainerProfile(CreateProfileName(pluginId));
+        if (result < 0) ThrowHResult("Could not remove the plugin AppContainer profile and its data.", result);
+        return Task.CompletedTask;
+    }
+
     private static IPluginProcess StartInAppContainer(PluginManifest manifest, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -251,8 +262,9 @@ public sealed class WindowsPluginProcessLauncher : IPluginProcessLauncher
         if (result == 0) return sid;
         if (result == unchecked((int)0x800700B7))
         {
-            if (DeriveAppContainerSidFromAppContainerName(name, out sid) == 0) return sid;
-            ThrowHResult("Could not open the existing AppContainer profile.", Marshal.GetLastWin32Error());
+            var deriveResult = DeriveAppContainerSidFromAppContainerName(name, out sid);
+            if (deriveResult == 0) return sid;
+            ThrowHResult("Could not open the existing AppContainer profile.", deriveResult);
         }
         ThrowHResult("Could not create the AppContainer profile.", result);
         return IntPtr.Zero;
@@ -409,12 +421,12 @@ public sealed class WindowsPluginProcessLauncher : IPluginProcessLauncher
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
             if (!HasExited)
             {
-                try { Kill(); } catch (InvalidOperationException) { }
-                try { await WaitForExitAsync(CancellationToken.None).ConfigureAwait(false); } catch (InvalidOperationException) { }
+                try { Kill(); } catch { }
+                try { await WaitForExitAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false); } catch { }
             }
-            StandardInput.Dispose();
-            StandardOutput.Dispose();
-            StandardError.Dispose();
+            try { StandardInput.Dispose(); } catch { }
+            try { StandardOutput.Dispose(); } catch { }
+            try { StandardError.Dispose(); } catch { }
             process.Dispose();
         }
     }
@@ -433,6 +445,7 @@ public sealed class WindowsPluginProcessLauncher : IPluginProcessLauncher
     [DllImport("userenv.dll", CharSet = CharSet.Unicode, PreserveSig = true)] private static extern int CreateAppContainerProfile(string name, string displayName, string description, IntPtr capabilities, uint capabilityCount, out IntPtr appContainerSid);
     [DllImport("userenv.dll", CharSet = CharSet.Unicode, PreserveSig = true)] private static extern int DeriveAppContainerSidFromAppContainerName(string name, out IntPtr appContainerSid);
     [DllImport("userenv.dll", CharSet = CharSet.Unicode, PreserveSig = true)] private static extern int GetAppContainerFolderPath(string appContainerSid, out IntPtr path);
+    [DllImport("userenv.dll", CharSet = CharSet.Unicode, PreserveSig = true)] private static extern int DeleteAppContainerProfile(string name);
     [DllImport("ole32.dll")] private static extern void CoTaskMemFree(IntPtr pointer);
     [DllImport("advapi32.dll", SetLastError = true)] private static extern IntPtr FreeSid(IntPtr sid);
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool ConvertSidToStringSidW(IntPtr sid, out IntPtr sidString);

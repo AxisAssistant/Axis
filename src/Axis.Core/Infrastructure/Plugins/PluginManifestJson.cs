@@ -13,8 +13,45 @@ public static class PluginManifestJson
         Converters = { new JsonStringEnumConverter(), new ReadOnlyStringSetConverter() }
     };
 
-    public static PluginManifest Deserialize(string json) =>
-        JsonSerializer.Deserialize<PluginManifest>(json, Options) ?? throw new JsonException("Plugin manifest was empty.");
+    public static PluginManifest Deserialize(string json)
+    {
+        using var document = JsonDocument.Parse(json);
+        var root = document.RootElement;
+        if (root.ValueKind != JsonValueKind.Object)
+            throw new JsonException("Plugin manifest must be a JSON object.");
+        RequireRiskFields(root, "RequiredPermissions");
+        RequireRiskFields(root, "ToolClassifications");
+        var manifest = JsonSerializer.Deserialize<PluginManifest>(json, Options) ?? throw new JsonException("Plugin manifest was empty.");
+        try { PluginManifestValidator.Validate(manifest); }
+        catch (Exception exception) when (exception is ArgumentException or NotSupportedException)
+        { throw new JsonException("Plugin manifest did not pass validation.", exception); }
+        return manifest;
+    }
+
+    private static void RequireRiskFields(JsonElement root, string arrayName)
+    {
+        if (!TryGetPropertyIgnoreCase(root, arrayName, out var entries) || entries.ValueKind == JsonValueKind.Null)
+            return;
+        if (entries.ValueKind != JsonValueKind.Array)
+            throw new JsonException($"Plugin manifest '{arrayName}' must be an array.");
+        foreach (var entry in entries.EnumerateArray())
+        {
+            if (entry.ValueKind != JsonValueKind.Object || !TryGetPropertyIgnoreCase(entry, "Risk", out var risk) || risk.ValueKind != JsonValueKind.String)
+                throw new JsonException($"Every entry in '{arrayName}' must specify Risk as a named string value.");
+        }
+    }
+
+    private static bool TryGetPropertyIgnoreCase(JsonElement element, string name, out JsonElement value)
+    {
+        foreach (var property in element.EnumerateObject())
+            if (string.Equals(property.Name, name, StringComparison.OrdinalIgnoreCase))
+            {
+                value = property.Value;
+                return true;
+            }
+        value = default;
+        return false;
+    }
 
     public static string Serialize(PluginManifest manifest) => JsonSerializer.Serialize(manifest, Options);
 

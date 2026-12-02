@@ -169,11 +169,18 @@ public sealed class OpenAiCompatibleLocalModel(
     private static object ToWireTool(ToolDefinition tool)
     {
         if (PluginTool.TryGetRawSchema(tool, out var rawSchema) && rawSchema is not null)
+        {
+            var pluginParameters = PluginSchemaCache.GetValue(tool, _ =>
+            {
+                using var parsed = JsonDocument.Parse(rawSchema);
+                return new CachedPluginSchema(parsed.RootElement.Clone());
+            }).Value;
             return new
             {
                 type = "function",
-                function = new { name = tool.Name, description = tool.Description, parameters = JsonDocument.Parse(rawSchema).RootElement }
+                function = new { name = tool.Name, description = tool.Description, parameters = pluginParameters }
             };
+        }
         var properties = tool.InputSchema.Properties.ToDictionary(
             pair => pair.Key,
             pair => (object)new { type = ToJsonType(pair.Value) });
@@ -190,6 +197,9 @@ public sealed class OpenAiCompatibleLocalModel(
             function = new { name = tool.Name, description = tool.Description, parameters }
         };
     }
+
+    private sealed record CachedPluginSchema(JsonElement Value);
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ToolDefinition, CachedPluginSchema> PluginSchemaCache = new();
 
     private static string ToJsonType(ToolValueType type) => type switch
     {

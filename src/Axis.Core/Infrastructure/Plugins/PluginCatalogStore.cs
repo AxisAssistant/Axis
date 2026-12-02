@@ -1,5 +1,6 @@
 using Axis.Core.Contracts.Plugins;
 using Microsoft.Data.Sqlite;
+using System.Text.Json;
 
 namespace Axis.Core.Infrastructure.Plugins;
 
@@ -9,10 +10,12 @@ public sealed class PluginCatalogStore : IPluginRegistry, IPluginGrantStore
     private const UnixFileMode OwnerOnlyDirectoryMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
     private readonly string _connectionString;
     private readonly SemaphoreSlim _writeGate = new(1, 1);
+    private readonly Action<string>? _onCorruptEntry;
 
-    public PluginCatalogStore(string databasePath)
+    public PluginCatalogStore(string databasePath, Action<string>? onCorruptEntry = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(databasePath);
+        _onCorruptEntry = onCorruptEntry;
         var fullPath = Path.GetFullPath(databasePath);
         var parent = Path.GetDirectoryName(fullPath) ?? throw new ArgumentException("Database path must have a parent directory.", nameof(databasePath));
         Directory.CreateDirectory(parent);
@@ -47,10 +50,16 @@ public sealed class PluginCatalogStore : IPluginRegistry, IPluginGrantStore
     {
         using var connection = Open();
         using var command = connection.CreateCommand();
-        command.CommandText = "SELECT manifest_json FROM plugins ORDER BY id COLLATE NOCASE;";
+        command.CommandText = "SELECT id, manifest_json FROM plugins ORDER BY id COLLATE NOCASE;";
         using var reader = command.ExecuteReader();
         var manifests = new List<PluginManifest>();
-        while (reader.Read()) manifests.Add(PluginManifestJson.Deserialize(reader.GetString(0)));
+        while (reader.Read())
+        {
+            var id = reader.GetString(0);
+            try { manifests.Add(PluginManifestJson.Deserialize(reader.GetString(1))); }
+            catch (Exception exception) when (exception is JsonException or ArgumentException or NotSupportedException)
+            { ReportCorruptEntry(id, exception); }
+        }
         return manifests;
     }
 
@@ -62,8 +71,40 @@ public sealed class PluginCatalogStore : IPluginRegistry, IPluginGrantStore
         command.CommandText = "SELECT manifest_json FROM plugins WHERE id = $id;";
         command.Parameters.AddWithValue("$id", pluginId);
         var json = command.ExecuteScalar() as string;
-        manifest = json is null ? null : PluginManifestJson.Deserialize(json);
-        return manifest is not null;
+        if (json is null) { manifest = null; return false; }
+        try
+        {
+            manifest = PluginManifestJson.Deserialize(json);
+            return true;
+        }
+        catch (Exception exception) when (exception is JsonException or ArgumentException or NotSupportedException)
+        {
+            ReportCorruptEntry(pluginId, exception);
+            manifest = null;
+            return false;
+        }
+    }
+
+    /// <summary>Checks installation by catalog key without deserializing a possibly corrupt manifest.</summary>
+    public bool ContainsInstalled(string pluginId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(pluginId);
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT 1 FROM plugins WHERE id = $id LIMIT 1;";
+        command.Parameters.AddWithValue("$id", pluginId);
+        return command.ExecuteScalar() is not null;
+    }
+
+    public bool TryGetInstalledId(string pluginId, out string? installedId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(pluginId);
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT id FROM plugins WHERE id = $id LIMIT 1;";
+        command.Parameters.AddWithValue("$id", pluginId);
+        installedId = command.ExecuteScalar() as string;
+        return installedId is not null;
     }
 
     public IReadOnlyList<PluginPermissionGrant> GetGrants(string pluginId)
@@ -74,8 +115,23 @@ public sealed class PluginCatalogStore : IPluginRegistry, IPluginGrantStore
         command.CommandText = "SELECT grants_json FROM plugins WHERE id = $id;";
         command.Parameters.AddWithValue("$id", pluginId);
         var json = command.ExecuteScalar() as string;
-        return json is null ? Array.Empty<PluginPermissionGrant>() :
-            System.Text.Json.JsonSerializer.Deserialize<PluginPermissionGrant[]>(json) ?? Array.Empty<PluginPermissionGrant>();
+        if (json is null) return Array.Empty<PluginPermissionGrant>();
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            if (document.RootElement.ValueKind != JsonValueKind.Array || document.RootElement.EnumerateArray().Any(item =>
+                    item.ValueKind != JsonValueKind.Object || !item.EnumerateObject().Any(property => string.Equals(property.Name, "Risk", StringComparison.OrdinalIgnoreCase))))
+                throw new JsonException("Saved plugin grants must include an explicit Risk for each entry.");
+            var grants = System.Text.Json.JsonSerializer.Deserialize<PluginPermissionGrant[]>(json) ?? Array.Empty<PluginPermissionGrant>();
+            if (grants.Any(grant => grant is null || string.IsNullOrWhiteSpace(grant.Scope)))
+                throw new JsonException("Saved plugin grants contain an invalid entry.");
+            return grants;
+        }
+        catch (JsonException exception)
+        {
+            ReportCorruptEntry(pluginId, exception);
+            return Array.Empty<PluginPermissionGrant>();
+        }
     }
 
     public async Task RegisterAsync(PluginManifest manifest, CancellationToken cancellationToken)
@@ -143,5 +199,11 @@ public sealed class PluginCatalogStore : IPluginRegistry, IPluginGrantStore
         var connection = new SqliteConnection(_connectionString);
         connection.Open();
         return connection;
+    }
+
+    private void ReportCorruptEntry(string pluginId, Exception exception)
+    {
+        try { _onCorruptEntry?.Invoke($"Ignoring unreadable plugin catalog entry '{pluginId}': {exception.Message}"); }
+        catch { }
     }
 }

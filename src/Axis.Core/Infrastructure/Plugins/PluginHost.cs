@@ -12,6 +12,7 @@ namespace Axis.Core.Infrastructure.Plugins;
 /// <summary>Owns sandboxed MCP process sessions and exposes dynamic server tools.</summary>
 public sealed class PluginHost(IPluginProcessLauncher processLauncher) : IPluginHost, IAsyncDisposable
 {
+    private static readonly TimeSpan CleanupTimeout = TimeSpan.FromSeconds(5);
     private readonly ConcurrentDictionary<string, PluginSession> _sessions = new(StringComparer.OrdinalIgnoreCase);
 
     public async Task<IPluginSession> StartAsync(PluginManifest manifest, IReadOnlyCollection<PluginPermissionGrant> grantedPermissions, CancellationToken cancellationToken)
@@ -103,12 +104,12 @@ public sealed class PluginHost(IPluginProcessLauncher processLauncher) : IPlugin
             }
             catch
             {
-                try { if (client is not null) await client.DisposeAsync().ConfigureAwait(false); } catch { }
-                try { if (transport is IDisposable disposableTransport) disposableTransport.Dispose(); } catch { }
-                try { if (!process.HasExited) process.Kill(); } catch { }
-                try { await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false); } catch { }
-                try { await standardErrorDrain.ConfigureAwait(false); } catch { }
-                try { await process.DisposeAsync().ConfigureAwait(false); } catch { }
+                await CleanupProcessAsync(process).ConfigureAwait(false);
+                if (client is not null) await TryBoundedAsync(() => client.DisposeAsync().AsTask()).ConfigureAwait(false);
+                if (transport is IDisposable disposableTransport)
+                    await TryBoundedAsync(() => Task.Run(disposableTransport.Dispose)).ConfigureAwait(false);
+                await TryBoundedAsync(standardErrorDrain).ConfigureAwait(false);
+                await TryBoundedAsync(() => process.DisposeAsync().AsTask()).ConfigureAwait(false);
                 throw;
             }
         }
@@ -141,12 +142,30 @@ public sealed class PluginHost(IPluginProcessLauncher processLauncher) : IPlugin
         public async Task StopAsync(CancellationToken cancellationToken)
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-            try { await _client.DisposeAsync().ConfigureAwait(false); } catch { }
-            try { if (_transport is IDisposable disposableTransport) disposableTransport.Dispose(); } catch { }
-            try { if (!_process.HasExited) _process.Kill(); } catch { }
-            try { await _process.WaitForExitAsync(cancellationToken).ConfigureAwait(false); } catch { }
-            try { await _standardErrorDrain.ConfigureAwait(false); } catch { }
-            try { await _process.DisposeAsync().ConfigureAwait(false); } catch { }
+            // End the child first. MCP transport disposal can wait for its reader,
+            // and synchronous anonymous-pipe reads do not observe cancellation.
+            await CleanupProcessAsync(_process).ConfigureAwait(false);
+            await TryBoundedAsync(() => _client.DisposeAsync().AsTask()).ConfigureAwait(false);
+            if (_transport is IDisposable disposableTransport)
+                await TryBoundedAsync(() => Task.Run(disposableTransport.Dispose)).ConfigureAwait(false);
+            await TryBoundedAsync(_standardErrorDrain).ConfigureAwait(false);
+            await TryBoundedAsync(() => _process.DisposeAsync().AsTask()).ConfigureAwait(false);
+        }
+
+        private static async Task CleanupProcessAsync(IPluginProcess process)
+        {
+            try { if (!process.HasExited) process.Kill(); } catch { }
+            try { await process.WaitForExitAsync(CancellationToken.None).WaitAsync(CleanupTimeout).ConfigureAwait(false); } catch { }
+        }
+
+        private static async Task TryBoundedAsync(Task task)
+        {
+            try { await task.WaitAsync(CleanupTimeout).ConfigureAwait(false); } catch { }
+        }
+
+        private static async Task TryBoundedAsync(Func<Task> operation)
+        {
+            try { await operation().WaitAsync(CleanupTimeout).ConfigureAwait(false); } catch { }
         }
 
         private static async Task DrainStandardErrorAsync(Stream standardError)
