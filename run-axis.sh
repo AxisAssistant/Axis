@@ -75,8 +75,17 @@ REASONING_EFFORT="${AXIS_MODEL_REASONING_EFFORT:-}"
 if [[ -z "${REASONING_EFFORT//[[:space:]]/}" && "$THINKING_ENABLED" == false ]]; then export AXIS_MODEL_REASONING_EFFORT=none; fi
 cd "$REPO_ROOT"
 "$DOTNET_BIN" build "$REPO_ROOT/Axis.sln" --verbosity minimal
+case "$(uname -m)" in
+  arm64) MACOS_RID=osx-arm64 ;;
+  x86_64) MACOS_RID=osx-x64 ;;
+  *) echo "Unsupported macOS architecture: $(uname -m)" >&2; exit 1 ;;
+esac
+"$DOTNET_BIN" publish "$REPO_ROOT/src/Axis.BuiltinMcpServer/Axis.BuiltinMcpServer.csproj" \
+  --configuration Debug --runtime "$MACOS_RID" --self-contained false \
+  -p:PublishSingleFile=true \
+  --output "$REPO_ROOT/src/Axis.BuiltinMcpServer/bin/Debug/net10.0/sandboxed-publish"
 "$REPO_ROOT/scripts/package-macos-sandboxed-app.sh" \
-  "$REPO_ROOT/src/Axis.BuiltinMcpServer/bin/Debug/net10.0" \
+  "$REPO_ROOT/src/Axis.BuiltinMcpServer/bin/Debug/net10.0/sandboxed-publish" \
   "Axis.BuiltinMcpServer" "axis.builtin.tools" \
   "$REPO_ROOT/src/Axis.Cli/bin/Debug/net10.0"
 exec "$DOTNET_BIN" run --project "$REPO_ROOT/src/Axis.Cli/Axis.Cli.csproj" --no-build

@@ -29,16 +29,29 @@ jobs:
         if: runner.os == 'macOS'
         shell: bash
         run: |
+          case "$(uname -m)" in
+            arm64) RID=osx-arm64 ;;
+            x86_64) RID=osx-x64 ;;
+            *) echo "Unsupported macOS runner architecture: $(uname -m)" >&2; exit 1 ;;
+          esac
+          dotnet publish src/Axis.BuiltinMcpServer/Axis.BuiltinMcpServer.csproj \
+            --configuration Release --runtime "$RID" --self-contained false \
+            -p:PublishSingleFile=true \
+            --output src/Axis.BuiltinMcpServer/bin/Release/net10.0/sandboxed-publish
+          dotnet publish tests/Axis.MacSandboxProbe/Axis.MacSandboxProbe.csproj \
+            --configuration Release --runtime "$RID" --self-contained false \
+            -p:PublishSingleFile=true \
+            --output tests/Axis.MacSandboxProbe/bin/Release/net10.0/sandboxed-publish
           scripts/package-macos-sandboxed-app.sh \
-            src/Axis.BuiltinMcpServer/bin/Release/net10.0 \
+            src/Axis.BuiltinMcpServer/bin/Release/net10.0/sandboxed-publish \
             Axis.BuiltinMcpServer axis.builtin.tools \
             src/Axis.Cli/bin/Release/net10.0
           scripts/package-macos-sandboxed-app.sh \
-            src/Axis.BuiltinMcpServer/bin/Release/net10.0 \
+            src/Axis.BuiltinMcpServer/bin/Release/net10.0/sandboxed-publish \
             Axis.BuiltinMcpServer axis.builtin.tools \
             tests/Axis.Core.Tests/bin/Release/net10.0
           scripts/package-macos-sandboxed-app.sh \
-            tests/Axis.MacSandboxProbe/bin/Release/net10.0 \
+            tests/Axis.MacSandboxProbe/bin/Release/net10.0/sandboxed-publish \
             Axis.MacSandboxProbe axis.tests.sandbox-probe \
             tests/Axis.Core.Tests/bin/Release/net10.0
 

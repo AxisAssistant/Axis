@@ -21,7 +21,7 @@ if [[ ! "$APP_NAME" =~ ^[A-Za-z0-9._-]+$ || ! "$PLUGIN_ID" =~ ^[A-Za-z0-9._-]+$ 
 fi
 
 EXECUTABLE="$SOURCE_DIR/$APP_NAME"
-if [[ ! -x "$EXECUTABLE" || ! -f "$SOURCE_DIR/$APP_NAME.dll" || ! -f "$SOURCE_DIR/$APP_NAME.runtimeconfig.json" ]]; then
+if [[ ! -x "$EXECUTABLE" || ! -f "$EXECUTABLE" ]]; then
   echo "Build output for '$APP_NAME' is incomplete." >&2
   exit 1
 fi

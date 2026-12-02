@@ -20,7 +20,7 @@ The helper packaging script creates a development ad-hoc signature by default. S
 
 ## Build and validation
 
-`run-axis.sh` builds the solution and packages the built-in MCP helper as a signed app bundle. The macOS CI job packages the helper for the CLI and test outputs, plus a probe bundle. The macOS-only tests check that the probe cannot read a file under Application Support or connect to a loopback TCP listener, then verify that a helper call allowed by `ExecutionGateway` succeeds and a denied call never reaches its tool.
+`run-axis.sh` builds the solution, publishes the built-in MCP helper as a single-file apphost for the current macOS architecture, then packages it as a signed app bundle. Single-file publishing keeps managed .NET assemblies from being mistaken for nested native code by macOS code signing. The macOS CI job publishes the helper and probe, packages the helper for the CLI and test outputs, plus a probe bundle. The macOS-only tests check that the probe cannot read a file under Application Support or connect to a loopback TCP listener, then verify that a helper call allowed by `ExecutionGateway` succeeds and a denied call never reaches its tool.
 
 These tests must pass on macOS. A Windows build can check the shared solution and project wiring but cannot establish the App Sandbox boundary. Physical macOS validation remains necessary before release.
 
