@@ -81,8 +81,8 @@ case "$(uname -m)" in
   *) echo "Unsupported macOS architecture: $(uname -m)" >&2; exit 1 ;;
 esac
 "$DOTNET_BIN" publish "$REPO_ROOT/src/Axis.BuiltinMcpServer/Axis.BuiltinMcpServer.csproj" \
-  --configuration Debug --runtime "$MACOS_RID" --self-contained false \
-  -p:PublishSingleFile=true \
+  --configuration Debug --runtime "$MACOS_RID" --self-contained true \
+  -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true \
   --output "$REPO_ROOT/src/Axis.BuiltinMcpServer/bin/Debug/net10.0/sandboxed-publish"
 "$REPO_ROOT/scripts/package-macos-sandboxed-app.sh" \
   "$REPO_ROOT/src/Axis.BuiltinMcpServer/bin/Debug/net10.0/sandboxed-publish" \

@@ -35,12 +35,12 @@ jobs:
             *) echo "Unsupported macOS runner architecture: $(uname -m)" >&2; exit 1 ;;
           esac
           dotnet publish src/Axis.BuiltinMcpServer/Axis.BuiltinMcpServer.csproj \
-            --configuration Release --runtime "$RID" --self-contained false \
-            -p:PublishSingleFile=true \
+            --configuration Release --runtime "$RID" --self-contained true \
+            -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true \
             --output src/Axis.BuiltinMcpServer/bin/Release/net10.0/sandboxed-publish
           dotnet publish tests/Axis.MacSandboxProbe/Axis.MacSandboxProbe.csproj \
-            --configuration Release --runtime "$RID" --self-contained false \
-            -p:PublishSingleFile=true \
+            --configuration Release --runtime "$RID" --self-contained true \
+            -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true \
             --output tests/Axis.MacSandboxProbe/bin/Release/net10.0/sandboxed-publish
           scripts/package-macos-sandboxed-app.sh \
             src/Axis.BuiltinMcpServer/bin/Release/net10.0/sandboxed-publish \
