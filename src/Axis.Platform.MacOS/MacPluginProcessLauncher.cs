@@ -81,11 +81,20 @@ public sealed class MacPluginProcessLauncher : IBrokeredPluginProcessLauncher
             return new MacBrokeredPluginProcess(process, brokerSocket, process.StandardInput.BaseStream,
                 process.StandardOutput.BaseStream, process.StandardError.BaseStream);
         }
-        catch
+        catch (Exception startError)
         {
             if (brokerSocket is not null) brokerSocket.Dispose();
-            if (process is not null) await CleanupProcessAsync(process).ConfigureAwait(false);
+            string standardError = string.Empty;
+            if (process is not null)
+            {
+                try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+                try { await process.WaitForExitAsync().WaitAsync(CleanupTimeout).ConfigureAwait(false); } catch { }
+                try { standardError = await process.StandardError.ReadToEndAsync().WaitAsync(CleanupTimeout).ConfigureAwait(false); } catch { }
+                process.Dispose();
+            }
             try { File.Delete(socketPath); } catch (IOException) { }
+            if (!string.IsNullOrWhiteSpace(standardError))
+                throw new InvalidOperationException($"The signed macOS MCP helper did not connect successfully: {Bound(standardError)}", startError);
             throw;
         }
     }
@@ -171,6 +180,8 @@ public sealed class MacPluginProcessLauncher : IBrokeredPluginProcessLauncher
         var actualBytes = Encoding.UTF8.GetBytes(actual);
         return CryptographicOperations.FixedTimeEquals(expectedBytes, actualBytes);
     }
+
+    private static string Bound(string text) => text.Length <= 2048 ? text.Trim() : text[..2048].Trim();
 
     private static void EnsureAvailable()
     {

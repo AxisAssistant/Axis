@@ -34,8 +34,9 @@ static async Task<int> RunAsync(string[] arguments)
             new BuiltinMcpBrokerHello(Environment.GetEnvironmentVariable("AXIS_MCP_BROKER_TOKEN")!), CancellationToken.None).ConfigureAwait(false);
         return await RunMcpServerAsync(broker, broker).ConfigureAwait(false);
     }
-    catch
+    catch (Exception exception)
     {
+        Console.Error.WriteLine($"Built-in MCP broker helper failed: {exception.GetType().Name}: {exception.Message}");
         socket.Dispose();
         return 3;
     }

@@ -2131,8 +2131,8 @@ static async Task MacSandboxDeniesFilesAndNetwork()
         await process.WaitForExitAsync(timeout.Token);
         var output = await outputTask;
         True(process.IsSandboxed);
-        True(output.Contains("file=denied", StringComparison.Ordinal));
-        True(output.Contains("network=denied", StringComparison.Ordinal));
+        if (!output.Contains("file=denied", StringComparison.Ordinal) || !output.Contains("network=denied", StringComparison.Ordinal))
+            throw new InvalidOperationException($"The macOS sandbox probe did not deny both capabilities. Probe output: '{output.Trim()}'.");
         True(!listener.Pending());
     }
     finally
