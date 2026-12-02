@@ -33,6 +33,22 @@ public interface IPluginProcessLauncher : IPlatformCapability
     Task RemoveProfileAsync(string pluginId, CancellationToken cancellationToken) => Task.CompletedTask;
 }
 
+/// <summary>Internal MCP helper process with a private, inherited Axis broker channel.</summary>
+public interface IBrokeredPluginProcess : IPluginProcess
+{
+    /// <summary>Host-to-helper channel used for initialization and broker responses.</summary>
+    Stream BrokerInput { get; }
+
+    /// <summary>Helper-to-host channel used for broker requests.</summary>
+    Stream BrokerOutput { get; }
+}
+
+/// <summary>Launches Axis-owned MCP tools with only a private broker capability in addition to stdio.</summary>
+public interface IBrokeredPluginProcessLauncher : IPluginProcessLauncher
+{
+    Task<IBrokeredPluginProcess> StartBuiltinMcpServerAsync(string pluginId, string serverAssemblyPath, CancellationToken cancellationToken);
+}
+
 /// <summary>Standard streams and lifecycle for a sandboxed plugin process.</summary>
 public interface IPluginProcess : IAsyncDisposable
 {

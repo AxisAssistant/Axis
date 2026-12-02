@@ -10,7 +10,7 @@ using Microsoft.Win32.SafeHandles;
 namespace Axis.Platform.Windows;
 
 /// <summary>Starts plugins in a per-plugin AppContainer with no network or user-data capabilities.</summary>
-public sealed class WindowsPluginProcessLauncher : IPluginProcessLauncher
+public sealed class WindowsPluginProcessLauncher : IBrokeredPluginProcessLauncher
 {
     private const uint CreateSuspended = 0x00000004;
     private const uint CreateUnicodeEnvironment = 0x00000400;
@@ -45,6 +45,19 @@ public sealed class WindowsPluginProcessLauncher : IPluginProcessLauncher
         return Task.FromResult<IPluginProcess>(StartInAppContainer(manifest, cancellationToken));
     }
 
+    public Task<IBrokeredPluginProcess> StartBuiltinMcpServerAsync(string pluginId, string serverAssemblyPath, CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(pluginId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(serverAssemblyPath);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!OperatingSystem.IsWindows())
+            throw new PlatformNotSupportedException(GetAvailability().Reason);
+        var manifest = new PluginManifest(
+            pluginId, "Axis built-in tools", "1.0.0", "First-party MCP tool broker.",
+            new PluginProcessLaunchSpec("dotnet", Array.Empty<string>()), Array.Empty<PluginPermission>());
+        return Task.FromResult((IBrokeredPluginProcess)StartInAppContainer(manifest, cancellationToken, Path.GetFullPath(serverAssemblyPath)));
+    }
+
     public Task RemoveProfileAsync(string pluginId, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(pluginId);
@@ -56,7 +69,7 @@ public sealed class WindowsPluginProcessLauncher : IPluginProcessLauncher
         return Task.CompletedTask;
     }
 
-    private static IPluginProcess StartInAppContainer(PluginManifest manifest, CancellationToken cancellationToken)
+    private static IPluginProcess StartInAppContainer(PluginManifest manifest, CancellationToken cancellationToken, string? builtinServerAssemblyPath = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var profileName = CreateProfileName(manifest.Id);
@@ -79,17 +92,24 @@ public sealed class WindowsPluginProcessLauncher : IPluginProcessLauncher
             var temporaryDirectory = Path.Combine(appContainerFolder, "Temp");
             Directory.CreateDirectory(workingDirectory);
             Directory.CreateDirectory(temporaryDirectory);
+            var stagedBuiltinAssembly = builtinServerAssemblyPath is null
+                ? null
+                : StageBuiltinServerFiles(builtinServerAssemblyPath, Path.Combine(appContainerFolder, "app"));
             var executable = ResolveCommand(manifest.Launch.Command);
             var command = executable;
-            var commandLine = BuildCommandLine(executable, manifest.Launch.Arguments);
-            if (Path.GetExtension(executable).Equals(".cmd", StringComparison.OrdinalIgnoreCase) ||
+            var commandLine = stagedBuiltinAssembly is null
+                ? BuildCommandLine(executable, manifest.Launch.Arguments)
+                : BuildCommandLine(executable, ["exec", stagedBuiltinAssembly, "--builtin-mcp-server", "{BROKER_IN}", "{BROKER_OUT}"]);
+            if (stagedBuiltinAssembly is null && (Path.GetExtension(executable).Equals(".cmd", StringComparison.OrdinalIgnoreCase) ||
                 Path.GetExtension(executable).Equals(".bat", StringComparison.OrdinalIgnoreCase))
+                )
             {
                 command = ResolveCommand(Environment.GetEnvironmentVariable("ComSpec") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe"));
                 commandLine = BuildBatchCommandLine(command, executable, manifest.Launch.Arguments);
             }
 
-            return CreateSuspendedAndVerify(command, commandLine, workingDirectory, temporaryDirectory, sid, manifest.Launch.EnvironmentVariables, cancellationToken);
+            return CreateSuspendedAndVerify(command, commandLine, workingDirectory, temporaryDirectory, sid,
+                manifest.Launch.EnvironmentVariables, cancellationToken, brokered: stagedBuiltinAssembly is not null);
         }
         finally { _ = FreeSid(sid); }
     }
@@ -101,12 +121,17 @@ public sealed class WindowsPluginProcessLauncher : IPluginProcessLauncher
         string temporaryDirectory,
         IntPtr appContainerSid,
         IReadOnlyDictionary<string, string>? pluginEnvironment,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool brokered = false)
     {
         using var childStdin = CreatePipePair(parentReads: false);
         using var childStdout = CreatePipePair(parentReads: true);
         using var childStderr = CreatePipePair(parentReads: true);
-        var childHandles = new[] { childStdin.ChildHandle, childStdout.ChildHandle, childStderr.ChildHandle };
+        using var brokerHostToChild = brokered ? CreatePipePair(parentReads: false) : null;
+        using var brokerChildToHost = brokered ? CreatePipePair(parentReads: true) : null;
+        var childHandles = new[] { childStdin.ChildHandle, childStdout.ChildHandle, childStderr.ChildHandle }
+            .Concat(brokered ? [brokerHostToChild!.ChildHandle, brokerChildToHost!.ChildHandle] : [])
+            .ToArray();
         var attributes = IntPtr.Zero;
         var handleList = IntPtr.Zero;
         var securityCapabilitiesPointer = IntPtr.Zero;
@@ -164,7 +189,11 @@ public sealed class WindowsPluginProcessLauncher : IPluginProcessLauncher
                 var environment = BuildEnvironment(temporaryDirectory, pluginEnvironment);
                 try
                 {
-                    var mutableCommandLine = new StringBuilder(commandLine);
+                    var processCommandLine = brokered
+                        ? commandLine.Replace("{BROKER_IN}", FormatHandle(brokerHostToChild!.ChildHandle), StringComparison.Ordinal)
+                            .Replace("{BROKER_OUT}", FormatHandle(brokerChildToHost!.ChildHandle), StringComparison.Ordinal)
+                        : commandLine;
+                    var mutableCommandLine = new StringBuilder(processCommandLine);
                     if (!CreateProcessW(command, mutableCommandLine, IntPtr.Zero, IntPtr.Zero, true,
                             ExtendedStartupInfoPresent | CreateSuspended | CreateUnicodeEnvironment,
                             environment, workingDirectory, startupPointer, out processInfo))
@@ -194,11 +223,15 @@ public sealed class WindowsPluginProcessLauncher : IPluginProcessLauncher
             childStdin.CloseChildHandle();
             childStdout.CloseChildHandle();
             childStderr.CloseChildHandle();
-            var result = new SafeProcessPlugin(managedProcess,
-                childStdin.TakeParentStream(),
-                childStdout.TakeParentStream(),
-                childStderr.TakeParentStream(),
-                isSandboxed: true);
+            brokerHostToChild?.CloseChildHandle();
+            brokerChildToHost?.CloseChildHandle();
+            var standardInput = childStdin.TakeParentStream();
+            var standardOutput = childStdout.TakeParentStream();
+            var standardError = childStderr.TakeParentStream();
+            var result = brokered
+                ? new SafeBrokeredProcessPlugin(managedProcess, standardInput, standardOutput, standardError,
+                    brokerHostToChild!.TakeParentStream(), brokerChildToHost!.TakeParentStream())
+                : new SafeProcessPlugin(managedProcess, standardInput, standardOutput, standardError, isSandboxed: true);
             managedProcess = null;
             return result;
         }
@@ -224,6 +257,39 @@ public sealed class WindowsPluginProcessLauncher : IPluginProcessLauncher
             }
             if (attributes != IntPtr.Zero) Marshal.FreeHGlobal(attributes);
         }
+    }
+
+    private static string FormatHandle(IntPtr handle) => unchecked((ulong)handle.ToInt64()).ToString("X", System.Globalization.CultureInfo.InvariantCulture);
+
+    private static string StageBuiltinServerFiles(string serverAssemblyPath, string destinationDirectory)
+    {
+        if (!Path.IsPathFullyQualified(serverAssemblyPath) || !File.Exists(serverAssemblyPath) ||
+            (File.GetAttributes(serverAssemblyPath) & (FileAttributes.Directory | FileAttributes.ReparsePoint | FileAttributes.Device)) != 0)
+            throw new IOException("The Axis MCP helper assembly must be a regular file.");
+        if (!string.Equals(Path.GetExtension(serverAssemblyPath), ".dll", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("The Axis MCP helper must be a .NET assembly.", nameof(serverAssemblyPath));
+        var sourceDirectory = Path.GetDirectoryName(serverAssemblyPath)!;
+        Directory.CreateDirectory(destinationDirectory);
+        long totalBytes = 0;
+        foreach (var path in Directory.EnumerateFiles(sourceDirectory, "*", SearchOption.TopDirectoryOnly))
+        {
+            var extension = Path.GetExtension(path);
+            if (!extension.Equals(".dll", StringComparison.OrdinalIgnoreCase) &&
+                !extension.Equals(".json", StringComparison.OrdinalIgnoreCase))
+                continue;
+            var attributes = File.GetAttributes(path);
+            if ((attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint | FileAttributes.Device)) != 0)
+                throw new IOException("The Axis MCP helper package contains a non-regular file.");
+            var length = new FileInfo(path).Length;
+            totalBytes = checked(totalBytes + length);
+            if (totalBytes > 512L * 1024 * 1024)
+                throw new IOException("The Axis MCP helper package exceeds the 512 MB staging limit.");
+            File.Copy(path, Path.Combine(destinationDirectory, Path.GetFileName(path)), overwrite: true);
+        }
+        var stagedAssembly = Path.Combine(destinationDirectory, Path.GetFileName(serverAssemblyPath));
+        if (!File.Exists(stagedAssembly))
+            throw new FileNotFoundException("The Axis MCP helper assembly was not staged.", stagedAssembly);
+        return stagedAssembly;
     }
 
     private static bool VerifyAppContainerToken(IntPtr process, IntPtr expectedSid)
@@ -406,7 +472,7 @@ public sealed class WindowsPluginProcessLauncher : IPluginProcessLauncher
         }
     }
 
-    private sealed class SafeProcessPlugin(Process process, Stream standardInput, Stream standardOutput, Stream standardError, bool isSandboxed) : IPluginProcess
+    private class SafeProcessPlugin(Process process, Stream standardInput, Stream standardOutput, Stream standardError, bool isSandboxed) : IPluginProcess
     {
         private int _disposed;
         public Stream StandardInput { get; } = standardInput;
@@ -416,7 +482,7 @@ public sealed class WindowsPluginProcessLauncher : IPluginProcessLauncher
         public bool HasExited { get { try { return process.HasExited; } catch (InvalidOperationException) { return true; } } }
         public void Kill() { if (!HasExited) process.Kill(entireProcessTree: true); }
         public async Task WaitForExitAsync(CancellationToken cancellationToken) => await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
-        public async ValueTask DisposeAsync()
+        public virtual async ValueTask DisposeAsync()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
             if (!HasExited)
@@ -428,6 +494,25 @@ public sealed class WindowsPluginProcessLauncher : IPluginProcessLauncher
             try { StandardOutput.Dispose(); } catch { }
             try { StandardError.Dispose(); } catch { }
             process.Dispose();
+        }
+    }
+
+    private sealed class SafeBrokeredProcessPlugin(
+        Process process,
+        Stream standardInput,
+        Stream standardOutput,
+        Stream standardError,
+        Stream brokerInput,
+        Stream brokerOutput) : SafeProcessPlugin(process, standardInput, standardOutput, standardError, isSandboxed: true), IBrokeredPluginProcess
+    {
+        public Stream BrokerInput { get; } = brokerInput;
+        public Stream BrokerOutput { get; } = brokerOutput;
+
+        public override async ValueTask DisposeAsync()
+        {
+            try { BrokerInput.Dispose(); } catch { }
+            try { BrokerOutput.Dispose(); } catch { }
+            await base.DisposeAsync().ConfigureAwait(false);
         }
     }
 

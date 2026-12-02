@@ -12,6 +12,7 @@ using Axis.Core.Infrastructure.Web;
 using Axis.Core.Infrastructure.Weather;
 using Axis.Core.Infrastructure.Plugins;
 using Axis.Core.Contracts.Plugins;
+using Axis.Core.Contracts.Platform;
 using Axis.Core.Models;
 
 var endpointText = Environment.GetEnvironmentVariable("AXIS_MODEL_ENDPOINT");
@@ -65,12 +66,12 @@ await using var pluginHost = new PluginHost(pluginProcessLauncher);
 var searchEnabled = SearchToolRegistration.IsEnabled(
     Environment.GetEnvironmentVariable("AXIS_SEARCH_ENABLED"),
     Environment.GetEnvironmentVariable("AXIS_SEARXNG_ENDPOINT"));
-var tools = new List<ITool> { new ReadTextFileTool(fileRoots) };
+var nativeTools = new List<ITool> { new ReadTextFileTool(fileRoots) };
 if (searchEnabled)
 {
     try
     {
-        SearchToolRegistration.CreateTools("true", Environment.GetEnvironmentVariable("AXIS_SEARXNG_ENDPOINT"), tools);
+        SearchToolRegistration.CreateTools("true", Environment.GetEnvironmentVariable("AXIS_SEARXNG_ENDPOINT"), nativeTools);
     }
     catch (ArgumentException exception)
     {
@@ -79,11 +80,34 @@ if (searchEnabled)
     }
 }
 using var weatherHttpClient = new HttpClient();
-tools.Add(new WeatherForecastTool(new OpenMeteoWeatherProvider(weatherHttpClient)));
+nativeTools.Add(new WeatherForecastTool(new OpenMeteoWeatherProvider(weatherHttpClient)));
+var tools = new List<ITool>();
 var executionRegistry = new ToolRegistry(tools);
 var permissionPolicy = new DefaultPermissionPolicy();
 var approval = new ConsoleApproval();
 var gateway = new ExecutionGateway(executionRegistry, permissionPolicy, approval);
+await using var builtinMcpHost = pluginProcessLauncher is IBrokeredPluginProcessLauncher brokeredLauncher
+    ? new BuiltinMcpToolHost(brokeredLauncher, nativeTools)
+    : null;
+if (builtinMcpHost is not null)
+{
+    var startTool = new BuiltinMcpStartupTool(builtinMcpHost, executionRegistry, tools,
+        Path.Combine(AppContext.BaseDirectory, "Axis.BuiltinMcpServer.dll"));
+    var startupRegistry = new ToolRegistry([startTool]);
+    var startupGateway = new ExecutionGateway(startupRegistry, permissionPolicy, approval);
+    var result = await startupGateway.ExecuteAsync(new(startTool.Definition.Name, ToArguments(new { })), CancellationToken.None);
+    if (!result.Succeeded)
+    {
+        Console.Error.WriteLine($"Built-in MCP tools were not started ({result.ErrorCode}): {result.Content}");
+        return 2;
+    }
+}
+else
+{
+    // Keep existing functionality on platforms whose OS sandbox launcher is not implemented yet.
+    tools.AddRange(nativeTools);
+    foreach (var tool in nativeTools) executionRegistry.Register(tool);
+}
 var pluginRuntime = new PluginRuntimeManager(pluginHost, pluginCatalog, pluginCatalog, executionRegistry, tools);
 var pluginAdminRegistry = new ToolRegistry([
     new PluginInstallTool(pluginCatalog, permitNewGrants: false, allowAutonomousCoveredInstall: pluginProcessLauncher.GetAvailability().IsAvailable),
@@ -506,5 +530,38 @@ sealed class ConsoleApproval : IUserApproval
         Console.WriteLine(arguments.GetRawText());
         Console.Write("Approve? Type yes: ");
         return Task.FromResult(string.Equals(Console.ReadLine(), "yes", StringComparison.OrdinalIgnoreCase));
+    }
+}
+
+sealed class BuiltinMcpStartupTool(
+    BuiltinMcpToolHost host,
+    ToolRegistry registry,
+    IList<ITool> modelTools,
+    string helperAssembly) : ITool
+{
+    public ToolDefinition Definition { get; } = new(
+        "builtin_mcp_start",
+        "Start the isolated Axis built-in MCP helper and expose existing tools through the Axis gateway.",
+        new ToolInputSchema(new Dictionary<string, ToolValueType>(), new HashSet<string>(StringComparer.Ordinal)),
+        ToolRisk.SignificantSystemChange);
+
+    public async Task<ToolResult> InvokeAsync(JsonElement arguments, CancellationToken cancellationToken)
+    {
+        if (arguments.ValueKind != JsonValueKind.Object || arguments.EnumerateObject().Any())
+            return ToolResult.Failure("invalid_arguments", "The built-in MCP startup tool takes no arguments.");
+        try
+        {
+            var wrappers = await host.StartAsync(helperAssembly, cancellationToken).ConfigureAwait(false);
+            foreach (var wrapper in wrappers)
+            {
+                registry.Register(wrapper);
+                modelTools.Add(wrapper);
+            }
+            return ToolResult.Success($"Started isolated MCP helper with {wrappers.Count} Axis-brokered tool(s).");
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            return ToolResult.Failure("builtin_mcp_start_failed", exception.Message, true);
+        }
     }
 }

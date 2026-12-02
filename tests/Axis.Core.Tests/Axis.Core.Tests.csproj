@@ -10,6 +10,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Axis.Core\Axis.Core.csproj" />
+    <ProjectReference Include="..\..\src\Axis.BuiltinMcpServer\Axis.BuiltinMcpServer.csproj" />
     <ProjectReference Include="..\..\src\Axis.Platform.Windows\Axis.Platform.Windows.csproj" Condition="$([MSBuild]::IsOSPlatform('Windows'))" />
   </ItemGroup>
 

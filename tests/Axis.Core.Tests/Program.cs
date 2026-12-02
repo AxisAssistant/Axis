@@ -16,6 +16,9 @@ using Axis.Core.Infrastructure.Weather;
 using Axis.Core.Infrastructure.Plugins;
 using Axis.Core.Models;
 using Microsoft.Data.Sqlite;
+#if WINDOWS
+using Axis.Platform.Windows;
+#endif
 
 var tests = new (string Name, Func<Task> Run)[]
 {
@@ -92,6 +95,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("plugins without a declared tool permission require approval on every call", PluginToolsWithoutPermissionRequireApproval),
     ("orchestrator exposes active plugin tools to the model", OrchestratorExposesPluginTools),
     ("plugin host negotiates MCP stdio and surfaces errors with bounded results", PluginHostRunsMcpProcess),
+    ("built-in MCP broker rejects unmatched, altered, and repeated calls", BuiltinMcpBrokerRejectsUnauthorizedCalls),
     ("plugin startup failures are returned and crashed plugins can be restarted", PluginRuntimeRecoversFailedStartsAndSessions),
     ("plugin annotations only raise explicitly unsafe classifications", PluginAnnotationsOnlyRaiseRisk),
     ("plugin host refuses to start when an OS sandbox is unavailable and unknown tools require confirmation", PluginHostFailsClosedAndUnknownToolsRequireApproval),
@@ -99,6 +103,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("null platform adapter reports capabilities as not implemented", NullPlatformAdapterReportsNotImplemented)
 #if WINDOWS
     ,("Windows plugin child process has a verified AppContainer token", WindowsPluginProcessIsSandboxed)
+    ,("built-in MCP helper brokers tools through gateway authorization", BuiltinMcpHelperUsesGateway)
 #endif
 };
 
@@ -2050,6 +2055,50 @@ static async Task PluginHostRunsMcpProcess()
 
     await host.StopAsync(manifest.Id, default);
 }
+
+static Task BuiltinMcpBrokerRejectsUnauthorizedCalls()
+{
+    var tool = new FakeTool(Definition(ToolRisk.ReadOnly));
+    var active = Arguments("{\"text\":\"approved\"}");
+    var matching = new BuiltinMcpBrokerRequest("1", "sample", Arguments("{\"text\":\"approved\"}"));
+    var changedArguments = new BuiltinMcpBrokerRequest("2", "sample", Arguments("{\"text\":\"other\"}"));
+    var changedName = new BuiltinMcpBrokerRequest("3", "different", Arguments("{\"text\":\"approved\"}"));
+    True(BuiltinMcpToolHost.IsBrokerRequestAuthorized(tool, false, active, matching));
+    True(!BuiltinMcpToolHost.IsBrokerRequestAuthorized(null, false, active, matching));
+    True(!BuiltinMcpToolHost.IsBrokerRequestAuthorized(tool, false, active, changedName));
+    True(!BuiltinMcpToolHost.IsBrokerRequestAuthorized(tool, false, active, changedArguments));
+    True(!BuiltinMcpToolHost.IsBrokerRequestAuthorized(tool, true, active, matching));
+    return Task.CompletedTask;
+}
+
+#if WINDOWS
+static async Task BuiltinMcpHelperUsesGateway()
+{
+    var readTool = new FakeTool(Definition(ToolRisk.ReadOnly), ToolResult.Success("read result"));
+    var writeDefinition = new ToolDefinition("sample_write", "A consequential test action.",
+        new ToolInputSchema(new Dictionary<string, ToolValueType> { ["text"] = ToolValueType.String }, new HashSet<string> { "text" }),
+        ToolRisk.SignificantSystemChange);
+    var writeTool = new FakeTool(writeDefinition, ToolResult.Success("write result"));
+    var launcher = new WindowsPluginProcessLauncher();
+    try
+    {
+        await using (var host = new BuiltinMcpToolHost(launcher, [readTool, writeTool]))
+        {
+            var wrappers = await host.StartAsync(Path.Combine(AppContext.BaseDirectory, "Axis.BuiltinMcpServer.dll"), CancellationToken.None);
+            var approval = new FakeApproval(false);
+            var gateway = new ExecutionGateway(new ToolRegistry(wrappers), new DefaultPermissionPolicy(), approval);
+            var allowed = await gateway.ExecuteAsync(new("sample", Arguments("{\"text\":\"ok\"}")), CancellationToken.None);
+            var denied = await gateway.ExecuteAsync(new("sample_write", Arguments("{\"text\":\"no\"}")), CancellationToken.None);
+            True(allowed.Succeeded);
+            Equal(1, readTool.InvocationCount);
+            True(!denied.Succeeded);
+            Equal(0, writeTool.InvocationCount);
+            Equal(1, approval.RequestCount);
+        }
+    }
+    finally { await launcher.RemoveProfileAsync(BuiltinMcpToolHost.PluginId, CancellationToken.None); }
+}
+#endif
 
 static async Task PluginRuntimeRecoversFailedStartsAndSessions()
 {
