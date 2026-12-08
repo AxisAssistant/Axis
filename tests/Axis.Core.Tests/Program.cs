@@ -12,6 +12,7 @@ using Axis.Core.Infrastructure.Platform;
 using Axis.Core.Infrastructure.Web;
 using Axis.Core.Infrastructure.Weather;
 using Axis.Core.Models;
+using Axis.Core.Tests;
 
 var tests = new (string Name, Func<Task> Run)[]
 {
@@ -78,7 +79,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("plugin permission evaluator rejects invalid arguments", PluginPermissionEvaluatorRejectsInvalidArguments),
     ("permission gateway and policy are isolated in Axis.Security", PermissionSystemIsIsolatedInSecurityAssembly),
     ("null platform adapter reports capabilities as not implemented", NullPlatformAdapterReportsNotImplemented)
-};
+}.Concat(BackgroundTaskAndWalTests.All).ToArray();
 
 var failures = 0;
 foreach (var (name, run) in tests)

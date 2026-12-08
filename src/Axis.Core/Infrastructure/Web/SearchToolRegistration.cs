@@ -11,7 +11,9 @@ public static class SearchToolRegistration
         string? enabledValue,
         string? endpointValue,
         List<ITool>? tools = null,
-        HttpClient? httpClient = null)
+        HttpClient? httpClient = null,
+        NewsArticleUrlAllowlist? articleUrls = null,
+        HttpClient? articleHttpClient = null)
     {
         tools ??= [];
         if (!IsEnabled(enabledValue, endpointValue))
@@ -20,10 +22,10 @@ public static class SearchToolRegistration
         var endpoint = SearXngWebSearchProvider.ParseEndpoint(endpointValue);
         var client = httpClient ?? new HttpClient(new HttpClientHandler { AllowAutoRedirect = false });
         var provider = new SearXngWebSearchProvider(client, endpoint);
+        var allowlist = articleUrls ?? NewsArticleUrlAllowlist.ProcessSession;
         tools.Add(new WebSearchTool(provider));
-        tools.Add(new NewsSearchTool(provider));
-        var articleUrls = NewsArticleUrlAllowlist.ProcessSession;
-        tools.Add(new ReadNewsArticleTool(ReadNewsArticleTool.CreateSafeHttpClient(), articleUrls));
+        tools.Add(new NewsSearchTool(provider, allowlist));
+        tools.Add(new ReadNewsArticleTool(articleHttpClient ?? ReadNewsArticleTool.CreateSafeHttpClient(), allowlist));
         return tools;
     }
 }

@@ -116,11 +116,13 @@ Dependency rule: Layer 1 depends on public application contracts; Layer 2 depend
 - Remaining: evaluate bilingual quality, latency, sustained resource use and live model tool-call behavior through local SearXNG; add constrained writes and desktop adapters after policy and audit tests.
 - Add delegated-model adapter with budget/privacy propagation and approval checks.
 
-### Stage 3 — Durable state (memory slice implemented)
+### Stage 3 — Durable state (memory, WAL, and background tasks implemented)
 
 - Added SQLite-backed explicit memory notes with fact/preference/routine/procedure categories, listing/search, edit/delete, and prompt recall across process restarts. The database is local; raw conversation turns are not stored.
-- Added checks for persistence, correction/deletion, search and parameterized queries.
-- Remaining: semantic relevance, retention and backup policy, encryption strategy, task repository, recurring scheduling, checkpoints, idempotent retry behavior and background task lifecycle.
+- Enabled SQLite WAL mode (`PRAGMA journal_mode = WAL`, `PRAGMA busy_timeout = 5000`, default `synchronous = FULL`) for both `memory.db` and `tasks.db` (Issue #44).
+- Added durable background task execution and recurring task scheduling backed by `tasks.db` (`SqliteTaskStore`, `BackgroundTaskManager`, `OrchestratorBackgroundTaskRunner`, `RecurringTaskScheduler`, `LocalModelScheduler`, `ITaskNotifier`, `TurnAnswerFormatter`, `SingleInstanceLock`, and CLI `/tasks` / `/task` commands; Issue #43). Background tasks prioritize interactive chat turns on the shared local model, apply the same grounded weather/news answer formatting as interactive chat, route every tool call through `ExecutionGateway` with deterministic Axis-formatted approval notifications, mark interrupted tasks `Paused` on restart without auto-resume, allow manual checkpoint resume for `Paused` and `Failed` tasks while clearing checkpoints on completion/cancellation, and coalesce missed recurring runs to at most one execution on startup.
+- Added checks for persistence, WAL concurrency, correction/deletion, search, parameterized queries, approval-gate enforcement, pause/resume/cancel/delete lifecycle, priority scheduling, and recurring catch-up behavior.
+- Remaining: semantic relevance, retention and backup policy, encryption strategy, automatic idempotent retry behavior, budget tracking, and live-model validation on an environment with Ollama installed.
 
 ### Multi-platform & plugin foundation tracker
 
