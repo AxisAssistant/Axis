@@ -18,7 +18,7 @@ Axis は、ユーザーの PC に常駐するローカルファーストのパ�
 ### マルチプラットフォーム対応
 - **Core は全 OS 共通にし、OS に触れる部分だけを OS ごとの実装に分ける。**
 - 対象 OS は **Windows を先に実装し、その後 macOS**。オーナーのメイン環境は Windows。
-- Linux は後から対応する。今は実装しないが、Core を変えずに追加できる構造を保つ。
+- Linux 全体への対応は後続段階まで保留する。Windows/macOS の作業に必要な共有 POSIX 実装や限定的な Linux 互換処理は追加してよいが、Linux 全体のサポートを確約するものではない。Linux 固有機能の開発、十分な Linux 検証、CI・リリース対応は Linux 段階まで進めない。現段階で有効にする Linux の動作も安全かつ正しくなければならず、確かめられない場合は安全側に倒して無効にする。
 - UI は **Avalonia** を使う。WPF / WinUI / MAUI は使わない。
 
 プロジェクト構成（「未作成」と書いたものはまだ存在しない）：
@@ -30,6 +30,7 @@ src/
     Contracts/Platform/      ← OS 機能のインターフェースだけを置く
     Contracts/Plugins/       ← プラグインのマニフェスト・ホスト契約（権限判定は Axis.Security）
   Axis.Platform.Windows/     ← Windows 用の実装（現在は雛形のみ）
+  Axis.Platform.Unix/        ← 未作成。必要な場合の共有 POSIX 実装（限定的な Linux 互換処理を含めても、Linux 全体の対応決定とはしない）
   Axis.Platform.MacOS/       ← macOS 用の実装（未作成）
   Axis.Desktop/              ← UI（Avalonia、未作成）
   Axis.Cli/                  ← 起動時に OS を判定し、該当する Platform を登録（PlatformRegistration.cs）
