@@ -37,9 +37,10 @@ public sealed class UnixFileSystem : IPlatformFileSystem
     /// <summary>
     /// Opens the root with O_DIRECTORY | O_NOFOLLOW, then each directory beneath it with openat(2) relative to the
     /// previous directory descriptor and O_NOFOLLOW, so a component that is (or is swapped for) a symbolic link fails
-    /// instead of being followed. The file is opened the same way with O_NONBLOCK (a named pipe does not block) and
-    /// checked with fstat on the opened descriptor. Links in the root's own ancestors are followed: the root is the
-    /// configured trust boundary.
+    /// instead of being followed. Directories are opened search-only (O_SEARCH on macOS, O_PATH on Linux), so, as
+    /// with an absolute-path open, they need search permission but not read permission. The file is opened the same
+    /// way with O_NONBLOCK (a named pipe does not block) and checked with fstat on the opened descriptor. Links in
+    /// the root's own ancestors are followed: the root is the configured trust boundary.
     /// </summary>
     public RegularFileOpenResult OpenRegularFileForRead(string root, string relativePath)
     {
@@ -51,8 +52,10 @@ public sealed class UnixFileSystem : IPlatformFileSystem
         if (SplitComponents(relativePath) is not { Length: > 0 } components)
             return RegularFileOpenResult.Rejected(RegularFileOpenStatus.Failed);
 
-        var rootPath = Path.GetFullPath(root);
-        var rootFd = UnixOpen(rootPath, flags.Directory | flags.NoFollow | flags.CloseOnExec);
+        // O_NOFOLLOW does not apply to a path that ends in a separator, so trim it: "/x/link/" would be followed.
+        var rootPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+        var directoryFlags = flags.SearchOnly | flags.Directory | flags.NoFollow | flags.CloseOnExec;
+        var rootFd = UnixOpen(rootPath, directoryFlags);
         if (rootFd < 0)
             return RegularFileOpenResult.Rejected(
                 MapErrno(Marshal.GetLastPInvokeError(), flags, () => IsSymbolicLink(rootPath)));
@@ -64,7 +67,7 @@ public sealed class UnixFileSystem : IPlatformFileSystem
             for (var index = 0; index < components.Length - 1; index++)
             {
                 var name = components[index];
-                var childFd = OpenAt(directory, name, flags.Directory | flags.NoFollow | flags.CloseOnExec);
+                var childFd = OpenAt(directory, name, directoryFlags);
                 if (childFd < 0)
                     return RegularFileOpenResult.Rejected(
                         MapErrno(Marshal.GetLastPInvokeError(), flags, () => IsSymbolicLinkAt(directory, name)));
@@ -76,7 +79,7 @@ public sealed class UnixFileSystem : IPlatformFileSystem
             if (fileFd < 0)
                 return RegularFileOpenResult.Rejected(MapErrno(Marshal.GetLastPInvokeError(), flags, static () => false));
             file = new SafeFileHandle(fileFd, ownsHandle: true);
-            if (!flags.IsRegularFile(fileFd))
+            if (!IsRegularFileDescriptor(fileFd, flags))
                 return RegularFileOpenResult.Rejected(RegularFileOpenStatus.NotRegularFile);
 
             var stream = new FileStream(file, FileAccess.Read, 16 * 1024, isAsync: false);
@@ -90,8 +93,12 @@ public sealed class UnixFileSystem : IPlatformFileSystem
         }
     }
 
-    /// <summary>open(2) flag values, ELOOP and the regular-file check for one OS and architecture.</summary>
-    internal sealed record OpenFlags(int NonBlock, int NoFollow, int Directory, int CloseOnExec, int Eloop, Func<int, bool> IsRegularFile);
+    /// <summary>
+    /// open(2) flag values, ELOOP and the byte offset of st_mode in struct stat for one OS and architecture.
+    /// <paramref name="SearchOnly"/> opens a directory for lookups only, without needing read permission on it.
+    /// </summary>
+    internal sealed record OpenFlags(
+        int NonBlock, int NoFollow, int Directory, int SearchOnly, int CloseOnExec, int Eloop, int StatModeOffset);
 
     private static OpenFlags? CurrentOpenFlags()
     {
@@ -102,20 +109,22 @@ public sealed class UnixFileSystem : IPlatformFileSystem
         return null;
     }
 
-    // macOS (Darwin, sys/fcntl.h): O_NONBLOCK=0x4, O_NOFOLLOW=0x100, O_DIRECTORY=0x100000, O_CLOEXEC=0x1000000; ELOOP=62.
-    private static readonly OpenFlags MacOsOpenFlags = new(0x0004, 0x0100, 0x100000, 0x1000000, 62, IsMacOsRegularFileDescriptor);
+    // macOS (Darwin, sys/fcntl.h): O_NONBLOCK=0x4, O_NOFOLLOW=0x100, O_DIRECTORY=0x100000, O_EXEC=0x40000000
+    // (O_SEARCH is O_EXEC | O_DIRECTORY), O_CLOEXEC=0x1000000; ELOOP=62. st_mode is at byte offset 4 of the
+    // 144-byte struct stat on both Arm64 and x64.
+    internal static readonly OpenFlags MacOsOpenFlags = new(0x0004, 0x0100, 0x100000, 0x40000000, 0x1000000, 62, 4);
 
     /// <summary>
-    /// Linux flag values. O_NONBLOCK (0x800) and O_CLOEXEC (0x80000) are shared, but O_NOFOLLOW and O_DIRECTORY are
-    /// 0x20000 and 0x10000 on x64 (include/uapi/asm-generic/fcntl.h) and 0x8000 and 0x4000 on Arm64
-    /// (arch/arm64/include/uapi/asm/fcntl.h), where 0x10000 is O_DIRECT and 0x20000 is O_LARGEFILE. ELOOP is 40.
-    /// Other architectures return null and are refused.
+    /// Linux flag values. O_NONBLOCK (0x800), O_PATH (0x200000) and O_CLOEXEC (0x80000) are shared, but O_NOFOLLOW
+    /// and O_DIRECTORY are 0x20000 and 0x10000 on x64 (include/uapi/asm-generic/fcntl.h) and 0x8000 and 0x4000 on
+    /// Arm64 (arch/arm64/include/uapi/asm/fcntl.h), where 0x10000 is O_DIRECT and 0x20000 is O_LARGEFILE. ELOOP is
+    /// 40. st_mode is at byte offset 24 of struct stat on x64 and 16 on Arm64. Other architectures return null and
+    /// are refused.
     /// </summary>
     internal static OpenFlags? LinuxOpenFlags(Architecture architecture) => architecture switch
     {
-        // Linux struct stat: st_mode (uint32) is at byte offset 24 on x64 and 16 on Arm64.
-        Architecture.X64 => new(0x0800, 0x20000, 0x10000, 0x80000, 40, fd => IsLinuxRegularFileDescriptor(fd, 24)),
-        Architecture.Arm64 => new(0x0800, 0x8000, 0x4000, 0x80000, 40, fd => IsLinuxRegularFileDescriptor(fd, 16)),
+        Architecture.X64 => new(0x0800, 0x20000, 0x10000, 0x200000, 0x80000, 40, 24),
+        Architecture.Arm64 => new(0x0800, 0x8000, 0x4000, 0x200000, 0x80000, 40, 16),
         _ => null
     };
 
@@ -162,25 +171,18 @@ public sealed class UnixFileSystem : IPlatformFileSystem
         return isLink;
     }
 
-    private static bool IsMacOsRegularFileDescriptor(int fd)
+    private static bool IsRegularFileDescriptor(int fd, OpenFlags flags)
     {
-        // macOS struct stat is 144 bytes; st_mode (uint16) is at byte offset 4 on both Arm64 and x64.
-        Span<byte> statBuffer = stackalloc byte[144];
-        var status = RuntimeInformation.ProcessArchitecture == Architecture.X64
+        // Large enough for struct stat on every supported OS and architecture (144 bytes on macOS and Linux x64,
+        // 128 on Linux Arm64). st_mode is 16 bits on macOS and 32 on Linux; the file-type bits are in the low 16,
+        // and all supported architectures are little-endian.
+        Span<byte> statBuffer = stackalloc byte[256];
+        var status = OperatingSystem.IsMacOS() && RuntimeInformation.ProcessArchitecture == Architecture.X64
             ? MacOsFstatInode64(fd, ref MemoryMarshal.GetReference(statBuffer))
             : UnixFstat(fd, ref MemoryMarshal.GetReference(statBuffer));
         if (status != 0)
             return false;
-        var mode = MemoryMarshal.Read<ushort>(statBuffer[4..]);
-        return (mode & 0xF000) == 0x8000;
-    }
-
-    private static bool IsLinuxRegularFileDescriptor(int fd, int modeOffset)
-    {
-        Span<byte> statBuffer = stackalloc byte[256];
-        if (UnixFstat(fd, ref MemoryMarshal.GetReference(statBuffer)) != 0)
-            return false;
-        var mode = MemoryMarshal.Read<uint>(statBuffer[modeOffset..]);
+        var mode = MemoryMarshal.Read<ushort>(statBuffer[flags.StatModeOffset..]);
         return (mode & 0xF000) == 0x8000;
     }
 

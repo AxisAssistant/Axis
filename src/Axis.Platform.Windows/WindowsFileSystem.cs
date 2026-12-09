@@ -8,8 +8,11 @@ namespace Axis.Platform.Windows;
 public sealed class WindowsFileSystem : IPlatformFileSystem
 {
     private const uint Synchronize = 0x00100000;
-    private const uint FileTraverse = 0x00000020;
     private const uint FileReadAttributes = 0x00000080;
+    // Directories are only used as the starting point of the next relative open and to read their attributes. They
+    // are not opened with FILE_TRAVERSE or FILE_LIST_DIRECTORY, so, as with an absolute-path open, a directory the
+    // user may pass through but not list or "execute" still works.
+    private const uint DirectoryAccess = FileReadAttributes | Synchronize;
     private const uint FileGenericRead = 0x00120089;
     private const uint FileShareRead = 0x00000001;
     private const uint FileShareAll = 0x00000007; // read, write and delete
@@ -46,7 +49,7 @@ public sealed class WindowsFileSystem : IPlatformFileSystem
     /// swapped for) a symbolic link, junction or other reparse point is opened as itself, seen on its handle, and
     /// refused, so the walk never leaves the root. FILE_FLAG_OPEN_REPARSE_POINT on a full path would protect only the
     /// final component. Reparse points in the root's own ancestors are followed: the root is the configured trust
-    /// boundary.
+    /// boundary. The file handle is opened for overlapped I/O so a read in progress can be cancelled.
     /// </summary>
     public RegularFileOpenResult OpenRegularFileForRead(string root, string relativePath)
     {
@@ -58,7 +61,8 @@ public sealed class WindowsFileSystem : IPlatformFileSystem
         string extendedRoot;
         try
         {
-            extendedRoot = ToExtendedPath(root);
+            // Trim a trailing separator so the root's own name, not "name\", is what is opened without following.
+            extendedRoot = ToExtendedPath(Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)));
         }
         catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException)
         {
@@ -66,7 +70,7 @@ public sealed class WindowsFileSystem : IPlatformFileSystem
         }
 
         SafeFileHandle? directory = CreateFile(
-            extendedRoot, FileTraverse | FileReadAttributes | Synchronize, FileShareAll, 0, OpenExisting,
+            extendedRoot, DirectoryAccess, FileShareAll, 0, OpenExisting,
             FileFlagBackupSemantics | FileFlagOpenReparsePoint, 0);
         if (directory.IsInvalid)
         {
@@ -84,7 +88,7 @@ public sealed class WindowsFileSystem : IPlatformFileSystem
             for (var index = 0; index < components.Length - 1; index++)
             {
                 var status = OpenRelative(
-                    directory, components[index], FileTraverse | FileReadAttributes | Synchronize, FileShareAll,
+                    directory, components[index], DirectoryAccess, FileShareAll,
                     FileDirectoryFile | FileOpenReparsePointOption | FileSynchronousIoNonAlert, out var child);
                 if (status < 0)
                 {
@@ -99,7 +103,8 @@ public sealed class WindowsFileSystem : IPlatformFileSystem
 
             var fileStatus = OpenRelative(
                 directory, components[^1], FileGenericRead, FileShareRead,
-                FileNonDirectoryFile | FileOpenReparsePointOption | FileSynchronousIoNonAlert | FileSequentialOnly,
+                // No FILE_SYNCHRONOUS_IO_* option: the handle is overlapped, matching isAsync below.
+                FileNonDirectoryFile | FileOpenReparsePointOption | FileSequentialOnly,
                 out var opened);
             if (fileStatus < 0)
             {
@@ -118,7 +123,7 @@ public sealed class WindowsFileSystem : IPlatformFileSystem
                 return RegularFileOpenResult.Rejected(RegularFileOpenStatus.NotRegularFile);
             }
 
-            var stream = new FileStream(file, FileAccess.Read, 16 * 1024, isAsync: false);
+            var stream = new FileStream(file, FileAccess.Read, 16 * 1024, isAsync: true);
             file = null;
             return RegularFileOpenResult.Opened(stream);
         }

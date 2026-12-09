@@ -39,6 +39,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("platform file system opens only regular files, without following links or blocking on pipes", PlatformFileSystemOpensOnlyRegularFiles),
     ("Linux open flags use each architecture's O_NOFOLLOW and refuse unverified architectures", UnixFileSystemUsesLinuxOpenFlagsPerArchitecture),
     ("platform file system refuses linked parent directories and a linked root", PlatformFileSystemRefusesLinkedParentComponents),
+    ("Unix file system reads through directories that grant search but not read permission", UnixFileSystemWalksSearchOnlyDirectories),
     ("file tool never reads outside the root while a parent directory is swapped for a link", FileToolNeverReadsOutsideRootWhileParentIsSwapped),
     ("file tool compares paths the way the platform file system says", FileToolUsesPlatformPathComparison),
     ("file tool reads UTF-8 within allowed roots", FileToolReadsAllowedFile),
@@ -610,10 +611,14 @@ static async Task PlatformFileSystemRefusesLinkedParentComponents()
         Directory.CreateSymbolicLink(rootLink, root);
         await File.WriteAllTextAsync(Path.Combine(root, "notes.txt"), "inside");
         Equal(RegularFileOpenStatus.LinkDenied, fileSystem.OpenRegularFileForRead(rootLink, "notes.txt").Status);
+        // A trailing separator must not turn the root link into one that is followed.
+        Equal(RegularFileOpenStatus.LinkDenied,
+            fileSystem.OpenRegularFileForRead(rootLink + Path.DirectorySeparatorChar, "notes.txt").Status);
+        Equal(RegularFileOpenStatus.Opened, OpenAndClose(fileSystem, root + Path.DirectorySeparatorChar, "notes.txt"));
 
         // Through the tool the same requests are refused and the outside file is never returned.
         var tool = new ReadTextFileTool([root], fileSystem);
-        foreach (var path in new[] { "linked/secret.txt", "real/linked/secret.txt" })
+        foreach (var path in new[] { Path.Combine("linked", "secret.txt"), Path.Combine("real", "linked", "secret.txt") })
         {
             var result = await tool.InvokeAsync(Arguments(JsonSerializer.Serialize(new { path })), default);
             True(!result.Succeeded);
@@ -624,6 +629,40 @@ static async Task PlatformFileSystemRefusesLinkedParentComponents()
     {
         Directory.Delete(root, recursive: true);
         Directory.Delete(outside, recursive: true);
+    }
+}
+
+static RegularFileOpenStatus OpenAndClose(IPlatformFileSystem fileSystem, string root, string relativePath)
+{
+    var result = fileSystem.OpenRegularFileForRead(root, relativePath);
+    result.Stream?.Dispose();
+    return result.Status;
+}
+
+static async Task UnixFileSystemWalksSearchOnlyDirectories()
+{
+    if (OperatingSystem.IsWindows())
+        return;
+
+    var root = NewDirectory();
+    var searchOnly = Path.Combine(root, "search-only");
+    try
+    {
+        Directory.CreateDirectory(Path.Combine(searchOnly, "inner"));
+        await File.WriteAllTextAsync(Path.Combine(searchOnly, "inner", "notes.txt"), "reachable");
+        // Search (execute) permission without read permission: the directory can be passed through but not listed.
+        // An absolute-path open reads the file, so the root-relative walk must too.
+        File.SetUnixFileMode(searchOnly, UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+
+        var opened = TestPlatform.FileSystem.OpenRegularFileForRead(root, Path.Combine("search-only", "inner", "notes.txt"));
+        Equal(RegularFileOpenStatus.Opened, opened.Status);
+        using (var reader = new StreamReader(opened.Stream!))
+            Equal("reachable", await reader.ReadToEndAsync());
+    }
+    finally
+    {
+        File.SetUnixFileMode(searchOnly, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        Directory.Delete(root, recursive: true);
     }
 }
 
@@ -648,7 +687,7 @@ static async Task FileToolNeverReadsOutsideRootWhileParentIsSwapped()
         // A real race: one thread keeps swapping root/sub between the real directory and a link to the outside
         // directory while the tool keeps reading sub/data.txt. No read may ever return the outside file.
         var tool = new ReadTextFileTool([root], TestPlatform.FileSystem);
-        stop.CancelAfter(TimeSpan.FromSeconds(1.5));
+        var readArguments = Arguments(JsonSerializer.Serialize(new { path = Path.Combine("sub", "data.txt") }));
         var swaps = 0;
         swapper = Task.Run(() =>
         {
@@ -660,7 +699,7 @@ static async Task FileToolNeverReadsOutsideRootWhileParentIsSwapped()
                     Directory.CreateSymbolicLink(sub, outside);
                     Directory.Delete(sub);
                     Directory.Move(parked, sub);
-                    swaps++;
+                    Interlocked.Increment(ref swaps);
                 }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                 {
@@ -670,17 +709,22 @@ static async Task FileToolNeverReadsOutsideRootWhileParentIsSwapped()
             }
         });
 
+        // Keep racing for at least a second, then until both sides have demonstrably run. The generous limit only
+        // matters on a slow machine; on Windows an open read handle can make individual swaps fail and retry.
         var insideReads = 0;
-        while (!stop.IsCancellationRequested)
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        while (elapsed.Elapsed < TimeSpan.FromSeconds(60) &&
+               (elapsed.Elapsed < TimeSpan.FromSeconds(1) || Volatile.Read(ref swaps) < 20 || insideReads < 20))
         {
-            var result = await tool.InvokeAsync(Arguments("{\"path\":\"sub/data.txt\"}"), default);
+            var result = await tool.InvokeAsync(readArguments, default);
             True(!result.Content.Contains("OUTSIDE", StringComparison.Ordinal));
             if (result.Succeeded)
                 insideReads++;
         }
+        stop.Cancel();
         await swapper;
-        True(swaps > 0);
-        True(insideReads > 0);
+        True(swaps >= 20);
+        True(insideReads >= 20);
     }
     finally
     {
@@ -737,8 +781,16 @@ static Task UnixFileSystemUsesLinuxOpenFlagsPerArchitecture()
     // O_DIRECT and would let open(2) follow a symbolic link.
     var x64 = Axis.Platform.Unix.UnixFileSystem.LinuxOpenFlags(System.Runtime.InteropServices.Architecture.X64)!;
     var arm64 = Axis.Platform.Unix.UnixFileSystem.LinuxOpenFlags(System.Runtime.InteropServices.Architecture.Arm64)!;
-    Equal((0x0800, 0x20000, 0x10000, 0x80000, 40), (x64.NonBlock, x64.NoFollow, x64.Directory, x64.CloseOnExec, x64.Eloop));
-    Equal((0x0800, 0x8000, 0x4000, 0x80000, 40), (arm64.NonBlock, arm64.NoFollow, arm64.Directory, arm64.CloseOnExec, arm64.Eloop));
+    Equal(new Axis.Platform.Unix.UnixFileSystem.OpenFlags(
+        NonBlock: 0x0800, NoFollow: 0x20000, Directory: 0x10000, SearchOnly: 0x200000, CloseOnExec: 0x80000, Eloop: 40,
+        StatModeOffset: 24), x64);
+    Equal(new Axis.Platform.Unix.UnixFileSystem.OpenFlags(
+        NonBlock: 0x0800, NoFollow: 0x8000, Directory: 0x4000, SearchOnly: 0x200000, CloseOnExec: 0x80000, Eloop: 40,
+        StatModeOffset: 16), arm64);
+    // macOS: O_SEARCH is O_EXEC (0x40000000) | O_DIRECTORY.
+    Equal(new Axis.Platform.Unix.UnixFileSystem.OpenFlags(
+        NonBlock: 0x0004, NoFollow: 0x0100, Directory: 0x100000, SearchOnly: 0x40000000, CloseOnExec: 0x1000000, Eloop: 62,
+        StatModeOffset: 4), Axis.Platform.Unix.UnixFileSystem.MacOsOpenFlags);
 
     // Architectures without verified values are refused instead of guessed.
     foreach (var other in new[]
@@ -844,6 +896,11 @@ static async Task FileToolRejectsNonRegularFiles()
         Directory.CreateDirectory(subDir);
         var dirResult = await tool.InvokeAsync(Arguments("{\"path\":\"subdir\"}"), default);
         True(!dirResult.Succeeded);
+        Equal("not_regular_file", dirResult.ErrorCode);
+        // A trailing separator names the directory too; it is not a different kind of failure.
+        var trailing = await tool.InvokeAsync(
+            Arguments(JsonSerializer.Serialize(new { path = "subdir" + Path.DirectorySeparatorChar })), default);
+        Equal("not_regular_file", trailing.ErrorCode);
 
         if (!OperatingSystem.IsWindows())
         {

@@ -59,8 +59,9 @@ public sealed class ReadTextFileTool : ITool
         var root = _roots.FirstOrDefault(allowed => IsWithin(allowed, candidate));
         if (root is null)
             return ToolResult.Failure("path_not_allowed", "The requested file is outside configured read roots.");
+        // A path that ends in a separator names a directory, as does the root itself.
         var relativePath = Path.GetRelativePath(root, candidate);
-        if (relativePath == ".")
+        if (relativePath == "." || Path.EndsInDirectorySeparator(candidate))
             return ToolResult.Failure("not_regular_file", "Only regular files can be read by this tool.");
 
         try
