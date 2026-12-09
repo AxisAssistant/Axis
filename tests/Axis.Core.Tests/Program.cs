@@ -12,6 +12,7 @@ using Axis.Core.Infrastructure.Platform;
 using Axis.Core.Infrastructure.Web;
 using Axis.Core.Infrastructure.Weather;
 using Axis.Core.Models;
+using Axis.Core.Tests;
 
 var tests = new (string Name, Func<Task> Run)[]
 {
@@ -32,8 +33,15 @@ var tests = new (string Name, Func<Task> Run)[]
     ("memories persist and remain editable/deletable", MemoryPersistenceAndControls),
     ("memory search treats input as data", MemorySearchIsParameterized),
     ("memory search matches punctuated natural questions", MemorySearchMatchesNaturalQuestion),
-    ("memory store creates owner-only data directory on Unix", MemoryStoreCreatesOwnerOnlyDirectoryOnUnix),
-    ("memory store tightens existing data directory permissions on Unix", MemoryStoreTightensExistingDirectoryPermissionsOnUnix),
+    ("Unix file system creates owner-only data directories", UnixFileSystemCreatesOwnerOnlyDirectory),
+    ("Unix file system tightens existing data directory permissions", UnixFileSystemTightensExistingDirectoryPermissions),
+    ("SQLite stores refuse a missing data directory instead of creating it", SqliteStoresRefuseMissingDirectory),
+    ("platform file system opens only regular files, without following links or blocking on pipes", PlatformFileSystemOpensOnlyRegularFiles),
+    ("Linux open flags use each architecture's O_NOFOLLOW and refuse unverified architectures", UnixFileSystemUsesLinuxOpenFlagsPerArchitecture),
+    ("platform file system refuses linked parent directories and a linked root", PlatformFileSystemRefusesLinkedParentComponents),
+    ("Unix file system reads through directories that grant search but not read permission", UnixFileSystemWalksSearchOnlyDirectories),
+    ("file tool never reads outside the root while a parent directory is swapped for a link", FileToolNeverReadsOutsideRootWhileParentIsSwapped),
+    ("file tool compares paths the way the platform file system says", FileToolUsesPlatformPathComparison),
     ("file tool reads UTF-8 within allowed roots", FileToolReadsAllowedFile),
     ("file tool rejects paths outside allowed roots", FileToolRejectsTraversal),
     ("file tool enforces a size limit", FileToolEnforcesSizeLimit),
@@ -78,7 +86,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("plugin permission evaluator rejects invalid arguments", PluginPermissionEvaluatorRejectsInvalidArguments),
     ("permission gateway and policy are isolated in Axis.Security", PermissionSystemIsIsolatedInSecurityAssembly),
     ("null platform adapter reports capabilities as not implemented", NullPlatformAdapterReportsNotImplemented)
-};
+}.Concat(BackgroundTaskAndWalTests.All).ToArray();
 
 var failures = 0;
 foreach (var (name, run) in tests)
@@ -434,20 +442,23 @@ static Task MemorySearchMatchesNaturalQuestion()
     return Task.CompletedTask;
 }
 
-static Task MemoryStoreCreatesOwnerOnlyDirectoryOnUnix()
+static Task UnixFileSystemCreatesOwnerOnlyDirectory()
 {
+    if (OperatingSystem.IsWindows())
+        return Task.CompletedTask;
+
     var root = Path.Combine(Path.GetTempPath(), $"axis-memdir-{Guid.NewGuid():N}");
-    var dataDir = Path.Combine(root, "data");
-    var dbPath = Path.Combine(dataDir, "memory.db");
+    var dataDir = Path.Combine(root, "nested", "data");
     try
     {
-        _ = new SqliteMemoryStore(dbPath);
+        new Axis.Platform.Unix.UnixFileSystem().EnsurePrivateDirectory(dataDir);
         True(Directory.Exists(dataDir));
-        if (!OperatingSystem.IsWindows())
-        {
-            const UnixFileMode expected = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
-            Equal(expected, File.GetUnixFileMode(dataDir));
-        }
+        Equal(Axis.Platform.Unix.UnixFileSystem.OwnerOnlyMode, File.GetUnixFileMode(dataDir));
+
+        // The stores work in a directory prepared this way.
+        var memory = new SqliteMemoryStore(Path.Combine(dataDir, "memory.db"));
+        memory.Add(MemoryCategory.Fact, "Prepared directory works.");
+        Equal(1, memory.List(10).Count);
     }
     finally
     {
@@ -457,30 +468,25 @@ static Task MemoryStoreCreatesOwnerOnlyDirectoryOnUnix()
     return Task.CompletedTask;
 }
 
-static Task MemoryStoreTightensExistingDirectoryPermissionsOnUnix()
+static Task UnixFileSystemTightensExistingDirectoryPermissions()
 {
+    if (OperatingSystem.IsWindows())
+        return Task.CompletedTask;
+
     var root = Path.Combine(Path.GetTempPath(), $"axis-memdir-existing-{Guid.NewGuid():N}");
     var dataDir = Path.Combine(root, "data");
-    var dbPath = Path.Combine(dataDir, "memory.db");
     try
     {
         Directory.CreateDirectory(dataDir);
-        if (!OperatingSystem.IsWindows())
-        {
-            const UnixFileMode permissive =
-                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
-                UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
-                UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
-            File.SetUnixFileMode(dataDir, permissive);
-            Equal(permissive, File.GetUnixFileMode(dataDir));
-        }
+        const UnixFileMode permissive =
+            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+            UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+            UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
+        File.SetUnixFileMode(dataDir, permissive);
+        Equal(permissive, File.GetUnixFileMode(dataDir));
 
-        _ = new SqliteMemoryStore(dbPath);
-        if (!OperatingSystem.IsWindows())
-        {
-            const UnixFileMode expected = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
-            Equal(expected, File.GetUnixFileMode(dataDir));
-        }
+        new Axis.Platform.Unix.UnixFileSystem().EnsurePrivateDirectory(dataDir);
+        Equal(Axis.Platform.Unix.UnixFileSystem.OwnerOnlyMode, File.GetUnixFileMode(dataDir));
     }
     finally
     {
@@ -488,6 +494,336 @@ static Task MemoryStoreTightensExistingDirectoryPermissionsOnUnix()
             Directory.Delete(root, recursive: true);
     }
     return Task.CompletedTask;
+}
+
+static Task SqliteStoresRefuseMissingDirectory()
+{
+    var root = Path.Combine(Path.GetTempPath(), $"axis-missing-{Guid.NewGuid():N}");
+    var dataDir = Path.Combine(root, "data");
+    try
+    {
+        var memoryRefused = false;
+        try { _ = new SqliteMemoryStore(Path.Combine(dataDir, "memory.db")); }
+        catch (DirectoryNotFoundException) { memoryRefused = true; }
+        True(memoryRefused);
+
+        var tasksRefused = false;
+        try { _ = new Axis.Core.Infrastructure.Tasks.SqliteTaskStore(Path.Combine(dataDir, "tasks.db")); }
+        catch (DirectoryNotFoundException) { tasksRefused = true; }
+        True(tasksRefused);
+
+        // Neither store created the directory with default (possibly world-readable) permissions.
+        True(!Directory.Exists(root));
+    }
+    finally
+    {
+        if (Directory.Exists(root))
+            Directory.Delete(root, recursive: true);
+    }
+    return Task.CompletedTask;
+}
+
+static async Task PlatformFileSystemOpensOnlyRegularFiles()
+{
+    var root = NewDirectory();
+    try
+    {
+        var fileSystem = TestPlatform.FileSystem;
+        var regular = Path.Combine(root, "notes.txt");
+        await File.WriteAllTextAsync(regular, "hello");
+        Directory.CreateDirectory(Path.Combine(root, "nested", "deeper"));
+        await File.WriteAllTextAsync(Path.Combine(root, "nested", "deeper", "inner.txt"), "inner");
+
+        var opened = fileSystem.OpenRegularFileForRead(root, "notes.txt");
+        Equal(RegularFileOpenStatus.Opened, opened.Status);
+        using (var reader = new StreamReader(opened.Stream!))
+            Equal("hello", await reader.ReadToEndAsync());
+        var nested = fileSystem.OpenRegularFileForRead(root, Path.Combine("nested", "deeper", "inner.txt"));
+        Equal(RegularFileOpenStatus.Opened, nested.Status);
+        using (var reader = new StreamReader(nested.Stream!))
+            Equal("inner", await reader.ReadToEndAsync());
+
+        Equal(RegularFileOpenStatus.NotRegularFile, fileSystem.OpenRegularFileForRead(root, "nested").Status);
+        Equal(RegularFileOpenStatus.NotFound, fileSystem.OpenRegularFileForRead(root, "missing.txt").Status);
+        Equal(RegularFileOpenStatus.NotFound, fileSystem.OpenRegularFileForRead(root, Path.Combine("missing", "notes.txt")).Status);
+
+        // Only plain relative names are walked: no empty, "." or ".." components and no rooted paths.
+        foreach (var invalid in new[]
+                 {
+                     "", Path.Combine("..", Path.GetFileName(root), "notes.txt"), Path.Combine(".", "notes.txt"),
+                     "nested" + Path.DirectorySeparatorChar + Path.DirectorySeparatorChar + "deeper", regular
+                 })
+        {
+            Equal(RegularFileOpenStatus.Failed, fileSystem.OpenRegularFileForRead(root, invalid).Status);
+        }
+
+        // The opener itself refuses a final symbolic link (O_NOFOLLOW on macOS and Linux, FILE_OPEN_REPARSE_POINT on Windows).
+        var link = Path.Combine(root, "link.txt");
+        if (TryCreateSymbolicLink(() => File.CreateSymbolicLink(link, regular)))
+            Equal(RegularFileOpenStatus.LinkDenied, fileSystem.OpenRegularFileForRead(root, "link.txt").Status);
+
+        if (!OperatingSystem.IsWindows())
+        {
+            var fifoPath = Path.Combine(root, "named.pipe");
+            using var mkfifo = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "mkfifo",
+                ArgumentList = { fifoPath },
+                UseShellExecute = false,
+                CreateNoWindow = true
+            })!;
+            await mkfifo.WaitForExitAsync();
+            Equal(0, mkfifo.ExitCode);
+            var fifo = await Task.Run(() => fileSystem.OpenRegularFileForRead(root, "named.pipe")).WaitAsync(TimeSpan.FromSeconds(5));
+            Equal(RegularFileOpenStatus.NotRegularFile, fifo.Status);
+        }
+    }
+    finally
+    {
+        Directory.Delete(root, recursive: true);
+    }
+}
+
+static async Task PlatformFileSystemRefusesLinkedParentComponents()
+{
+    var root = NewDirectory();
+    var outside = NewDirectory();
+    try
+    {
+        var fileSystem = TestPlatform.FileSystem;
+        await File.WriteAllTextAsync(Path.Combine(outside, "secret.txt"), "outside the root");
+        Directory.CreateDirectory(Path.Combine(root, "real"));
+
+        // A parent directory replaced by a link to a directory outside the root, as an attacker would swap it in
+        // after the tool's path check. Opening by absolute path would follow it; the root-relative walk must not.
+        var linkedParent = Path.Combine(root, "linked");
+        if (!TryCreateSymbolicLink(() => Directory.CreateSymbolicLink(linkedParent, outside)))
+            return;
+        IsLinkRefusal(fileSystem.OpenRegularFileForRead(root, Path.Combine("linked", "secret.txt")).Status);
+
+        // The same deeper in the tree.
+        var deepLink = Path.Combine(root, "real", "linked");
+        Directory.CreateSymbolicLink(deepLink, outside);
+        IsLinkRefusal(fileSystem.OpenRegularFileForRead(root, Path.Combine("real", "linked", "secret.txt")).Status);
+
+        // The root itself must not be a link either; links above the root (such as /var on macOS) are followed.
+        var rootLink = Path.Combine(outside, "root-link");
+        Directory.CreateSymbolicLink(rootLink, root);
+        await File.WriteAllTextAsync(Path.Combine(root, "notes.txt"), "inside");
+        Equal(RegularFileOpenStatus.LinkDenied, fileSystem.OpenRegularFileForRead(rootLink, "notes.txt").Status);
+        // A trailing separator must not turn the root link into one that is followed.
+        Equal(RegularFileOpenStatus.LinkDenied,
+            fileSystem.OpenRegularFileForRead(rootLink + Path.DirectorySeparatorChar, "notes.txt").Status);
+        Equal(RegularFileOpenStatus.Opened, OpenAndClose(fileSystem, root + Path.DirectorySeparatorChar, "notes.txt"));
+
+        // Through the tool the same requests are refused and the outside file is never returned.
+        var tool = new ReadTextFileTool([root], fileSystem);
+        foreach (var path in new[] { Path.Combine("linked", "secret.txt"), Path.Combine("real", "linked", "secret.txt") })
+        {
+            var result = await tool.InvokeAsync(Arguments(JsonSerializer.Serialize(new { path })), default);
+            True(!result.Succeeded);
+            True(!result.Content.Contains("outside the root", StringComparison.Ordinal));
+        }
+    }
+    finally
+    {
+        Directory.Delete(root, recursive: true);
+        Directory.Delete(outside, recursive: true);
+    }
+}
+
+static RegularFileOpenStatus OpenAndClose(IPlatformFileSystem fileSystem, string root, string relativePath)
+{
+    var result = fileSystem.OpenRegularFileForRead(root, relativePath);
+    result.Stream?.Dispose();
+    return result.Status;
+}
+
+static async Task UnixFileSystemWalksSearchOnlyDirectories()
+{
+    if (OperatingSystem.IsWindows())
+        return;
+
+    var root = NewDirectory();
+    var searchOnly = Path.Combine(root, "search-only");
+    try
+    {
+        Directory.CreateDirectory(Path.Combine(searchOnly, "inner"));
+        await File.WriteAllTextAsync(Path.Combine(searchOnly, "inner", "notes.txt"), "reachable");
+        // Search (execute) permission without read permission: the directory can be passed through but not listed.
+        // An absolute-path open reads the file, so the root-relative walk must too.
+        File.SetUnixFileMode(searchOnly, UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+
+        var opened = TestPlatform.FileSystem.OpenRegularFileForRead(root, Path.Combine("search-only", "inner", "notes.txt"));
+        Equal(RegularFileOpenStatus.Opened, opened.Status);
+        using (var reader = new StreamReader(opened.Stream!))
+            Equal("reachable", await reader.ReadToEndAsync());
+    }
+    finally
+    {
+        File.SetUnixFileMode(searchOnly, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        Directory.Delete(root, recursive: true);
+    }
+}
+
+static async Task FileToolNeverReadsOutsideRootWhileParentIsSwapped()
+{
+    var root = NewDirectory();
+    var outside = NewDirectory();
+    using var stop = new CancellationTokenSource();
+    Task swapper = Task.CompletedTask;
+    try
+    {
+        var sub = Path.Combine(root, "sub");
+        var parked = Path.Combine(root, "sub-parked");
+        Directory.CreateDirectory(sub);
+        await File.WriteAllTextAsync(Path.Combine(sub, "data.txt"), "inside");
+        await File.WriteAllTextAsync(Path.Combine(outside, "data.txt"), "OUTSIDE");
+        var probe = Path.Combine(root, "probe");
+        if (!TryCreateSymbolicLink(() => Directory.CreateSymbolicLink(probe, outside)))
+            return;
+        Directory.Delete(probe);
+
+        // A real race: one thread keeps swapping root/sub between the real directory and a link to the outside
+        // directory while the tool keeps reading sub/data.txt. No read may ever return the outside file.
+        var tool = new ReadTextFileTool([root], TestPlatform.FileSystem);
+        var readArguments = Arguments(JsonSerializer.Serialize(new { path = Path.Combine("sub", "data.txt") }));
+        var swaps = 0;
+        swapper = Task.Run(() =>
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                try
+                {
+                    Directory.Move(sub, parked);
+                    Directory.CreateSymbolicLink(sub, outside);
+                    Directory.Delete(sub);
+                    Directory.Move(parked, sub);
+                    Interlocked.Increment(ref swaps);
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    // A handle held by a concurrent read can block a move or delete on Windows; restore and retry.
+                    RestoreSwappedDirectory(sub, parked);
+                }
+            }
+        });
+
+        // Keep racing for at least a second, then until both sides have demonstrably run. The generous limit only
+        // matters on a slow machine; on Windows an open read handle can make individual swaps fail and retry.
+        var insideReads = 0;
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        while (elapsed.Elapsed < TimeSpan.FromSeconds(60) &&
+               (elapsed.Elapsed < TimeSpan.FromSeconds(1) || Volatile.Read(ref swaps) < 20 || insideReads < 20))
+        {
+            var result = await tool.InvokeAsync(readArguments, default);
+            True(!result.Content.Contains("OUTSIDE", StringComparison.Ordinal));
+            if (result.Succeeded)
+                insideReads++;
+        }
+        stop.Cancel();
+        await swapper;
+        True(swaps >= 20);
+        True(insideReads >= 20);
+    }
+    finally
+    {
+        // Stop the swapper before cleaning up, so a failed assertion is reported instead of a cleanup race.
+        stop.Cancel();
+        await swapper;
+        Directory.Delete(root, recursive: true);
+        Directory.Delete(outside, recursive: true);
+    }
+}
+
+static void IsLinkRefusal(RegularFileOpenStatus status) => Equal(RegularFileOpenStatus.LinkDenied, status);
+
+static void RestoreSwappedDirectory(string sub, string parked)
+{
+    try
+    {
+        if (new DirectoryInfo(sub).LinkTarget is not null)
+            Directory.Delete(sub);
+        if (Directory.Exists(parked) && !Directory.Exists(sub))
+            Directory.Move(parked, sub);
+    }
+    catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+    {
+        // Still busy; the next iteration tries again.
+    }
+}
+
+// Windows needs Developer Mode or administrator rights to create symbolic links. CI runs as administrator, so the
+// link check only skips on a developer machine without those rights, and never in CI.
+static bool TryCreateSymbolicLink(Action create)
+{
+    try
+    {
+        create();
+        return true;
+    }
+    catch (Exception exception) when (OperatingSystem.IsWindows() &&
+        Environment.GetEnvironmentVariable("GITHUB_ACTIONS") != "true" &&
+        exception is UnauthorizedAccessException or IOException)
+    {
+        Console.WriteLine($"SKIP symbolic link check: {exception.Message}");
+        return false;
+    }
+}
+
+static Task UnixFileSystemUsesLinuxOpenFlagsPerArchitecture()
+{
+    // Pure flag selection, but UnixFileSystem is marked unsupported on Windows; the macOS CI job runs this check.
+    if (OperatingSystem.IsWindows())
+        return Task.CompletedTask;
+
+    // Linux defines O_NOFOLLOW and O_DIRECTORY per architecture. Arm64 must use 0x8000 and 0x4000; 0x10000 there is
+    // O_DIRECT and would let open(2) follow a symbolic link.
+    var x64 = Axis.Platform.Unix.UnixFileSystem.LinuxOpenFlags(System.Runtime.InteropServices.Architecture.X64)!;
+    var arm64 = Axis.Platform.Unix.UnixFileSystem.LinuxOpenFlags(System.Runtime.InteropServices.Architecture.Arm64)!;
+    Equal(new Axis.Platform.Unix.UnixFileSystem.OpenFlags(
+        NonBlock: 0x0800, NoFollow: 0x20000, Directory: 0x10000, SearchOnly: 0x200000, CloseOnExec: 0x80000, Eloop: 40,
+        StatModeOffset: 24), x64);
+    Equal(new Axis.Platform.Unix.UnixFileSystem.OpenFlags(
+        NonBlock: 0x0800, NoFollow: 0x8000, Directory: 0x4000, SearchOnly: 0x200000, CloseOnExec: 0x80000, Eloop: 40,
+        StatModeOffset: 16), arm64);
+    // macOS: O_SEARCH is O_EXEC (0x40000000) | O_DIRECTORY.
+    Equal(new Axis.Platform.Unix.UnixFileSystem.OpenFlags(
+        NonBlock: 0x0004, NoFollow: 0x0100, Directory: 0x100000, SearchOnly: 0x40000000, CloseOnExec: 0x1000000, Eloop: 62,
+        StatModeOffset: 4), Axis.Platform.Unix.UnixFileSystem.MacOsOpenFlags);
+
+    // Architectures without verified values are refused instead of guessed.
+    foreach (var other in new[]
+             {
+                 System.Runtime.InteropServices.Architecture.X86, System.Runtime.InteropServices.Architecture.Arm,
+                 System.Runtime.InteropServices.Architecture.RiscV64, System.Runtime.InteropServices.Architecture.LoongArch64
+             })
+    {
+        True(Axis.Platform.Unix.UnixFileSystem.LinuxOpenFlags(other) is null);
+    }
+    return Task.CompletedTask;
+}
+
+static async Task FileToolUsesPlatformPathComparison()
+{
+    var root = NewDirectory();
+    try
+    {
+        await File.WriteAllTextAsync(Path.Combine(root, "notes.txt"), "case test");
+        var differentCase = Path.Combine(Path.GetDirectoryName(root)!, Path.GetFileName(root).ToUpperInvariant(), "notes.txt");
+        var arguments = Arguments(JsonSerializer.Serialize(new { path = differentCase }));
+
+        var ordinal = new ReadTextFileTool([root], new ComparisonOnlyFileSystem(StringComparison.Ordinal));
+        Equal("path_not_allowed", (await ordinal.InvokeAsync(arguments, default)).ErrorCode);
+
+        var ignoreCase = new ReadTextFileTool([root], new ComparisonOnlyFileSystem(StringComparison.OrdinalIgnoreCase));
+        var result = await ignoreCase.InvokeAsync(arguments, default);
+        True(result.ErrorCode != "path_not_allowed");
+    }
+    finally
+    {
+        Directory.Delete(root, recursive: true);
+    }
 }
 
 static async Task FileToolReadsAllowedFile()
@@ -496,7 +832,7 @@ static async Task FileToolReadsAllowedFile()
     try
     {
         await File.WriteAllTextAsync(Path.Combine(root, "notes.txt"), "Local project notes.", System.Text.Encoding.UTF8);
-        var tool = new ReadTextFileTool([root]);
+        var tool = new ReadTextFileTool([root], TestPlatform.FileSystem);
         var approval = new FakeApproval(approved: false);
         var result = await Gateway(tool, approval).ExecuteAsync(
             new(tool.Definition.Name, Arguments("{\"path\":\"notes.txt\"}")), default);
@@ -519,7 +855,7 @@ static async Task FileToolRejectsTraversal()
         await File.WriteAllTextAsync(outside, "not allowed");
         try
         {
-            var tool = new ReadTextFileTool([root]);
+            var tool = new ReadTextFileTool([root], TestPlatform.FileSystem);
             var result = await tool.InvokeAsync(Arguments($"{{\"path\":\"{JsonSerializer.Serialize(outside).Trim('"')}\"}}"), default);
             Equal("path_not_allowed", result.ErrorCode);
         }
@@ -540,7 +876,7 @@ static async Task FileToolEnforcesSizeLimit()
     try
     {
         await File.WriteAllBytesAsync(Path.Combine(root, "large.txt"), new byte[256 * 1024 + 1]);
-        var tool = new ReadTextFileTool([root]);
+        var tool = new ReadTextFileTool([root], TestPlatform.FileSystem);
         var result = await tool.InvokeAsync(Arguments("{\"path\":\"large.txt\"}"), default);
         Equal("file_too_large", result.ErrorCode);
     }
@@ -555,11 +891,16 @@ static async Task FileToolRejectsNonRegularFiles()
     var root = NewDirectory();
     try
     {
-        var tool = new ReadTextFileTool([root]);
+        var tool = new ReadTextFileTool([root], TestPlatform.FileSystem);
         var subDir = Path.Combine(root, "subdir");
         Directory.CreateDirectory(subDir);
         var dirResult = await tool.InvokeAsync(Arguments("{\"path\":\"subdir\"}"), default);
         True(!dirResult.Succeeded);
+        Equal("not_regular_file", dirResult.ErrorCode);
+        // A trailing separator names the directory too; it is not a different kind of failure.
+        var trailing = await tool.InvokeAsync(
+            Arguments(JsonSerializer.Serialize(new { path = "subdir" + Path.DirectorySeparatorChar })), default);
+        Equal("not_regular_file", trailing.ErrorCode);
 
         if (!OperatingSystem.IsWindows())
         {
@@ -1765,7 +2106,13 @@ static PluginManifest SamplePluginManifest(IReadOnlyList<PluginPermission> permi
     Tools: [Definition(ToolRisk.ReadOnly)],
     Protocol: "mcp");
 
-static string NewDatabasePath() => Path.Combine(Path.GetTempPath(), $"axis-memory-{Guid.NewGuid():N}", "memory.db");
+static string NewDatabasePath()
+{
+    // Stores no longer create their directory (the host does, through IPlatformFileSystem), so tests create it.
+    var directory = Path.Combine(Path.GetTempPath(), $"axis-memory-{Guid.NewGuid():N}");
+    Directory.CreateDirectory(directory);
+    return Path.Combine(directory, "memory.db");
+}
 static string NewDirectory()
 {
     var path = Path.Combine(Path.GetTempPath(), $"axis-file-{Guid.NewGuid():N}");
@@ -1992,4 +2339,12 @@ sealed class OpenMeteoStubHandler : HttpMessageHandler
             Content = new StringContent(json, System.Text.Encoding.UTF8, "application/json")
         });
     }
+}
+
+sealed class ComparisonOnlyFileSystem(StringComparison comparison) : IPlatformFileSystem
+{
+    public StringComparison PathComparison => comparison;
+    public void EnsurePrivateDirectory(string path) => throw new NotSupportedException();
+    public RegularFileOpenResult OpenRegularFileForRead(string root, string relativePath) =>
+        RegularFileOpenResult.Rejected(RegularFileOpenStatus.NotFound);
 }

@@ -1,4 +1,5 @@
 using Axis.Core.Contracts;
+using Axis.Core.Infrastructure.Sqlite;
 using Microsoft.Data.Sqlite;
 using System.Text.RegularExpressions;
 
@@ -9,8 +10,6 @@ public sealed class SqliteMemoryStore : IMemoryStore
 {
     private const int CurrentSchemaVersion = 1;
     private const int MaxContentLength = 4_000;
-    private const UnixFileMode OwnerOnlyDirectoryMode =
-        UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
     private static readonly HashSet<string> CommonQueryWords = new(StringComparer.OrdinalIgnoreCase)
     {
         "a", "am", "an", "and", "are", "at", "can", "could", "for", "how", "i", "in", "is", "it",
@@ -20,18 +19,8 @@ public sealed class SqliteMemoryStore : IMemoryStore
 
     public SqliteMemoryStore(string databasePath)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(databasePath);
-        var fullPath = Path.GetFullPath(databasePath);
-        var parent = Path.GetDirectoryName(fullPath);
-        if (parent is not null)
-            EnsureDirectory(parent);
-        _connectionString = new SqliteConnectionStringBuilder
-        {
-            DataSource = fullPath,
-            Mode = SqliteOpenMode.ReadWriteCreate,
-            Pooling = false,
-            DefaultTimeout = 5
-        }.ToString();
+        var fullPath = SqliteDatabase.PrepareDatabasePath(databasePath, "Memory");
+        _connectionString = SqliteDatabase.CreateConnectionString(fullPath);
         EnsureSchema();
     }
 
@@ -136,32 +125,12 @@ public sealed class SqliteMemoryStore : IMemoryStore
         return command.ExecuteNonQuery() > 0;
     }
 
-    private static void EnsureDirectory(string directory)
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            Directory.CreateDirectory(directory);
-            return;
-        }
-
-        Directory.CreateDirectory(directory, OwnerOnlyDirectoryMode);
-        File.SetUnixFileMode(directory, OwnerOnlyDirectoryMode);
-        var actualMode = File.GetUnixFileMode(directory);
-        if (actualMode != OwnerOnlyDirectoryMode)
-            throw new UnauthorizedAccessException(
-                $"Memory data directory '{directory}' could not be restricted to owner-only permissions (0700).");
-    }
-
-    private SqliteConnection Open()
-    {
-        var connection = new SqliteConnection(_connectionString);
-        connection.Open();
-        return connection;
-    }
+    private SqliteConnection Open() => SqliteDatabase.OpenConnection(_connectionString);
 
     private void EnsureSchema()
     {
         using var connection = Open();
+        SqliteDatabase.EnableWalMode(connection);
         using var command = connection.CreateCommand();
         command.CommandText = "PRAGMA user_version;";
         var version = Convert.ToInt32(command.ExecuteScalar());

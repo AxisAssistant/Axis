@@ -7,7 +7,11 @@ using Axis.Core.Models;
 namespace Axis.Core.Infrastructure.Web;
 
 /// <summary>What is shown for a turn and what is kept in the conversation history. Both hold the same answer.</summary>
-public sealed record TurnAnswer(string Display, string History);
+/// <param name="UsesModelText">
+/// True when the answer carries the model's own text next to the grounded results, so an empty or cut-off model
+/// reply makes the answer incomplete. False when the answer is built from tool results alone.
+/// </param>
+public sealed record TurnAnswer(string Display, string History, bool UsesModelText = false);
 
 /// <summary>The publication window used for a turn's news results.</summary>
 /// <param name="Window">The widest window any successful search in the turn used.</param>
@@ -118,7 +122,7 @@ public static partial class NewsTurnAnswer
             // No search succeeded in this turn, so there is nothing grounded to put next to the answer.
             if (readNotice is not null && (isArticleRequest || (isNewsQuestion && stoppedByRead)))
                 return isArticleRequest
-                    ? new(Join(shownModel, readNotice), Join(keptModel, readNotice))
+                    ? new(Join(shownModel, readNotice), Join(keptModel, readNotice), UsesModelText: !stopped)
                     : new(readNotice, readNotice);
             if (isNewsQuestion && searchFailure is not null)
                 return new($"The news search failed: {searchFailure}", $"The news search failed: {searchFailure}");
@@ -136,7 +140,10 @@ public static partial class NewsTurnAnswer
         if (!isNewsQuestion && !isArticleRequest && (readNotice is null ? stopped : !stoppedByRead))
             return null; // Not a news turn and nothing here improves on the model's own answer.
 
-        return new(Join(Join(shownModel, readNotice), newsList), Join(Join(keptModel, readNotice), newsList));
+        return new(
+            Join(Join(shownModel, readNotice), newsList),
+            Join(Join(keptModel, readNotice), newsList),
+            UsesModelText: !stopped);
     }
 
     /// <summary>
