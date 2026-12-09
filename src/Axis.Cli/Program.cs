@@ -60,6 +60,7 @@ if (string.IsNullOrWhiteSpace(dataDirectory))
 SingleInstanceLock? instanceLock;
 try
 {
+    PlatformRegistration.CreatePrivateDirectoryForCurrentOs().Ensure(dataDirectory);
     if (!SingleInstanceLock.TryAcquire(dataDirectory, out instanceLock))
     {
         Console.Error.WriteLine($"Another Axis instance is already using data directory '{Path.GetFullPath(dataDirectory)}'.");
@@ -67,9 +68,9 @@ try
         return 3;
     }
 }
-catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or WaitHandleCannotBeOpenedException)
 {
-    Console.Error.WriteLine($"Failed to initialize Axis data directory '{Path.GetFullPath(dataDirectory)}': {exception.Message}");
+    Console.Error.WriteLine($"Failed to prepare Axis data directory '{Path.GetFullPath(dataDirectory)}': {exception.Message}");
     return 2;
 }
 using var _ = instanceLock;

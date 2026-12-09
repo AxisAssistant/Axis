@@ -9,6 +9,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Axis.Core\Axis.Core.csproj" />
+    <ProjectReference Include="..\..\src\Axis.Platform.Unix\Axis.Platform.Unix.csproj" />
   </ItemGroup>
 
 </Project>

@@ -454,13 +454,14 @@ public sealed class BackgroundTaskManager : IAsyncDisposable
             if (_shutdownCts.IsCancellationRequested)
                 return;
 
-            await NotifySafelyAsync(new TaskNotification(
+            var delivered = await NotifySafelyAsync(new TaskNotification(
                 taskId,
                 completedTask.Title,
                 TaskNotificationKind.Completed,
                 message,
                 TimestampUtc: _timeProvider.GetUtcNow())).ConfigureAwait(false);
-            _store.MarkNotificationDelivered(taskId, _timeProvider.GetUtcNow());
+            if (delivered)
+                _store.MarkNotificationDelivered(taskId, _timeProvider.GetUtcNow());
         }
         catch (OperationCanceledException)
         {
@@ -567,13 +568,14 @@ public sealed class BackgroundTaskManager : IAsyncDisposable
 
         var task = _store.GetTask(taskId);
         var title = task?.Title ?? $"Task #{taskId}";
-        await NotifySafelyAsync(new TaskNotification(
+        var delivered = await NotifySafelyAsync(new TaskNotification(
             taskId,
             title,
             TaskNotificationKind.Failed,
             TaskNotificationFormatter.FormatFailed(taskId, title, errorMessage),
             TimestampUtc: _timeProvider.GetUtcNow())).ConfigureAwait(false);
-        _store.MarkNotificationDelivered(taskId, _timeProvider.GetUtcNow());
+        if (delivered)
+            _store.MarkNotificationDelivered(taskId, _timeProvider.GetUtcNow());
     }
 
     private async Task<bool> RequestApprovalAsync(
@@ -645,15 +647,21 @@ public sealed class BackgroundTaskManager : IAsyncDisposable
         }
     }
 
-    private async Task NotifySafelyAsync(TaskNotification notification)
+    /// <summary>
+    /// Delivers a notification without letting a notifier failure corrupt task state or bypass permission gates.
+    /// Returns false when delivery failed, so callers keep <c>notification_pending</c> set and the notice is
+    /// replayed by <see cref="ConsumePendingNotifications"/> on the next start.
+    /// </summary>
+    private async Task<bool> NotifySafelyAsync(TaskNotification notification)
     {
         try
         {
             await _notifier.NotifyAsync(notification, CancellationToken.None).ConfigureAwait(false);
+            return true;
         }
         catch (Exception)
         {
-            // Notification delivery failures must not corrupt task state or bypass permission gates.
+            return false;
         }
     }
 

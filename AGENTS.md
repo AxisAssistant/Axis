@@ -29,7 +29,8 @@ src/
   Axis.Core/                 ← 共通（net10.0）。OS 依存コードを置かない。Axis.Security を参照する
     Contracts/Platform/      ← OS 機能のインターフェースだけを置く
     Contracts/Plugins/       ← プラグインのマニフェスト・ホスト契約（権限判定は Axis.Security）
-  Axis.Platform.Windows/     ← Windows 用の実装（現在は雛形のみ）
+  Axis.Platform.Windows/     ← Windows 用の実装（現在は雛形と、データフォルダの作成のみ）
+  Axis.Platform.Unix/        ← macOS と Linux で共通の POSIX 実装（現在はデータフォルダを 700 で作る処理のみ）
   Axis.Platform.MacOS/       ← macOS 用の実装（未作成）
   Axis.Desktop/              ← UI（Avalonia、未作成）
   Axis.Cli/                  ← 起動時に OS を判定し、該当する Platform を登録（PlatformRegistration.cs）
@@ -82,7 +83,7 @@ OS 依存インターフェースの例：`IInputController`（マウスとキ�
 - `Axis.Core` に OS 依存コード（Win32 API、P/Invoke、`OperatingSystem.IsWindows()` による機能分岐など）を書かない。OS に触れる処理は `Contracts/Platform/` にインターフェースを定義し、Platform プロジェクトで実装する。
   - 例外：パス比較の大文字小文字のような、.NET 標準 API の差を吸収する程度の分岐は可（既存の `ReadTextFileTool` と同様）。
 - パスは必ず `Path.Combine` などの標準 API で扱う。区切り文字や `C:\` などの固定パスを書かない。
-- ユーザーデータの保存先は `Environment.SpecialFolder.LocalApplicationData` を基準にする。Mac/Linux ではフォルダを本人専用の権限（`UnixFileMode` で 700）で作る。
+- ユーザーデータの保存先は `Environment.SpecialFolder.LocalApplicationData` を基準にする。Mac/Linux ではフォルダを本人専用の権限（`UnixFileMode` で 700）で作る。作成は `Contracts/Platform/IPrivateDirectory` を通して Platform プロジェクトで行い、`Axis.Core` の中では作らない。
 - ファイルを読む前に、通常のファイルであることを確認する（名前付きパイプやデバイスファイルを開かない）。
 - Nullable 有効、ImplicitUsings 有効（既存の csproj に合わせる）。
 - 新しい機能には `tests/Axis.Core.Tests` にテストを追加する。権限まわりに関わる変更には、拒否されるべきケースのテストを必ず含める。

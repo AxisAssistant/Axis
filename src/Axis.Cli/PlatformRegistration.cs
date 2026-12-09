@@ -18,4 +18,16 @@ internal static class PlatformRegistration
             return new NullPlatformAdapter("Linux", "Linux platform adapter is deferred.");
         return new NullPlatformAdapter(Environment.OSVersion.Platform.ToString());
     }
+
+    /// <summary>Returns the implementation that creates owner-only data directories on the current OS.</summary>
+    public static IPrivateDirectory CreatePrivateDirectoryForCurrentOs()
+    {
+#if WINDOWS
+        if (OperatingSystem.IsWindows())
+            return new Axis.Platform.Windows.WindowsPrivateDirectory();
+#endif
+        if (OperatingSystem.IsWindows())
+            throw new PlatformNotSupportedException("This build of Axis does not include the Windows platform project.");
+        return new Axis.Platform.Unix.UnixPrivateDirectory();
+    }
 }

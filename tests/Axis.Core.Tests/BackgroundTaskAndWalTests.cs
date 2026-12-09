@@ -22,7 +22,6 @@ internal static class BackgroundTaskAndWalTests
         ("SQLite stores enable WAL mode, keep synchronous FULL, and upgrade legacy databases", SqliteStoresEnableWalModeAndFullSynchronous),
         ("SQLite WAL mode allows reads while a write transaction is open", SqliteWalAllowsReadsDuringWriteTransaction),
         ("SQLite WAL mode handles concurrent writes without database locked errors", SqliteWalHandlesConcurrentWritersWithoutLockError),
-        ("task store creates owner-only data directory on Unix", TaskStoreCreatesOwnerOnlyDirectoryOnUnix),
         ("interrupted background tasks recover as Paused on restart without auto-resume", BackgroundTaskPersistsAndRecoversAsPausedOnRestart),
         ("background task approval gates cannot be bypassed by resume or pause", BackgroundTaskApprovalGateCannotBeBypassed),
         ("background task self-permission escalation is denied without approval prompt", BackgroundTaskSelfPermissionEscalationIsDenied),
@@ -46,9 +45,9 @@ internal static class BackgroundTaskAndWalTests
         ("recurring schedules supersede stale paused tasks and preserve interval cadence without drift", RecurringScheduleCancelsStalePausedTaskAndKeepsIntervalCadence),
         ("tasks finishing during shutdown persist pending notifications and v1 task stores migrate cleanly", TaskCompletedDuringShutdownPersistsPendingNotificationForNextStartup),
         ("notifications quote untrusted lines and preserve exact argument spacing while escaping BiDi chars", NotificationsQuoteUntrustedBodiesAndPreserveExactArgumentsWithBidiEscaping),
-        ("single-instance lock surfaces non-contention I/O errors instead of reporting another instance", SingleInstanceLockDistinguishesLockContentionFromOtherIoErrors),
+        ("single-instance lock maps equivalent paths to one lock and distinct directories to different locks", SingleInstanceLockNamesFollowTheDataDirectory),
         ("task details and task list quote untrusted text instead of printing it raw", TaskDetailsAndListQuoteUntrustedText),
-        ("single-instance lock does not mistake errors that mention the lock file path for contention", SingleInstanceLockIgnoresLockFileNameInErrorMessages),
+        ("single-instance lock can be released from another thread and leaves no files in the data directory", SingleInstanceLockReleasesFromAnyThread),
         ("a scheduled run paused by the user is kept and blocks new runs of its schedule", UserPausedScheduledRunIsNotSupersededAndBlocksNewRuns),
         ("a failed weather lookup yields a fixed failure notice instead of the model's text", FailedWeatherLookupNeverShowsModelText),
         ("resumed background tasks get fresh system messages and checkpoints omit them", ResumedTaskRebuildsSystemMessages),
@@ -57,7 +56,8 @@ internal static class BackgroundTaskAndWalTests
         ("cancelling a task that already completed is reported as not cancelled", CancelReportsCompletionWhenTaskFinishedFirst),
         ("display escaping covers supplementary-plane and line-separator characters", DisplayEscapingCoversSupplementaryPlaneCharacters),
         ("recurring task scheduler backs off while checks keep failing", RecurringSchedulerBacksOffWhileChecksKeepFailing),
-        ("a v2 task store gains the paused-by-user mark and keeps its rows", TaskStoreMigratesFromSchemaVersion2)
+        ("a v2 task store gains the paused-by-user mark and keeps its rows", TaskStoreMigratesFromSchemaVersion2),
+        ("completion and failure notices that fail to deliver stay pending for the next start", UndeliveredNotificationsStayPendingForReplay)
     ];
 
     private static Task SqliteStoresEnableWalModeAndFullSynchronous()
@@ -214,26 +214,6 @@ internal static class BackgroundTaskAndWalTests
         {
             CleanupDirectory(directory);
         }
-    }
-
-    private static Task TaskStoreCreatesOwnerOnlyDirectoryOnUnix()
-    {
-        if (OperatingSystem.IsWindows())
-            return Task.CompletedTask;
-
-        var root = CreateTempDirectory();
-        var dataDirectory = Path.Combine(root, "tasks-data");
-        try
-        {
-            _ = new SqliteTaskStore(Path.Combine(dataDirectory, "tasks.db"));
-            var expectedMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
-            Equal(expectedMode, File.GetUnixFileMode(dataDirectory));
-        }
-        finally
-        {
-            CleanupDirectory(root);
-        }
-        return Task.CompletedTask;
     }
 
     private static async Task BackgroundTaskPersistsAndRecoversAsPausedOnRestart()
@@ -1768,6 +1748,94 @@ internal static class BackgroundTaskAndWalTests
         }
     }
 
+    private static async Task UndeliveredNotificationsStayPendingForReplay()
+    {
+        var directory = CreateTempDirectory();
+        try
+        {
+            var dbPath = Path.Combine(directory, "tasks.db");
+            var store = new SqliteTaskStore(dbPath);
+            var notifier = new ThrowingTaskNotifier();
+            long completedId;
+            long failedId;
+            await using (var manager = new BackgroundTaskManager(
+                store,
+                new ToolRegistry(Array.Empty<ITool>()),
+                new DefaultPermissionPolicy(),
+                new DelegateTaskRunner((context, _) => context.Task.Title == "fails"
+                    ? throw new InvalidOperationException("boom")
+                    : Task.FromResult("done")),
+                notifier))
+            {
+                completedId = manager.StartTask("Complete me", "completes").Id;
+                failedId = manager.StartTask("Fail me", "fails").Id;
+                await notifier.WaitForAttemptsAsync(2).WaitAsync(TimeSpan.FromSeconds(5));
+                // DisposeAsync waits for any worker still finishing; a worker already gone has passed the point
+                // where the pending flag would be cleared, so the checks below see the final state.
+            }
+
+            Equal(BackgroundTaskStatus.Completed, store.GetTask(completedId)!.Status);
+            Equal(BackgroundTaskStatus.Failed, store.GetTask(failedId)!.Status);
+            Assert(store.GetTask(completedId)!.NotificationPending, "An undelivered completion notice must stay pending.");
+            Assert(store.GetTask(failedId)!.NotificationPending, "An undelivered failure notice must stay pending.");
+
+            var replayed = new SqliteTaskStore(dbPath).ConsumePendingNotifications();
+            Equal(2, replayed.Count);
+            Assert(replayed.Any(task => task.Id == completedId) && replayed.Any(task => task.Id == failedId),
+                "Both undelivered notices must be replayed on the next start.");
+
+            // A notice that is delivered is not replayed.
+            var deliveringNotifier = new RecordingTaskNotifier();
+            await using (var manager = new BackgroundTaskManager(
+                store,
+                new ToolRegistry(Array.Empty<ITool>()),
+                new DefaultPermissionPolicy(),
+                new DelegateTaskRunner((_, _) => Task.FromResult("done")),
+                deliveringNotifier))
+            {
+                var deliveredId = manager.StartTask("Complete and notify", "delivered").Id;
+                await deliveringNotifier.WaitForNotificationAsync(
+                    notification => notification.TaskId == deliveredId && notification.Kind == TaskNotificationKind.Completed,
+                    TimeSpan.FromSeconds(5));
+            }
+            Equal(0, store.ConsumePendingNotifications().Count);
+        }
+        finally
+        {
+            CleanupDirectory(directory);
+        }
+    }
+
+    private sealed class ThrowingTaskNotifier : ITaskNotifier
+    {
+        private readonly object _gate = new();
+        private int _attempts;
+        private readonly List<(int Count, TaskCompletionSource Waiter)> _waiters = [];
+
+        public Task NotifyAsync(TaskNotification notification, CancellationToken cancellationToken)
+        {
+            lock (_gate)
+            {
+                _attempts++;
+                foreach (var waiter in _waiters.Where(waiter => waiter.Count <= _attempts))
+                    waiter.Waiter.TrySetResult();
+            }
+            throw new IOException("notification channel is broken");
+        }
+
+        public Task WaitForAttemptsAsync(int count)
+        {
+            lock (_gate)
+            {
+                if (_attempts >= count)
+                    return Task.CompletedTask;
+                var waiter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _waiters.Add((count, waiter));
+                return waiter.Task;
+            }
+        }
+    }
+
     private static async Task NotificationsQuoteUntrustedBodiesAndPreserveExactArgumentsWithBidiEscaping()
     {
         // 1. Approval arguments preserve exact whitespace (repeated & full-width) while escaping control & BiDi characters.
@@ -1808,28 +1876,57 @@ internal static class BackgroundTaskAndWalTests
         Assert(toolLog.Contains("a  b", StringComparison.Ordinal), $"Tool log must preserve exact spacing: {toolLog}");
     }
 
-    private static Task SingleInstanceLockDistinguishesLockContentionFromOtherIoErrors()
+    private static Task SingleInstanceLockNamesFollowTheDataDirectory()
     {
         var root = CreateTempDirectory();
+        var previousDirectory = Directory.GetCurrentDirectory();
         try
         {
-            // Place a regular file where the data directory path points: creating/locking under it causes a non-contention IOException.
-            var blockerFile = Path.Combine(root, "not-a-directory");
-            File.WriteAllText(blockerFile, "file");
+            var dataDirectory = Path.Combine(root, "data");
+            var withSeparator = dataDirectory + Path.DirectorySeparatorChar;
+            Equal(SingleInstanceLock.CreateLockName(dataDirectory), SingleInstanceLock.CreateLockName(withSeparator));
+            Directory.SetCurrentDirectory(root);
+            Equal(SingleInstanceLock.CreateLockName(dataDirectory), SingleInstanceLock.CreateLockName("data"));
+            Assert(SingleInstanceLock.CreateLockName(dataDirectory) != SingleInstanceLock.CreateLockName(Path.Combine(root, "other")),
+                "Different data directories must use different locks.");
+            Assert(!SingleInstanceLock.CreateLockName(dataDirectory).Contains(Path.DirectorySeparatorChar),
+                "Mutex names must not contain path separators.");
 
-            var threwIo = false;
-            try
+            // Letter case: on a case-insensitive file system (Windows, default macOS) "DATA" is the same directory.
+            Directory.CreateDirectory(dataDirectory);
+            var upperCase = Path.Combine(root, "DATA");
+            if (Directory.Exists(upperCase))
+                Equal(SingleInstanceLock.CreateLockName(dataDirectory), SingleInstanceLock.CreateLockName(upperCase));
+
+            // A symbolic link to the directory resolves to the same lock. Creating links needs extra rights on Windows.
+            if (!OperatingSystem.IsWindows())
             {
-                SingleInstanceLock.TryAcquire(blockerFile, out _);
+                var link = Path.Combine(root, "link-to-data");
+                Directory.CreateSymbolicLink(link, dataDirectory);
+                Equal(SingleInstanceLock.CreateLockName(dataDirectory), SingleInstanceLock.CreateLockName(link));
+                Equal(SingleInstanceLock.CreateLockName(Path.Combine(dataDirectory, "sub")),
+                    SingleInstanceLock.CreateLockName(Path.Combine(link, "sub")));
+
+                // A link loop is reported as an error instead of hanging or being treated as a free lock.
+                var loop = Path.Combine(root, "loop");
+                Directory.CreateSymbolicLink(loop, loop);
+                var threw = false;
+                try { SingleInstanceLock.CreateLockName(loop); }
+                catch (IOException) { threw = true; }
+                Assert(threw, "A symbolic link loop must surface as an I/O error.");
             }
-            catch (IOException)
+
+            // A relative path and the full path really contend for the same lock.
+            Assert(SingleInstanceLock.TryAcquire(withSeparator, out var held) && held is not null, "First acquisition must succeed.");
+            using (held)
             {
-                threwIo = true;
+                Assert(!SingleInstanceLock.TryAcquire("data", out var duplicate) && duplicate is null,
+                    "The same directory given as a relative path must be reported as already in use.");
             }
-            Assert(threwIo, "Non-contention I/O error must propagate instead of returning false as lock contention.");
         }
         finally
         {
+            Directory.SetCurrentDirectory(previousDirectory);
             CleanupDirectory(root);
         }
         return Task.CompletedTask;
@@ -1882,47 +1979,26 @@ internal static class BackgroundTaskAndWalTests
         }
     }
 
-    private static Task SingleInstanceLockIgnoresLockFileNameInErrorMessages()
+    private static async Task SingleInstanceLockReleasesFromAnyThread()
     {
-        // .NET's Unix I/O messages include the path, which always ends in ".axis.lock".
-        Assert(!SingleInstanceLock.IsLockContention(new IOException("Too many levels of symbolic links : '/data/.axis.lock'", 62)),
-            "A symlink loop is not lock contention.");
-        Assert(!SingleInstanceLock.IsLockContention(new IOException("No space left on device : '/data/.axis.lock'", 28)),
-            "A full disk is not lock contention.");
-        Assert(SingleInstanceLock.IsLockContention(new IOException("in use", unchecked((int)0x80070020))),
-            "A Windows sharing violation is lock contention.");
-        Assert(SingleInstanceLock.IsLockContention(new IOException("in use", 35)), "EAGAIN on macOS is lock contention.");
-        Assert(SingleInstanceLock.IsLockContention(new IOException("in use", 11)), "EAGAIN on Linux is lock contention.");
-
-        if (OperatingSystem.IsWindows())
-            return Task.CompletedTask; // Creating symbolic links needs extra privileges on Windows.
-
         var directory = CreateTempDirectory();
         try
         {
-            // A lock file that is a symlink to itself fails inside the FileStream open, not in directory creation.
-            var lockPath = Path.Combine(directory, ".axis.lock");
-            File.CreateSymbolicLink(lockPath, lockPath);
+            Assert(SingleInstanceLock.TryAcquire(directory, out var held) && held is not null, "First acquisition must succeed.");
+            // A mutex belongs to the thread that took it; disposing on another thread must still release it.
+            await Task.Run(() => held!.Dispose());
+            held!.Dispose(); // A second Dispose is a no-op.
 
-            var threwIo = false;
-            var reportedContention = false;
-            try
-            {
-                reportedContention = !SingleInstanceLock.TryAcquire(directory, out var acquired);
-                acquired?.Dispose();
-            }
-            catch (IOException)
-            {
-                threwIo = true;
-            }
-            Assert(!reportedContention, "A broken lock file was reported as another running Axis instance.");
-            Assert(threwIo, "A broken lock file must surface its own I/O error.");
+            var reacquired = await Task.Run(() => SingleInstanceLock.TryAcquire(directory, out var again) ? again : null);
+            Assert(reacquired is not null, "The lock must be free after Dispose on another thread.");
+            reacquired!.Dispose();
+
+            Equal(0, Directory.GetFileSystemEntries(directory).Length);
         }
         finally
         {
             CleanupDirectory(directory);
         }
-        return Task.CompletedTask;
     }
 
     private static async Task UserPausedScheduledRunIsNotSupersededAndBlocksNewRuns()

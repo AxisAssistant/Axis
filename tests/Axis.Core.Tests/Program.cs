@@ -33,8 +33,9 @@ var tests = new (string Name, Func<Task> Run)[]
     ("memories persist and remain editable/deletable", MemoryPersistenceAndControls),
     ("memory search treats input as data", MemorySearchIsParameterized),
     ("memory search matches punctuated natural questions", MemorySearchMatchesNaturalQuestion),
-    ("memory store creates owner-only data directory on Unix", MemoryStoreCreatesOwnerOnlyDirectoryOnUnix),
-    ("memory store tightens existing data directory permissions on Unix", MemoryStoreTightensExistingDirectoryPermissionsOnUnix),
+    ("Unix private directory creates owner-only data directories", UnixPrivateDirectoryCreatesOwnerOnlyDirectory),
+    ("Unix private directory tightens existing data directory permissions", UnixPrivateDirectoryTightensExistingDirectoryPermissions),
+    ("SQLite stores refuse a missing data directory instead of creating it", SqliteStoresRefuseMissingDirectory),
     ("file tool reads UTF-8 within allowed roots", FileToolReadsAllowedFile),
     ("file tool rejects paths outside allowed roots", FileToolRejectsTraversal),
     ("file tool enforces a size limit", FileToolEnforcesSizeLimit),
@@ -435,20 +436,23 @@ static Task MemorySearchMatchesNaturalQuestion()
     return Task.CompletedTask;
 }
 
-static Task MemoryStoreCreatesOwnerOnlyDirectoryOnUnix()
+static Task UnixPrivateDirectoryCreatesOwnerOnlyDirectory()
 {
+    if (OperatingSystem.IsWindows())
+        return Task.CompletedTask;
+
     var root = Path.Combine(Path.GetTempPath(), $"axis-memdir-{Guid.NewGuid():N}");
-    var dataDir = Path.Combine(root, "data");
-    var dbPath = Path.Combine(dataDir, "memory.db");
+    var dataDir = Path.Combine(root, "nested", "data");
     try
     {
-        _ = new SqliteMemoryStore(dbPath);
+        new Axis.Platform.Unix.UnixPrivateDirectory().Ensure(dataDir);
         True(Directory.Exists(dataDir));
-        if (!OperatingSystem.IsWindows())
-        {
-            const UnixFileMode expected = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
-            Equal(expected, File.GetUnixFileMode(dataDir));
-        }
+        Equal(Axis.Platform.Unix.UnixPrivateDirectory.OwnerOnlyMode, File.GetUnixFileMode(dataDir));
+
+        // The stores work in a directory prepared this way.
+        var memory = new SqliteMemoryStore(Path.Combine(dataDir, "memory.db"));
+        memory.Add(MemoryCategory.Fact, "Prepared directory works.");
+        Equal(1, memory.List(10).Count);
     }
     finally
     {
@@ -458,30 +462,52 @@ static Task MemoryStoreCreatesOwnerOnlyDirectoryOnUnix()
     return Task.CompletedTask;
 }
 
-static Task MemoryStoreTightensExistingDirectoryPermissionsOnUnix()
+static Task UnixPrivateDirectoryTightensExistingDirectoryPermissions()
 {
+    if (OperatingSystem.IsWindows())
+        return Task.CompletedTask;
+
     var root = Path.Combine(Path.GetTempPath(), $"axis-memdir-existing-{Guid.NewGuid():N}");
     var dataDir = Path.Combine(root, "data");
-    var dbPath = Path.Combine(dataDir, "memory.db");
     try
     {
         Directory.CreateDirectory(dataDir);
-        if (!OperatingSystem.IsWindows())
-        {
-            const UnixFileMode permissive =
-                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
-                UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
-                UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
-            File.SetUnixFileMode(dataDir, permissive);
-            Equal(permissive, File.GetUnixFileMode(dataDir));
-        }
+        const UnixFileMode permissive =
+            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+            UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+            UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
+        File.SetUnixFileMode(dataDir, permissive);
+        Equal(permissive, File.GetUnixFileMode(dataDir));
 
-        _ = new SqliteMemoryStore(dbPath);
-        if (!OperatingSystem.IsWindows())
-        {
-            const UnixFileMode expected = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
-            Equal(expected, File.GetUnixFileMode(dataDir));
-        }
+        new Axis.Platform.Unix.UnixPrivateDirectory().Ensure(dataDir);
+        Equal(Axis.Platform.Unix.UnixPrivateDirectory.OwnerOnlyMode, File.GetUnixFileMode(dataDir));
+    }
+    finally
+    {
+        if (Directory.Exists(root))
+            Directory.Delete(root, recursive: true);
+    }
+    return Task.CompletedTask;
+}
+
+static Task SqliteStoresRefuseMissingDirectory()
+{
+    var root = Path.Combine(Path.GetTempPath(), $"axis-missing-{Guid.NewGuid():N}");
+    var dataDir = Path.Combine(root, "data");
+    try
+    {
+        var memoryRefused = false;
+        try { _ = new SqliteMemoryStore(Path.Combine(dataDir, "memory.db")); }
+        catch (DirectoryNotFoundException) { memoryRefused = true; }
+        True(memoryRefused);
+
+        var tasksRefused = false;
+        try { _ = new Axis.Core.Infrastructure.Tasks.SqliteTaskStore(Path.Combine(dataDir, "tasks.db")); }
+        catch (DirectoryNotFoundException) { tasksRefused = true; }
+        True(tasksRefused);
+
+        // Neither store created the directory with default (possibly world-readable) permissions.
+        True(!Directory.Exists(root));
     }
     finally
     {
@@ -1766,7 +1792,13 @@ static PluginManifest SamplePluginManifest(IReadOnlyList<PluginPermission> permi
     Tools: [Definition(ToolRisk.ReadOnly)],
     Protocol: "mcp");
 
-static string NewDatabasePath() => Path.Combine(Path.GetTempPath(), $"axis-memory-{Guid.NewGuid():N}", "memory.db");
+static string NewDatabasePath()
+{
+    // Stores no longer create their directory (the host does, through IPrivateDirectory), so tests create it.
+    var directory = Path.Combine(Path.GetTempPath(), $"axis-memory-{Guid.NewGuid():N}");
+    Directory.CreateDirectory(directory);
+    return Path.Combine(directory, "memory.db");
+}
 static string NewDirectory()
 {
     var path = Path.Combine(Path.GetTempPath(), $"axis-file-{Guid.NewGuid():N}");
