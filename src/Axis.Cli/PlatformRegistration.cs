@@ -19,15 +19,15 @@ internal static class PlatformRegistration
         return new NullPlatformAdapter(Environment.OSVersion.Platform.ToString());
     }
 
-    /// <summary>Returns the implementation that creates owner-only data directories on the current OS.</summary>
-    public static IPrivateDirectory CreatePrivateDirectoryForCurrentOs()
+    /// <summary>Returns the file-system behaviour for the current OS (data directory permissions, path comparison, regular-file checks).</summary>
+    public static IPlatformFileSystem CreateFileSystemForCurrentOs()
     {
 #if WINDOWS
         if (OperatingSystem.IsWindows())
-            return new Axis.Platform.Windows.WindowsPrivateDirectory();
+            return new Axis.Platform.Windows.WindowsFileSystem();
 #endif
         if (OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException("This build of Axis does not include the Windows platform project.");
-        return new Axis.Platform.Unix.UnixPrivateDirectory();
+        return new Axis.Platform.Unix.UnixFileSystem();
     }
 }

@@ -50,6 +50,7 @@ using var httpClient = new HttpClient();
 var model = new OpenAiCompatibleLocalModel(httpClient, endpoint, modelName,
     onWarning: warning => Console.Error.WriteLine($"[Notice] {warning}"));
 var platform = PlatformRegistration.CreateForCurrentOs();
+var fileSystem = PlatformRegistration.CreateFileSystemForCurrentOs();
 var configuredRoots = Environment.GetEnvironmentVariable("AXIS_FILE_ROOTS");
 var fileRoots = string.IsNullOrWhiteSpace(configuredRoots)
     ? [Directory.GetCurrentDirectory()]
@@ -60,7 +61,7 @@ if (string.IsNullOrWhiteSpace(dataDirectory))
 SingleInstanceLock? instanceLock;
 try
 {
-    PlatformRegistration.CreatePrivateDirectoryForCurrentOs().Ensure(dataDirectory);
+    fileSystem.EnsurePrivateDirectory(dataDirectory);
     if (!SingleInstanceLock.TryAcquire(dataDirectory, out instanceLock))
     {
         Console.Error.WriteLine($"Another Axis instance is already using data directory '{Path.GetFullPath(dataDirectory)}'.");
@@ -84,7 +85,7 @@ using var searchHttpClient = new HttpClient(new HttpClientHandler { AllowAutoRed
 using var articleHttpClient = ReadNewsArticleTool.CreateSafeHttpClient();
 using var weatherHttpClient = new HttpClient();
 var weatherProvider = new OpenMeteoWeatherProvider(weatherHttpClient);
-var fileTool = new ReadTextFileTool(fileRoots);
+var fileTool = new ReadTextFileTool(fileRoots, fileSystem);
 
 List<ITool> BuildBaseTools(NewsArticleUrlAllowlist articleAllowlist)
 {

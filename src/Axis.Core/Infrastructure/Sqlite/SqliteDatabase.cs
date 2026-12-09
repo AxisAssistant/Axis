@@ -9,7 +9,7 @@ internal static class SqliteDatabase
 
     /// <summary>
     /// Resolves the database path and checks that its directory exists. The directory is not created here: the host
-    /// creates it through <see cref="Contracts.Platform.IPrivateDirectory"/>, which restricts it to the current user
+    /// creates it through <see cref="Contracts.Platform.IPlatformFileSystem.EnsurePrivateDirectory"/>, which restricts it to the current user
     /// in the way the OS supports, so a store never silently creates a directory other users can read.
     /// </summary>
     public static string PrepareDatabasePath(string databasePath, string storeDisplayName)
@@ -19,7 +19,7 @@ internal static class SqliteDatabase
         var parent = Path.GetDirectoryName(fullPath);
         if (parent is not null && !Directory.Exists(parent))
             throw new DirectoryNotFoundException(
-                $"{storeDisplayName} data directory '{parent}' does not exist. Create it with IPrivateDirectory first.");
+                $"{storeDisplayName} data directory '{parent}' does not exist. Create it with IPlatformFileSystem.EnsurePrivateDirectory first.");
         return fullPath;
     }
 
