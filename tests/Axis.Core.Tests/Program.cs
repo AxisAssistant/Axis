@@ -38,6 +38,8 @@ var tests = new (string Name, Func<Task> Run)[]
     ("SQLite stores refuse a missing data directory instead of creating it", SqliteStoresRefuseMissingDirectory),
     ("platform file system opens only regular files, without following links or blocking on pipes", PlatformFileSystemOpensOnlyRegularFiles),
     ("Linux open flags use each architecture's O_NOFOLLOW and refuse unverified architectures", UnixFileSystemUsesLinuxOpenFlagsPerArchitecture),
+    ("platform file system refuses linked parent directories and a linked root", PlatformFileSystemRefusesLinkedParentComponents),
+    ("file tool never reads outside the root while a parent directory is swapped for a link", FileToolNeverReadsOutsideRootWhileParentIsSwapped),
     ("file tool compares paths the way the platform file system says", FileToolUsesPlatformPathComparison),
     ("file tool reads UTF-8 within allowed roots", FileToolReadsAllowedFile),
     ("file tool rejects paths outside allowed roots", FileToolRejectsTraversal),
@@ -528,20 +530,36 @@ static async Task PlatformFileSystemOpensOnlyRegularFiles()
         var fileSystem = TestPlatform.FileSystem;
         var regular = Path.Combine(root, "notes.txt");
         await File.WriteAllTextAsync(regular, "hello");
-        var opened = fileSystem.OpenRegularFileForRead(regular);
+        Directory.CreateDirectory(Path.Combine(root, "nested", "deeper"));
+        await File.WriteAllTextAsync(Path.Combine(root, "nested", "deeper", "inner.txt"), "inner");
+
+        var opened = fileSystem.OpenRegularFileForRead(root, "notes.txt");
         Equal(RegularFileOpenStatus.Opened, opened.Status);
         using (var reader = new StreamReader(opened.Stream!))
             Equal("hello", await reader.ReadToEndAsync());
+        var nested = fileSystem.OpenRegularFileForRead(root, Path.Combine("nested", "deeper", "inner.txt"));
+        Equal(RegularFileOpenStatus.Opened, nested.Status);
+        using (var reader = new StreamReader(nested.Stream!))
+            Equal("inner", await reader.ReadToEndAsync());
 
-        Equal(RegularFileOpenStatus.NotRegularFile, fileSystem.OpenRegularFileForRead(root).Status);
-        var missing = fileSystem.OpenRegularFileForRead(Path.Combine(root, "missing.txt"));
-        True(missing.Status == RegularFileOpenStatus.NotFound);
+        Equal(RegularFileOpenStatus.NotRegularFile, fileSystem.OpenRegularFileForRead(root, "nested").Status);
+        Equal(RegularFileOpenStatus.NotFound, fileSystem.OpenRegularFileForRead(root, "missing.txt").Status);
+        Equal(RegularFileOpenStatus.NotFound, fileSystem.OpenRegularFileForRead(root, Path.Combine("missing", "notes.txt")).Status);
 
-        // The opener itself refuses a final symbolic link, independent of the tool's earlier reparse-point check
-        // (O_NOFOLLOW on macOS and Linux, FILE_FLAG_OPEN_REPARSE_POINT on Windows).
+        // Only plain relative names are walked: no empty, "." or ".." components and no rooted paths.
+        foreach (var invalid in new[]
+                 {
+                     "", Path.Combine("..", Path.GetFileName(root), "notes.txt"), Path.Combine(".", "notes.txt"),
+                     "nested" + Path.DirectorySeparatorChar + Path.DirectorySeparatorChar + "deeper", regular
+                 })
+        {
+            Equal(RegularFileOpenStatus.Failed, fileSystem.OpenRegularFileForRead(root, invalid).Status);
+        }
+
+        // The opener itself refuses a final symbolic link (O_NOFOLLOW on macOS and Linux, FILE_OPEN_REPARSE_POINT on Windows).
         var link = Path.Combine(root, "link.txt");
-        if (TryCreateFileSymbolicLink(link, regular))
-            Equal(RegularFileOpenStatus.LinkDenied, fileSystem.OpenRegularFileForRead(link).Status);
+        if (TryCreateSymbolicLink(() => File.CreateSymbolicLink(link, regular)))
+            Equal(RegularFileOpenStatus.LinkDenied, fileSystem.OpenRegularFileForRead(root, "link.txt").Status);
 
         if (!OperatingSystem.IsWindows())
         {
@@ -555,7 +573,7 @@ static async Task PlatformFileSystemOpensOnlyRegularFiles()
             })!;
             await mkfifo.WaitForExitAsync();
             Equal(0, mkfifo.ExitCode);
-            var fifo = await Task.Run(() => fileSystem.OpenRegularFileForRead(fifoPath)).WaitAsync(TimeSpan.FromSeconds(5));
+            var fifo = await Task.Run(() => fileSystem.OpenRegularFileForRead(root, "named.pipe")).WaitAsync(TimeSpan.FromSeconds(5));
             Equal(RegularFileOpenStatus.NotRegularFile, fifo.Status);
         }
     }
@@ -565,13 +583,139 @@ static async Task PlatformFileSystemOpensOnlyRegularFiles()
     }
 }
 
-// Windows needs Developer Mode or administrator rights to create symbolic links. CI runs as administrator, so the
-// link check only skips on a developer machine without those rights, and never in CI.
-static bool TryCreateFileSymbolicLink(string link, string target)
+static async Task PlatformFileSystemRefusesLinkedParentComponents()
+{
+    var root = NewDirectory();
+    var outside = NewDirectory();
+    try
+    {
+        var fileSystem = TestPlatform.FileSystem;
+        await File.WriteAllTextAsync(Path.Combine(outside, "secret.txt"), "outside the root");
+        Directory.CreateDirectory(Path.Combine(root, "real"));
+
+        // A parent directory replaced by a link to a directory outside the root, as an attacker would swap it in
+        // after the tool's path check. Opening by absolute path would follow it; the root-relative walk must not.
+        var linkedParent = Path.Combine(root, "linked");
+        if (!TryCreateSymbolicLink(() => Directory.CreateSymbolicLink(linkedParent, outside)))
+            return;
+        IsLinkRefusal(fileSystem.OpenRegularFileForRead(root, Path.Combine("linked", "secret.txt")).Status);
+
+        // The same deeper in the tree.
+        var deepLink = Path.Combine(root, "real", "linked");
+        Directory.CreateSymbolicLink(deepLink, outside);
+        IsLinkRefusal(fileSystem.OpenRegularFileForRead(root, Path.Combine("real", "linked", "secret.txt")).Status);
+
+        // The root itself must not be a link either; links above the root (such as /var on macOS) are followed.
+        var rootLink = Path.Combine(outside, "root-link");
+        Directory.CreateSymbolicLink(rootLink, root);
+        await File.WriteAllTextAsync(Path.Combine(root, "notes.txt"), "inside");
+        Equal(RegularFileOpenStatus.LinkDenied, fileSystem.OpenRegularFileForRead(rootLink, "notes.txt").Status);
+
+        // Through the tool the same requests are refused and the outside file is never returned.
+        var tool = new ReadTextFileTool([root], fileSystem);
+        foreach (var path in new[] { "linked/secret.txt", "real/linked/secret.txt" })
+        {
+            var result = await tool.InvokeAsync(Arguments(JsonSerializer.Serialize(new { path })), default);
+            True(!result.Succeeded);
+            True(!result.Content.Contains("outside the root", StringComparison.Ordinal));
+        }
+    }
+    finally
+    {
+        Directory.Delete(root, recursive: true);
+        Directory.Delete(outside, recursive: true);
+    }
+}
+
+static async Task FileToolNeverReadsOutsideRootWhileParentIsSwapped()
+{
+    var root = NewDirectory();
+    var outside = NewDirectory();
+    using var stop = new CancellationTokenSource();
+    Task swapper = Task.CompletedTask;
+    try
+    {
+        var sub = Path.Combine(root, "sub");
+        var parked = Path.Combine(root, "sub-parked");
+        Directory.CreateDirectory(sub);
+        await File.WriteAllTextAsync(Path.Combine(sub, "data.txt"), "inside");
+        await File.WriteAllTextAsync(Path.Combine(outside, "data.txt"), "OUTSIDE");
+        var probe = Path.Combine(root, "probe");
+        if (!TryCreateSymbolicLink(() => Directory.CreateSymbolicLink(probe, outside)))
+            return;
+        Directory.Delete(probe);
+
+        // A real race: one thread keeps swapping root/sub between the real directory and a link to the outside
+        // directory while the tool keeps reading sub/data.txt. No read may ever return the outside file.
+        var tool = new ReadTextFileTool([root], TestPlatform.FileSystem);
+        stop.CancelAfter(TimeSpan.FromSeconds(1.5));
+        var swaps = 0;
+        swapper = Task.Run(() =>
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                try
+                {
+                    Directory.Move(sub, parked);
+                    Directory.CreateSymbolicLink(sub, outside);
+                    Directory.Delete(sub);
+                    Directory.Move(parked, sub);
+                    swaps++;
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    // A handle held by a concurrent read can block a move or delete on Windows; restore and retry.
+                    RestoreSwappedDirectory(sub, parked);
+                }
+            }
+        });
+
+        var insideReads = 0;
+        while (!stop.IsCancellationRequested)
+        {
+            var result = await tool.InvokeAsync(Arguments("{\"path\":\"sub/data.txt\"}"), default);
+            True(!result.Content.Contains("OUTSIDE", StringComparison.Ordinal));
+            if (result.Succeeded)
+                insideReads++;
+        }
+        await swapper;
+        True(swaps > 0);
+        True(insideReads > 0);
+    }
+    finally
+    {
+        // Stop the swapper before cleaning up, so a failed assertion is reported instead of a cleanup race.
+        stop.Cancel();
+        await swapper;
+        Directory.Delete(root, recursive: true);
+        Directory.Delete(outside, recursive: true);
+    }
+}
+
+static void IsLinkRefusal(RegularFileOpenStatus status) => Equal(RegularFileOpenStatus.LinkDenied, status);
+
+static void RestoreSwappedDirectory(string sub, string parked)
 {
     try
     {
-        File.CreateSymbolicLink(link, target);
+        if (new DirectoryInfo(sub).LinkTarget is not null)
+            Directory.Delete(sub);
+        if (Directory.Exists(parked) && !Directory.Exists(sub))
+            Directory.Move(parked, sub);
+    }
+    catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+    {
+        // Still busy; the next iteration tries again.
+    }
+}
+
+// Windows needs Developer Mode or administrator rights to create symbolic links. CI runs as administrator, so the
+// link check only skips on a developer machine without those rights, and never in CI.
+static bool TryCreateSymbolicLink(Action create)
+{
+    try
+    {
+        create();
         return true;
     }
     catch (Exception exception) when (OperatingSystem.IsWindows() &&
@@ -589,14 +733,12 @@ static Task UnixFileSystemUsesLinuxOpenFlagsPerArchitecture()
     if (OperatingSystem.IsWindows())
         return Task.CompletedTask;
 
-    // Linux defines O_NOFOLLOW per architecture. Arm64 must use 0x8000; 0x10000 there is O_DIRECT and would let
-    // open(2) follow a final symbolic link.
-    const int oNonBlock = 0x0800;
-    Equal(oNonBlock | 0x20000, Axis.Platform.Unix.UnixFileSystem.LinuxReadFlags(System.Runtime.InteropServices.Architecture.X64));
-    Equal(oNonBlock | 0x8000, Axis.Platform.Unix.UnixFileSystem.LinuxReadFlags(System.Runtime.InteropServices.Architecture.Arm64));
-    True((Axis.Platform.Unix.UnixFileSystem.LinuxReadFlags(System.Runtime.InteropServices.Architecture.Arm64)!.Value & 0x10000) == 0);
-    Equal(24, Axis.Platform.Unix.UnixFileSystem.LinuxStatModeOffset(System.Runtime.InteropServices.Architecture.X64));
-    Equal(16, Axis.Platform.Unix.UnixFileSystem.LinuxStatModeOffset(System.Runtime.InteropServices.Architecture.Arm64));
+    // Linux defines O_NOFOLLOW and O_DIRECTORY per architecture. Arm64 must use 0x8000 and 0x4000; 0x10000 there is
+    // O_DIRECT and would let open(2) follow a symbolic link.
+    var x64 = Axis.Platform.Unix.UnixFileSystem.LinuxOpenFlags(System.Runtime.InteropServices.Architecture.X64)!;
+    var arm64 = Axis.Platform.Unix.UnixFileSystem.LinuxOpenFlags(System.Runtime.InteropServices.Architecture.Arm64)!;
+    Equal((0x0800, 0x20000, 0x10000, 0x80000, 40), (x64.NonBlock, x64.NoFollow, x64.Directory, x64.CloseOnExec, x64.Eloop));
+    Equal((0x0800, 0x8000, 0x4000, 0x80000, 40), (arm64.NonBlock, arm64.NoFollow, arm64.Directory, arm64.CloseOnExec, arm64.Eloop));
 
     // Architectures without verified values are refused instead of guessed.
     foreach (var other in new[]
@@ -605,8 +747,7 @@ static Task UnixFileSystemUsesLinuxOpenFlagsPerArchitecture()
                  System.Runtime.InteropServices.Architecture.RiscV64, System.Runtime.InteropServices.Architecture.LoongArch64
              })
     {
-        True(Axis.Platform.Unix.UnixFileSystem.LinuxReadFlags(other) is null);
-        True(Axis.Platform.Unix.UnixFileSystem.LinuxStatModeOffset(other) is null);
+        True(Axis.Platform.Unix.UnixFileSystem.LinuxOpenFlags(other) is null);
     }
     return Task.CompletedTask;
 }
@@ -2147,6 +2288,6 @@ sealed class ComparisonOnlyFileSystem(StringComparison comparison) : IPlatformFi
 {
     public StringComparison PathComparison => comparison;
     public void EnsurePrivateDirectory(string path) => throw new NotSupportedException();
-    public RegularFileOpenResult OpenRegularFileForRead(string path) =>
+    public RegularFileOpenResult OpenRegularFileForRead(string root, string relativePath) =>
         RegularFileOpenResult.Rejected(RegularFileOpenStatus.NotFound);
 }

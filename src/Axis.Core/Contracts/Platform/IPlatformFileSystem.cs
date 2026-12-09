@@ -17,13 +17,17 @@ public interface IPlatformFileSystem
     void EnsurePrivateDirectory(string path);
 
     /// <summary>
-    /// Opens <paramref name="path"/> for reading only if it is a regular file, checked on the opened handle so a
-    /// named pipe, device, directory or link swapped in after an earlier check is never read. Opening must not
-    /// block on a named pipe. The caller owns <see cref="RegularFileOpenResult.Stream"/> when the status is
-    /// <see cref="RegularFileOpenStatus.Opened"/>. Implementations may also throw <see cref="IOException"/> or
-    /// <see cref="UnauthorizedAccessException"/>.
+    /// Opens <paramref name="relativePath"/> beneath <paramref name="root"/> for reading only if it is a regular file.
+    /// The root itself and every component beneath it are opened without following a symbolic link, junction or
+    /// other reparse point, walking from directory handles rather than re-resolving an absolute path. A component
+    /// swapped for a link after any earlier check therefore cannot redirect the open outside the root; it is refused
+    /// with <see cref="RegularFileOpenStatus.LinkDenied"/> (or another rejection). The regular-file check is made on
+    /// the opened handle, so a named pipe, device or directory is never read, and opening must not block on a named
+    /// pipe. Components may not be empty, "." or "..". The caller owns <see cref="RegularFileOpenResult.Stream"/>
+    /// when the status is <see cref="RegularFileOpenStatus.Opened"/>. Implementations may also throw
+    /// <see cref="IOException"/> or <see cref="UnauthorizedAccessException"/>.
     /// </summary>
-    RegularFileOpenResult OpenRegularFileForRead(string path);
+    RegularFileOpenResult OpenRegularFileForRead(string root, string relativePath);
 }
 
 public enum RegularFileOpenStatus

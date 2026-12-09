@@ -7,20 +7,26 @@ namespace Axis.Platform.Windows;
 /// <summary>Windows file-system behaviour for Axis.</summary>
 public sealed class WindowsFileSystem : IPlatformFileSystem
 {
-    private const uint GenericRead = 0x80000000;
+    private const uint Synchronize = 0x00100000;
+    private const uint FileTraverse = 0x00000020;
+    private const uint FileReadAttributes = 0x00000080;
+    private const uint FileGenericRead = 0x00120089;
     private const uint FileShareRead = 0x00000001;
+    private const uint FileShareAll = 0x00000007; // read, write and delete
     private const uint OpenExisting = 3;
-    private const uint FileFlagOverlapped = 0x40000000;
-    private const uint FileFlagSequentialScan = 0x08000000;
+    private const uint FileFlagBackupSemantics = 0x02000000;
     private const uint FileFlagOpenReparsePoint = 0x00200000;
-    private const uint FileTypeDisk = 1;
 
-    /// <summary>
-    /// CreateFileW flags for reading. FILE_FLAG_OPEN_REPARSE_POINT makes Windows open a final symbolic link or other
-    /// reparse point itself instead of following it, so the check on the opened handle sees the link, not its target.
-    /// File.OpenHandle cannot pass this flag, which is why the file is opened with CreateFileW.
-    /// </summary>
-    private const uint ReadFlags = FileFlagOpenReparsePoint | FileFlagOverlapped | FileFlagSequentialScan;
+    // NtCreateFile
+    private const uint FileOpen = 1;
+    private const uint FileDirectoryFile = 0x00000001;
+    private const uint FileSequentialOnly = 0x00000004;
+    private const uint FileSynchronousIoNonAlert = 0x00000020;
+    private const uint FileNonDirectoryFile = 0x00000040;
+    private const uint FileOpenReparsePointOption = 0x00200000;
+    private const uint ObjCaseInsensitive = 0x00000040;
+
+    private const uint FileTypeDisk = 1;
 
     public StringComparison PathComparison => StringComparison.OrdinalIgnoreCase;
 
@@ -34,50 +40,86 @@ public sealed class WindowsFileSystem : IPlatformFileSystem
         Directory.CreateDirectory(path);
     }
 
-    public RegularFileOpenResult OpenRegularFileForRead(string path)
+    /// <summary>
+    /// Opens the root without following a reparse point at the root itself, then each component beneath it with
+    /// NtCreateFile relative to the previous directory handle and FILE_OPEN_REPARSE_POINT. A component that is (or is
+    /// swapped for) a symbolic link, junction or other reparse point is opened as itself, seen on its handle, and
+    /// refused, so the walk never leaves the root. FILE_FLAG_OPEN_REPARSE_POINT on a full path would protect only the
+    /// final component. Reparse points in the root's own ancestors are followed: the root is the configured trust
+    /// boundary.
+    /// </summary>
+    public RegularFileOpenResult OpenRegularFileForRead(string root, string relativePath)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(path);
-        if (Directory.Exists(path))
-            return RegularFileOpenResult.Rejected(RegularFileOpenStatus.NotRegularFile);
+        ArgumentException.ThrowIfNullOrWhiteSpace(root);
+        ArgumentNullException.ThrowIfNull(relativePath);
+        if (SplitComponents(relativePath) is not { Length: > 0 } components)
+            return RegularFileOpenResult.Rejected(RegularFileOpenStatus.Failed);
 
-        string extendedPath;
+        string extendedRoot;
         try
         {
-            extendedPath = ToExtendedPath(path);
+            extendedRoot = ToExtendedPath(root);
         }
         catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException)
         {
             return RegularFileOpenResult.Rejected(RegularFileOpenStatus.Failed);
         }
 
-        SafeFileHandle? handle = CreateFile(extendedPath, GenericRead, FileShareRead, 0, OpenExisting, ReadFlags, 0);
-        if (handle.IsInvalid)
+        SafeFileHandle? directory = CreateFile(
+            extendedRoot, FileTraverse | FileReadAttributes | Synchronize, FileShareAll, 0, OpenExisting,
+            FileFlagBackupSemantics | FileFlagOpenReparsePoint, 0);
+        if (directory.IsInvalid)
         {
             var error = Marshal.GetLastPInvokeError();
-            handle.Dispose();
-            return RegularFileOpenResult.Rejected(error switch
-            {
-                2 or 3 => RegularFileOpenStatus.NotFound,      // ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND
-                5 => RegularFileOpenStatus.AccessDenied,        // ERROR_ACCESS_DENIED (also a directory swapped in)
-                _ => RegularFileOpenStatus.Failed
-            });
+            directory.Dispose();
+            return RegularFileOpenResult.Rejected(MapWin32Error(error));
         }
 
+        SafeFileHandle? file = null;
         try
         {
-            // Verify on the opened handle itself. Because the reparse point was not followed, a link swapped in
-            // after the tool's path check shows up here as a reparse point and is refused.
-            var attributes = File.GetAttributes(handle);
+            if (CheckDirectory(directory) is { } rootRejection)
+                return RegularFileOpenResult.Rejected(rootRejection);
+
+            for (var index = 0; index < components.Length - 1; index++)
+            {
+                var status = OpenRelative(
+                    directory, components[index], FileTraverse | FileReadAttributes | Synchronize, FileShareAll,
+                    FileDirectoryFile | FileOpenReparsePointOption | FileSynchronousIoNonAlert, out var child);
+                if (status < 0)
+                {
+                    child.Dispose();
+                    return RegularFileOpenResult.Rejected(MapNtStatus(status));
+                }
+                directory.Dispose();
+                directory = child;
+                if (CheckDirectory(directory) is { } rejection)
+                    return RegularFileOpenResult.Rejected(rejection);
+            }
+
+            var fileStatus = OpenRelative(
+                directory, components[^1], FileGenericRead, FileShareRead,
+                FileNonDirectoryFile | FileOpenReparsePointOption | FileSynchronousIoNonAlert | FileSequentialOnly,
+                out var opened);
+            if (fileStatus < 0)
+            {
+                opened.Dispose();
+                return RegularFileOpenResult.Rejected(MapNtStatus(fileStatus));
+            }
+            file = opened;
+
+            // Verify on the opened handle itself. The reparse point was not followed, so a link shows up here.
+            var attributes = File.GetAttributes(file);
             if ((attributes & FileAttributes.ReparsePoint) != 0)
                 return RegularFileOpenResult.Rejected(RegularFileOpenStatus.LinkDenied);
-            if (GetFileType(handle) != FileTypeDisk ||
+            if (GetFileType(file) != FileTypeDisk ||
                 (attributes & (FileAttributes.Directory | FileAttributes.Device)) != 0)
             {
                 return RegularFileOpenResult.Rejected(RegularFileOpenStatus.NotRegularFile);
             }
 
-            var stream = new FileStream(handle, FileAccess.Read, 16 * 1024, isAsync: true);
-            handle = null;
+            var stream = new FileStream(file, FileAccess.Read, 16 * 1024, isAsync: false);
+            file = null;
             return RegularFileOpenResult.Opened(stream);
         }
         catch (UnauthorizedAccessException)
@@ -90,9 +132,70 @@ public sealed class WindowsFileSystem : IPlatformFileSystem
         }
         finally
         {
-            handle?.Dispose();
+            file?.Dispose();
+            directory.Dispose();
         }
     }
+
+    /// <summary>Null when the handle is a real directory; otherwise why the walk stops there.</summary>
+    private static RegularFileOpenStatus? CheckDirectory(SafeFileHandle handle)
+    {
+        var attributes = File.GetAttributes(handle);
+        if ((attributes & FileAttributes.ReparsePoint) != 0)
+            return RegularFileOpenStatus.LinkDenied;
+        if ((attributes & FileAttributes.Directory) == 0)
+            return RegularFileOpenStatus.NotFound;
+        return null;
+    }
+
+    /// <summary>Splits a relative path into names, or null when it is rooted or has an empty, "." or ".." component.</summary>
+    private static string[]? SplitComponents(string relativePath)
+    {
+        if (Path.IsPathRooted(relativePath))
+            return null;
+        var components = relativePath.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar]);
+        return components.Any(component =>
+            component is "" or "." or ".." || component.Contains('\0') || component.Length > short.MaxValue / sizeof(char))
+            ? null
+            : components;
+    }
+
+    private static unsafe int OpenRelative(
+        SafeFileHandle directory, string name, uint access, uint share, uint options, out SafeFileHandle handle)
+    {
+        fixed (char* buffer = name)
+        {
+            var byteLength = (ushort)(name.Length * sizeof(char));
+            var objectName = new UnicodeString { Length = byteLength, MaximumLength = byteLength, Buffer = (nint)buffer };
+            var objectAttributes = new ObjectAttributes
+            {
+                Length = sizeof(ObjectAttributes),
+                RootDirectory = directory.DangerousGetHandle(),
+                ObjectName = (nint)(&objectName),
+                // Win32 opens are case-insensitive; NtCreateFile is only when asked.
+                Attributes = ObjCaseInsensitive
+            };
+            var status = NtCreateFile(
+                out handle, access, ref objectAttributes, out _, 0, 0, share, FileOpen, options, 0, 0);
+            GC.KeepAlive(directory);
+            return status;
+        }
+    }
+
+    private static RegularFileOpenStatus MapWin32Error(int error) => error switch
+    {
+        2 or 3 or 267 => RegularFileOpenStatus.NotFound, // ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_DIRECTORY
+        5 => RegularFileOpenStatus.AccessDenied,          // ERROR_ACCESS_DENIED
+        _ => RegularFileOpenStatus.Failed
+    };
+
+    private static RegularFileOpenStatus MapNtStatus(int status) => unchecked((uint)status) switch
+    {
+        0xC0000034 or 0xC000003A or 0xC0000033 or 0xC0000103 => RegularFileOpenStatus.NotFound, // name/path not found, name invalid, not a directory
+        0xC0000022 => RegularFileOpenStatus.AccessDenied,
+        0xC00000BA => RegularFileOpenStatus.NotRegularFile, // STATUS_FILE_IS_A_DIRECTORY
+        _ => RegularFileOpenStatus.Failed
+    };
 
     /// <summary>
     /// Full path with the \\?\ prefix, as .NET adds internally, so paths longer than MAX_PATH also open through
@@ -108,10 +211,42 @@ public sealed class WindowsFileSystem : IPlatformFileSystem
             : @"\\?\" + fullPath;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct UnicodeString
+    {
+        public ushort Length;
+        public ushort MaximumLength;
+        public nint Buffer;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ObjectAttributes
+    {
+        public int Length;
+        public nint RootDirectory;
+        public nint ObjectName;
+        public uint Attributes;
+        public nint SecurityDescriptor;
+        public nint SecurityQualityOfService;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct IoStatusBlock
+    {
+        public nint Status;
+        public nint Information;
+    }
+
     [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern SafeFileHandle CreateFile(
         string fileName, uint desiredAccess, uint shareMode, nint securityAttributes,
         uint creationDisposition, uint flagsAndAttributes, nint templateFile);
+
+    [DllImport("ntdll.dll")]
+    private static extern int NtCreateFile(
+        out SafeFileHandle fileHandle, uint desiredAccess, ref ObjectAttributes objectAttributes,
+        out IoStatusBlock ioStatusBlock, nint allocationSize, uint fileAttributes, uint shareAccess,
+        uint createDisposition, uint createOptions, nint eaBuffer, uint eaLength);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern uint GetFileType(SafeFileHandle hFile);

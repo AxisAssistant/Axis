@@ -84,7 +84,7 @@ OS 依存インターフェースの例：`IInputController`（マウスとキ�
   - 例外：パス比較の大文字小文字のような、.NET 標準 API の差を吸収する程度の分岐は可。ただし、ファイルシステムの違い（パス比較の大文字小文字、通常ファイルの確認、データフォルダの権限）は `Contracts/Platform/IPlatformFileSystem` から受け取り、`Axis.Core` では分岐しない。
 - パスは必ず `Path.Combine` などの標準 API で扱う。区切り文字や `C:\` などの固定パスを書かない。
 - ユーザーデータの保存先は `Environment.SpecialFolder.LocalApplicationData` を基準にする。Mac/Linux ではフォルダを本人専用の権限（`UnixFileMode` で 700）で作る。作成は `IPlatformFileSystem.EnsurePrivateDirectory` を通して Platform プロジェクトで行い、`Axis.Core` の中では作らない。
-- ファイルを読む前に、通常のファイルであることを確認する（名前付きパイプやデバイスファイルを開かない）。確認は `IPlatformFileSystem.OpenRegularFileForRead` で、開いたハンドルに対して行う。
+- ファイルを読む前に、通常のファイルであることを確認する（名前付きパイプやデバイスファイルを開かない）。確認は `IPlatformFileSystem.OpenRegularFileForRead` で、開いたハンドルに対して行う。許可したルートの下のファイルは、絶対パスで開かず、ルートから 1 要素ずつリンクをたどらずに開く（親フォルダをリンクに差し替えられても外に出ないようにするため）。
 - Nullable 有効、ImplicitUsings 有効（既存の csproj に合わせる）。
 - 新しい機能には `tests/Axis.Core.Tests` にテストを追加する。権限まわりに関わる変更には、拒否されるべきケースのテストを必ず含める。
 

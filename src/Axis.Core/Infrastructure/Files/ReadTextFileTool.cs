@@ -7,7 +7,7 @@ namespace Axis.Core.Infrastructure.Files;
 
 /// <summary>
 /// Read-only UTF-8 text file access restricted to explicitly configured roots. Path comparison and the
-/// regular-file check differ by OS, so they come from <see cref="IPlatformFileSystem"/>.
+/// root-relative, link-refusing regular-file open differ by OS, so they come from <see cref="IPlatformFileSystem"/>.
 /// </summary>
 public sealed class ReadTextFileTool : ITool
 {
@@ -59,12 +59,15 @@ public sealed class ReadTextFileTool : ITool
         var root = _roots.FirstOrDefault(allowed => IsWithin(allowed, candidate));
         if (root is null)
             return ToolResult.Failure("path_not_allowed", "The requested file is outside configured read roots.");
-        if (HasReparsePoint(root, candidate))
-            return ToolResult.Failure("reparse_point_denied", "Symbolic links and junctions are not followed by this tool.");
+        var relativePath = Path.GetRelativePath(root, candidate);
+        if (relativePath == ".")
+            return ToolResult.Failure("not_regular_file", "Only regular files can be read by this tool.");
 
         try
         {
-            var opened = _fileSystem.OpenRegularFileForRead(candidate);
+            // The platform opens the file relative to the root without following any link at or beneath the root, so
+            // a component swapped for a link after the string check above cannot redirect the read outside the root.
+            var opened = _fileSystem.OpenRegularFileForRead(root, relativePath);
             if (opened.Status != RegularFileOpenStatus.Opened)
                 return OpenFailure(opened.Status);
 
@@ -138,24 +141,4 @@ public sealed class ReadTextFileTool : ITool
         RegularFileOpenStatus.LinkDenied => ToolResult.Failure("reparse_point_denied", "Symbolic links and junctions are not followed by this tool."),
         _ => ToolResult.Failure("read_failed", "The file could not be read.")
     };
-
-    private static bool HasReparsePoint(string root, string candidate)
-    {
-        var current = root;
-        if (File.GetAttributes(current).HasFlag(FileAttributes.ReparsePoint))
-            return true;
-
-        var relative = Path.GetRelativePath(root, candidate);
-        if (relative == ".")
-            return false;
-        foreach (var segment in relative.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries))
-        {
-            current = Path.Combine(current, segment);
-            if (!File.Exists(current) && !Directory.Exists(current))
-                return false;
-            if (File.GetAttributes(current).HasFlag(FileAttributes.ReparsePoint))
-                return true;
-        }
-        return false;
-    }
 }
