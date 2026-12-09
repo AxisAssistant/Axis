@@ -28,7 +28,7 @@ Keep the three layers modular. The orchestrator decides what to do; execution in
 - The assistant must be multi-platform. The core (orchestration, permissions, memory, tool and plugin contracts, delegation, integrations) is shared across all operating systems; only OS-touching functionality is implemented per OS.
 - OS-touching functionality (input control, screen capture, UI automation, credential storage, autostart/background residency, focus monitoring, and similar) is defined as interfaces in the core and implemented by per-OS platform adapters. Each adapter reports which capabilities are available on its OS, and the orchestrator decides based on that report. OS differences are differences in capability, not only in API (for example macOS privacy permissions and Wayland input/capture restrictions); do not assume every capability exists on every OS.
 - Platform adapters only execute actions. Permission enforcement stays in the core, and adapters must be reachable only through the permission gateway, so no OS becomes a bypass.
-- Target order: **Windows first** (the owner's primary environment), then **macOS**. **Linux is deferred** until resources allow; it is not implemented now, but the structure must allow adding a Linux adapter without changing the core.
+- Target order: **Windows first** (the owner's primary environment), then **macOS**. Full Linux support is deferred until its planned stage. Shared POSIX components or limited Linux compatibility may be added when needed for current Windows/macOS work; this does not commit the project to Linux as a supported target. Defer Linux-specific feature work, comprehensive Linux validation, and Linux CI/release/support commitments until that stage. Any Linux behavior enabled earlier must still be correct and safe; if it cannot be verified, fail closed or keep it unavailable. The structure must allow full Linux support without changing the core.
 - GUI framework: **Avalonia**, so the tray experience and the dedicated-mode dashboard share one codebase. OS-specific window behavior (for example non-focus-stealing windows in coexistence mode) belongs in the platform adapters.
 
 ## 3. Layer 1 — Input/output
@@ -242,7 +242,7 @@ Decided:
 
 - Project name: Axis.
 - Language and runtime: C# on .NET 10 (as implemented in the repository).
-- Target platforms: Windows first, then macOS; Linux deferred (section 2.1).
+- Target platforms: Windows first, then macOS; full Linux support deferred, with limited shared POSIX/Linux compatibility allowed when needed (section 2.1).
 - GUI framework: Avalonia (section 2.1).
 - First external provider: Codex CLI with a subscription plan, behind a provider-independent delegation interface (section 5.4).
 - API budget: no limit by default, user-configurable (section 5.4).
@@ -264,6 +264,7 @@ The goal is a local-first, persistent, autonomous, context-aware, extensible and
 
 | Date | Source | Decision |
 |---|---|---|
-| 2026-11-29 | Multi-platform issue | Shared core with per-OS platform adapters; Windows first, then macOS; Linux deferred; Avalonia for the GUI (section 2.1). |
+| 2026-11-29 | Multi-platform issue | Shared core with per-OS platform adapters; Windows first, then macOS; Linux support deferred; Avalonia for the GUI (section 2.1). |
+| 2026-12-09 | Linux scope clarification | Shared POSIX components or limited Linux compatibility may be added when needed for current Windows/macOS work, but Linux-specific feature work, comprehensive validation and support commitments wait until the planned Linux stage (section 2.1). |
 | 2026-11-29 | Issue #2 | Self-update applies only after user approval with rollback; plugins needing no new permissions install autonomously, new permissions require confirmation; the permission system cannot be changed from within the assistant (sections 5.2, 6.3, 7). |
 | 2026-11-29 | Issue #3 | Delegation is provider-independent with agent-type and model-API-type adapters; first provider is the Codex CLI on a subscription plan; budget unlimited by default and user-configurable (section 5.4). |

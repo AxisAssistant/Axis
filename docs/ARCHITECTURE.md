@@ -14,7 +14,7 @@ Shared policy, typed contracts and `IMemoryStore` live in `Axis.Core`. The CLI u
 
 Axis uses a shared core (`Axis.Core`, `net10.0`) across all operating systems with no OS-specific implementation code. OS-touching capabilities (input control, screen capture, UI automation, credential storage, autostart, focus monitoring) are defined as interfaces under `Axis.Core/Contracts/Platform/` and implemented per OS in platform adapter projects.
 
-Target platform order: **Windows first**, then **macOS**; **Linux is deferred** but must remain addable without changing `Axis.Core`. The desktop UI uses **Avalonia** (`Axis.Desktop`).
+Target platform order: **Windows first**, then **macOS**. Full Linux support is deferred until its planned stage, but shared POSIX components or limited Linux compatibility may be added when needed for current work. This does not commit the project to Linux as a supported target; Linux-specific features, comprehensive validation and Linux CI/release support wait until that stage. Any Linux behavior enabled earlier must still be correct and safe, or remain unavailable. The core must remain addable to Linux without OS-specific changes. The desktop UI uses **Avalonia** (`Axis.Desktop`).
 
 ```text
 src/
@@ -23,6 +23,7 @@ src/
     Contracts/Platform/      ← OS capability interfaces and availability contracts
     Contracts/Plugins/       ← Out-of-process plugin manifest and host contracts
   Axis.Platform.Windows/     ← net10.0-windows
+  Axis.Platform.Unix/        ← Optional shared POSIX implementation when needed; not a commitment to full Linux support
   Axis.Platform.MacOS/       ← net10.0 / P/Invoke (planned)
   Axis.Desktop/              ← Avalonia UI (planned)
   Axis.Cli/                  ← Detects OS at startup and registers the matching Platform adapter
