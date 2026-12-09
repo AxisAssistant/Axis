@@ -37,6 +37,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Unix file system tightens existing data directory permissions", UnixFileSystemTightensExistingDirectoryPermissions),
     ("SQLite stores refuse a missing data directory instead of creating it", SqliteStoresRefuseMissingDirectory),
     ("platform file system opens only regular files, without following links or blocking on pipes", PlatformFileSystemOpensOnlyRegularFiles),
+    ("Linux open flags use each architecture's O_NOFOLLOW and refuse unverified architectures", UnixFileSystemUsesLinuxOpenFlagsPerArchitecture),
     ("file tool compares paths the way the platform file system says", FileToolUsesPlatformPathComparison),
     ("file tool reads UTF-8 within allowed roots", FileToolReadsAllowedFile),
     ("file tool rejects paths outside allowed roots", FileToolRejectsTraversal),
@@ -536,13 +537,14 @@ static async Task PlatformFileSystemOpensOnlyRegularFiles()
         var missing = fileSystem.OpenRegularFileForRead(Path.Combine(root, "missing.txt"));
         True(missing.Status == RegularFileOpenStatus.NotFound);
 
-        if (!OperatingSystem.IsWindows())
-        {
-            // The opener itself refuses a final symbolic link, independent of the tool's earlier reparse-point check.
-            var link = Path.Combine(root, "link.txt");
-            File.CreateSymbolicLink(link, regular);
+        // The opener itself refuses a final symbolic link, independent of the tool's earlier reparse-point check
+        // (O_NOFOLLOW on macOS and Linux, FILE_FLAG_OPEN_REPARSE_POINT on Windows).
+        var link = Path.Combine(root, "link.txt");
+        if (TryCreateFileSymbolicLink(link, regular))
             Equal(RegularFileOpenStatus.LinkDenied, fileSystem.OpenRegularFileForRead(link).Status);
 
+        if (!OperatingSystem.IsWindows())
+        {
             var fifoPath = Path.Combine(root, "named.pipe");
             using var mkfifo = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
             {
@@ -561,6 +563,52 @@ static async Task PlatformFileSystemOpensOnlyRegularFiles()
     {
         Directory.Delete(root, recursive: true);
     }
+}
+
+// Windows needs Developer Mode or administrator rights to create symbolic links. CI runs as administrator, so the
+// link check only skips on a developer machine without those rights, and never in CI.
+static bool TryCreateFileSymbolicLink(string link, string target)
+{
+    try
+    {
+        File.CreateSymbolicLink(link, target);
+        return true;
+    }
+    catch (Exception exception) when (OperatingSystem.IsWindows() &&
+        Environment.GetEnvironmentVariable("GITHUB_ACTIONS") != "true" &&
+        exception is UnauthorizedAccessException or IOException)
+    {
+        Console.WriteLine($"SKIP symbolic link check: {exception.Message}");
+        return false;
+    }
+}
+
+static Task UnixFileSystemUsesLinuxOpenFlagsPerArchitecture()
+{
+    // Pure flag selection, but UnixFileSystem is marked unsupported on Windows; the macOS CI job runs this check.
+    if (OperatingSystem.IsWindows())
+        return Task.CompletedTask;
+
+    // Linux defines O_NOFOLLOW per architecture. Arm64 must use 0x8000; 0x10000 there is O_DIRECT and would let
+    // open(2) follow a final symbolic link.
+    const int oNonBlock = 0x0800;
+    Equal(oNonBlock | 0x20000, Axis.Platform.Unix.UnixFileSystem.LinuxReadFlags(System.Runtime.InteropServices.Architecture.X64));
+    Equal(oNonBlock | 0x8000, Axis.Platform.Unix.UnixFileSystem.LinuxReadFlags(System.Runtime.InteropServices.Architecture.Arm64));
+    True((Axis.Platform.Unix.UnixFileSystem.LinuxReadFlags(System.Runtime.InteropServices.Architecture.Arm64)!.Value & 0x10000) == 0);
+    Equal(24, Axis.Platform.Unix.UnixFileSystem.LinuxStatModeOffset(System.Runtime.InteropServices.Architecture.X64));
+    Equal(16, Axis.Platform.Unix.UnixFileSystem.LinuxStatModeOffset(System.Runtime.InteropServices.Architecture.Arm64));
+
+    // Architectures without verified values are refused instead of guessed.
+    foreach (var other in new[]
+             {
+                 System.Runtime.InteropServices.Architecture.X86, System.Runtime.InteropServices.Architecture.Arm,
+                 System.Runtime.InteropServices.Architecture.RiscV64, System.Runtime.InteropServices.Architecture.LoongArch64
+             })
+    {
+        True(Axis.Platform.Unix.UnixFileSystem.LinuxReadFlags(other) is null);
+        True(Axis.Platform.Unix.UnixFileSystem.LinuxStatModeOffset(other) is null);
+    }
+    return Task.CompletedTask;
 }
 
 static async Task FileToolUsesPlatformPathComparison()

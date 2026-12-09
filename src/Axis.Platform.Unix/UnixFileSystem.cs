@@ -45,16 +45,37 @@ public sealed class UnixFileSystem : IPlatformFileSystem
         }
         if (OperatingSystem.IsLinux())
         {
-            // Linux: O_RDONLY=0, O_NONBLOCK=0x800; O_NOFOLLOW=0x10000 on Arm64, 0x20000 on x64
-            var oNoFollow = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? 0x10000 : 0x20000;
-            var flags = 0x0800 | oNoFollow;
-            const int eloop = 40;
-            return Open(path, flags, eloop, IsLinuxRegularFileDescriptor);
+            var architecture = RuntimeInformation.ProcessArchitecture;
+            if (LinuxReadFlags(architecture) is { } flags && LinuxStatModeOffset(architecture) is { } modeOffset)
+            {
+                const int eloop = 40;
+                return Open(path, flags, eloop, fd => IsLinuxRegularFileDescriptor(fd, modeOffset));
+            }
         }
 
-        // No verified flag values and stat layout for this OS: refuse rather than read without the checks.
+        // No verified flag values and stat layout for this OS or architecture: refuse rather than read without the checks.
         return RegularFileOpenResult.Rejected(RegularFileOpenStatus.NotRegularFile);
     }
+
+    /// <summary>
+    /// open(2) flags for Linux: O_RDONLY (0) | O_NONBLOCK (0x800) | O_NOFOLLOW. O_NOFOLLOW is 0x20000 on x64
+    /// (include/uapi/asm-generic/fcntl.h) but 0x8000 on Arm64 (arch/arm64/include/uapi/asm/fcntl.h), where 0x20000
+    /// is O_LARGEFILE and 0x10000 is O_DIRECT. Other architectures return null and are refused.
+    /// </summary>
+    internal static int? LinuxReadFlags(Architecture architecture) => architecture switch
+    {
+        Architecture.X64 => 0x0800 | 0x20000,
+        Architecture.Arm64 => 0x0800 | 0x8000,
+        _ => null
+    };
+
+    /// <summary>Byte offset of st_mode (uint32) in Linux struct stat; null for architectures not verified.</summary>
+    internal static int? LinuxStatModeOffset(Architecture architecture) => architecture switch
+    {
+        Architecture.X64 => 24,
+        Architecture.Arm64 => 16,
+        _ => null
+    };
 
     private static RegularFileOpenResult Open(string path, int openFlags, int eloopErrno, Func<int, bool> isRegularFileDescriptor)
     {
@@ -102,14 +123,12 @@ public sealed class UnixFileSystem : IPlatformFileSystem
         return (mode & 0xF000) == 0x8000;
     }
 
-    private static bool IsLinuxRegularFileDescriptor(int fd)
+    private static bool IsLinuxRegularFileDescriptor(int fd, int modeOffset)
     {
-        // Linux struct stat: st_mode (uint32) is at offset 24 on x64 and offset 16 on Arm64.
         Span<byte> statBuffer = stackalloc byte[256];
         if (UnixFstat(fd, ref MemoryMarshal.GetReference(statBuffer)) != 0)
             return false;
-        var offset = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? 16 : 24;
-        var mode = MemoryMarshal.Read<uint>(statBuffer[offset..]);
+        var mode = MemoryMarshal.Read<uint>(statBuffer[modeOffset..]);
         return (mode & 0xF000) == 0x8000;
     }
 
