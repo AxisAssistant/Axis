@@ -193,14 +193,29 @@ interactiveTools.RegisterRange(interactiveBaseTools);
 interactiveTools.RegisterRange([new StartBackgroundTaskTool(taskManager)]);
 var gateway = new ExecutionGateway(
     interactiveTools, permissionPolicy, new ConsoleApproval(consoleOutputLock));
-var pluginRegistry = new SqlitePluginRegistry(Path.Combine(dataDirectory, "plugins.db"));
-var brokerExecutable = Environment.ProcessPath ?? throw new InvalidOperationException("Could not determine the Axis executable path for the plugin broker.");
-var brokerArguments = Path.GetFileNameWithoutExtension(brokerExecutable).Equals("dotnet", StringComparison.OrdinalIgnoreCase)
-    ? new[] { System.Reflection.Assembly.GetEntryAssembly()!.Location, "--axis-plugin-broker" }
-    : ["--axis-plugin-broker"];
-await using var pluginHost = new McpPluginHost(new BrokeredMcpClientFactory(brokerExecutable, brokerArguments), interactiveTools, gateway);
-var pluginCommands = new PluginCommandHandler(pluginRegistry, pluginHost, gateway, fileSystem);
-interactiveTools.RegisterRange([pluginCommands]);
+// plugins.db is opened like budget.db: if it cannot be opened, the conversation and background tasks still
+// start, and only plugins are turned off. No plugin tool is registered in that state.
+McpPluginHost? startedPluginHost = null;
+PluginCommandHandler? pluginCommands = null;
+string? pluginsUnavailableReason = null;
+try
+{
+    var pluginRegistry = new SqlitePluginRegistry(Path.Combine(dataDirectory, "plugins.db"));
+    var brokerExecutable = Environment.ProcessPath ?? throw new InvalidOperationException("Could not determine the Axis executable path for the plugin broker.");
+    var brokerArguments = Path.GetFileNameWithoutExtension(brokerExecutable).Equals("dotnet", StringComparison.OrdinalIgnoreCase)
+        ? new[] { System.Reflection.Assembly.GetEntryAssembly()!.Location, "--axis-plugin-broker" }
+        : ["--axis-plugin-broker"];
+    startedPluginHost = new McpPluginHost(
+        new BrokeredMcpClientFactory(brokerExecutable, brokerArguments), interactiveTools, gateway,
+        onDiagnostic: notice => WriteAsyncConsoleNotice(consoleOutputLock, () => waitingForUserPrompt, notice));
+    pluginCommands = new PluginCommandHandler(pluginRegistry, startedPluginHost, gateway, fileSystem);
+    interactiveTools.RegisterRange([pluginCommands]);
+}
+catch (Exception exception) when (exception is System.Data.Common.DbException or InvalidOperationException or IOException or UnauthorizedAccessException)
+{
+    pluginsUnavailableReason = TaskNotificationFormatter.SanitizeSingleLine(exception.Message, "unknown error");
+}
+await using var pluginHost = startedPluginHost;
 var orchestrator = new AssistantOrchestrator(modelScheduler.InteractiveModel, interactiveTools.DefinitionOnlyView, gateway, onToolCall: call =>
     WriteConsoleLine(consoleOutputLock, TaskNotificationFormatter.FormatToolCallLog(call.Name, call.Arguments.GetRawText())),
     modelReasoningEffort: modelReasoningEffort,
@@ -225,6 +240,8 @@ Console.WriteLine(searchEnabled
     : "Web search is disabled. Set AXIS_SEARCH_ENABLED=true to enable the configured local search provider.");
 if (budgetUnavailableReason is not null)
     Console.WriteLine($"[Notice] Budget tracking is unavailable (budget.db could not be opened): {budgetUnavailableReason}");
+if (pluginsUnavailableReason is not null)
+    Console.WriteLine($"[Notice] Plugins are unavailable (plugins.db could not be opened): {pluginsUnavailableReason}");
 if (recoveredTasks > 0)
 {
     var totalNote = pausedTasks > recoveredTasks ? $" ({pausedTasks} paused in total)" : string.Empty;
@@ -273,6 +290,11 @@ while (true)
     }
     if (text.Equals("/plugin", StringComparison.OrdinalIgnoreCase) || text.StartsWith("/plugin ", StringComparison.OrdinalIgnoreCase))
     {
+        if (pluginCommands is null)
+        {
+            WriteConsoleLine(consoleOutputLock, $"Plugins are unavailable: {pluginsUnavailableReason}");
+            continue;
+        }
         string pluginOutput;
         try { pluginOutput = await pluginCommands.HandleAsync(text); }
         catch (Exception exception) when (exception is ArgumentException or InvalidOperationException or IOException or UnauthorizedAccessException or System.Text.Json.JsonException or Microsoft.Data.Sqlite.SqliteException)

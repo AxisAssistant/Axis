@@ -23,6 +23,17 @@ AppContext.SetData("REGEX_DEFAULT_MATCH_TIMEOUT", TimeSpan.FromSeconds(1));
 
 if (args.Length == 1 && args[0] == "--mcp-fixture")
     return await RunMcpFixtureAsync();
+if (args.Length is 2 or 3 && args[0] == "--mcp-fixture-as-broker" && int.TryParse(args[1], out var fixtureBrokerExitCode))
+{
+    // Stands in for the broker in the cleanup tests: a real MCP server over real stdio that reports
+    // a server exit code the way the broker does, then exits with the given broker exit code.
+    // With a third argument it exits by itself after that many milliseconds, as a crashed broker would.
+    if (args.Length == 3 && int.TryParse(args[2], out var exitAfterMilliseconds))
+        _ = Task.Delay(exitAfterMilliseconds).ContinueWith(_ => Environment.Exit(fixtureBrokerExitCode));
+    _ = await RunMcpFixtureAsync();
+    Console.Error.WriteLine("Axis plugin child exit code: 7.");
+    return fixtureBrokerExitCode;
+}
 if (args.Length == 1 && args[0] == "--axis-plugin-broker")
 {
 #if WINDOWS
@@ -122,6 +133,10 @@ var tests = new (string Name, Func<Task> Run)[]
     ("mutable plugin tools remain behind the execution gateway", MutablePluginToolsUseGateway),
     ("plugin starts require gateway approval every time", PluginStartRequiresGatewayApproval),
     ("plugin host removes its lifecycle tools on shutdown", PluginHostRemovesLifecycleToolsOnShutdown),
+    ("plugin manifests reject a tool policy without a risk", PluginInstallRejectsToolPolicyWithoutRisk),
+    ("plugin manifests reject malformed and sandbox-owned environment names", PluginManifestRejectsUnusableEnvironmentNames),
+    ("plugin stop reports the server exit code and unconfirmed cleanup", PluginStopReportsServerExitCodeAndCleanup),
+    ("plugin host reports unconfirmed cleanup once when a session ends without a stop", PluginHostReportsUnconfirmedCleanupWithoutStop),
     ("Windows plugin host starts an official MCP SDK server over sandboxed stdio", PluginHostStartsRealMcpServer),
     ("official MCP SDK connects to the published npx server over real stdio", NpxMcpServerUsesRealStdio),
     ("permission gateway and policy are isolated in Axis.Security", PermissionSystemIsIsolatedInSecurityAssembly),
@@ -2716,6 +2731,143 @@ static async Task PluginHostRemovesLifecycleToolsOnShutdown()
     Equal(0, tools.Count);
 }
 
+static async Task PluginInstallRejectsToolPolicyWithoutRisk()
+{
+    var directory = Path.Combine(Path.GetTempPath(), $"axis-plugin-install-{Guid.NewGuid():N}");
+    Directory.CreateDirectory(directory);
+    try
+    {
+        var tools = new MutableToolSet();
+        var approval = new FakeApproval(approved: false);
+        var gateway = new ExecutionGateway(tools, new DefaultPermissionPolicy(), approval);
+        await using var host = new McpPluginHost(new NeverConnectMcpClientFactory(), tools, gateway);
+        var commands = new PluginCommandHandler(
+            new SqlitePluginRegistry(Path.Combine(directory, "plugins.db")), host, gateway, TestPlatform.FileSystem);
+        tools.RegisterRange([commands]);
+
+        static string Document(string policy) =>
+            """{"manifest":{"id":"axis.plugin.risk","name":"Risk","version":"1.0","description":"test","launch":{"command":"server","arguments":[]},"toolPolicies":{"get_data":""" +
+            policy + """}},"resourceGrants":[]}""";
+
+        // An entry that omits the risk must not become the enum's zero value (ReadOnly).
+        foreach (var policy in new[] { "{}", "{\"externalDataArguments\":[\"query\"]}", "{\"risk\":null}" })
+        {
+            var path = Path.Combine(directory, $"missing-{Guid.NewGuid():N}.json");
+            await File.WriteAllTextAsync(path, Document(policy));
+            var rejected = await commands.HandleAsync($"/plugin install \"{path}\"");
+            True(rejected.StartsWith("Plugin manifest was rejected:", StringComparison.Ordinal));
+        }
+        Equal(0, approval.RequestCount);
+
+        // The same entry with the risk written out is still accepted and reaches the confirmation.
+        var explicitPath = Path.Combine(directory, "explicit.json");
+        await File.WriteAllTextAsync(explicitPath, Document("{\"risk\":\"readOnly\"}"));
+        var declined = await commands.HandleAsync($"/plugin install \"{explicitPath}\"");
+        True(!declined.StartsWith("Plugin manifest was rejected:", StringComparison.Ordinal));
+        Equal(1, approval.RequestCount);
+        True(approval.LastArguments!.Value.GetProperty("tool_policies").GetProperty("get_data").GetProperty("Risk").GetString() == "readOnly");
+    }
+    finally { Directory.Delete(directory, recursive: true); }
+}
+
+static Task PluginManifestRejectsUnusableEnvironmentNames()
+{
+    static PluginManifest WithEnvironment(string name) => new(
+        "axis.plugin.environment", "Environment", "1.0", "test",
+        new PluginProcessLaunchSpec("server", [], EnvironmentVariables: new Dictionary<string, string> { [name] = "value" }),
+        new Dictionary<string, PluginToolPolicy>());
+
+    PluginManifestValidator.Validate(WithEnvironment("FOO"));
+    // "$" would accept a trailing newline, which the broker would pass on as part of the name.
+    Throws<ArgumentException>(() => PluginManifestValidator.Validate(WithEnvironment("FOO\n")));
+    Throws<ArgumentException>(() => PluginManifestValidator.Validate(WithEnvironment("FOO=BAR")));
+    // The sandbox replaces these, so the confirmation would show a value the plugin never receives.
+    foreach (var name in new[] { "TEMP", "TMP", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "temp", "Home" })
+        Throws<ArgumentException>(() => PluginManifestValidator.Validate(WithEnvironment(name)));
+    return Task.CompletedTask;
+}
+
+static PluginManifest CleanupTestManifest(string id) => new(
+    id, "Cleanup test", "1.0", "test",
+    new PluginProcessLaunchSpec("fixture", []),
+    new Dictionary<string, PluginToolPolicy>());
+
+static async Task PluginStopReportsServerExitCodeAndCleanup()
+{
+    var diagnostics = new System.Collections.Concurrent.ConcurrentQueue<string>();
+    var tools = new MutableToolSet();
+    var gateway = new ExecutionGateway(tools, new DefaultPermissionPolicy(), new FakeApproval(approved: true));
+
+    // Clean teardown with a nonzero server exit code: the stop succeeds and the code reaches the CLI text.
+    var directory = Path.Combine(Path.GetTempPath(), $"axis-plugin-stop-{Guid.NewGuid():N}");
+    Directory.CreateDirectory(directory);
+    try
+    {
+        await using var host = new McpPluginHost(new FixtureAsBrokerMcpClientFactory(brokerExitCode: 0), tools, gateway, diagnostics.Enqueue);
+        var registry = new SqlitePluginRegistry(Path.Combine(directory, "plugins.db"));
+        var manifest = CleanupTestManifest("axis.plugin.stop-clean");
+        registry.Register(manifest, []);
+        var commands = new PluginCommandHandler(registry, host, gateway, TestPlatform.FileSystem);
+        Equal("Started plugin 'axis.plugin.stop-clean'.", await commands.HandleAsync("/plugin start axis.plugin.stop-clean"));
+        var stopped = await commands.HandleAsync("/plugin stop axis.plugin.stop-clean");
+        True(stopped.Contains("stopped", StringComparison.Ordinal) && stopped.Contains("exited with code 7", StringComparison.Ordinal));
+        Equal(0, host.GetRunningSessions().Count);
+    }
+    finally { Directory.Delete(directory, recursive: true); }
+
+    // Unconfirmed cleanup on an explicit stop is reported by the stop itself, not a second time as a notice.
+    await using (var host = new McpPluginHost(new FixtureAsBrokerMcpClientFactory(brokerExitCode: 3), tools, gateway, diagnostics.Enqueue))
+    {
+        _ = await host.StartAsync(CleanupTestManifest("axis.plugin.stop-unclean"), [], CancellationToken.None);
+        try
+        {
+            _ = await host.StopAsync("axis.plugin.stop-unclean", CancellationToken.None);
+            throw new InvalidOperationException("Expected the stop to report incomplete sandbox cleanup.");
+        }
+        catch (InvalidOperationException exception) when (exception.Message.Contains("sandbox cleanup is incomplete (broker exit code 3)", StringComparison.Ordinal))
+        {
+        }
+    }
+    Equal(0, diagnostics.Count);
+}
+
+static async Task PluginHostReportsUnconfirmedCleanupWithoutStop()
+{
+    var tools = new MutableToolSet();
+    var gateway = new ExecutionGateway(tools, new DefaultPermissionPolicy(), new FakeApproval(approved: true));
+
+    // Host shutdown with a running session.
+    var shutdownDiagnostics = new System.Collections.Concurrent.ConcurrentQueue<string>();
+    var shutdownHost = new McpPluginHost(new FixtureAsBrokerMcpClientFactory(brokerExitCode: 3), tools, gateway, shutdownDiagnostics.Enqueue);
+    _ = await shutdownHost.StartAsync(CleanupTestManifest("axis.plugin.shutdown"), [], CancellationToken.None);
+    await shutdownHost.DisposeAsync();
+    Equal(1, shutdownDiagnostics.Count);
+    True(shutdownDiagnostics.TryPeek(out var shutdownNotice) &&
+         shutdownNotice.Contains("'axis.plugin.shutdown'", StringComparison.Ordinal) &&
+         shutdownNotice.Contains("incomplete (broker exit code 3)", StringComparison.Ordinal));
+
+    // The process goes away by itself (connection retirement), and the host is disposed only afterwards.
+    var retiredDiagnostics = new System.Collections.Concurrent.ConcurrentQueue<string>();
+    var retiredHost = new McpPluginHost(
+        new FixtureAsBrokerMcpClientFactory(brokerExitCode: 126, exitAfterMilliseconds: 1500), tools, gateway, retiredDiagnostics.Enqueue);
+    _ = await retiredHost.StartAsync(CleanupTestManifest("axis.plugin.retired"), [], CancellationToken.None);
+    for (var attempt = 0; attempt < 200 && retiredDiagnostics.IsEmpty; attempt++)
+        await Task.Delay(50);
+    Equal(0, retiredHost.GetRunningSessions().Count);
+    await retiredHost.DisposeAsync();
+    Equal(1, retiredDiagnostics.Count);
+    True(retiredDiagnostics.TryPeek(out var retiredNotice) &&
+         retiredNotice.Contains("'axis.plugin.retired'", StringComparison.Ordinal) &&
+         retiredNotice.Contains("sandbox cleanup is", StringComparison.Ordinal));
+
+    // A clean ending raises nothing.
+    var cleanDiagnostics = new System.Collections.Concurrent.ConcurrentQueue<string>();
+    var cleanHost = new McpPluginHost(new FixtureAsBrokerMcpClientFactory(brokerExitCode: 0), tools, gateway, cleanDiagnostics.Enqueue);
+    _ = await cleanHost.StartAsync(CleanupTestManifest("axis.plugin.clean"), [], CancellationToken.None);
+    await cleanHost.DisposeAsync();
+    Equal(0, cleanDiagnostics.Count);
+}
+
 static Task PluginRegistryPersistsEntries()
 {
     var directory = Path.Combine(Path.GetTempPath(), $"axis-plugin-registry-{Guid.NewGuid():N}");
@@ -2794,17 +2946,26 @@ static async Task PluginHostStartsRealMcpServer()
         }
         finally { Directory.Delete(scriptDirectory, recursive: true); }
 
+        // Only a complete Node installation can be staged: a PATH shim has npx.cmd without node.exe or npm beside it.
         var npx = (Environment.GetEnvironmentVariable("PATH") ?? string.Empty)
             .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
             .Select(directory => Path.Combine(directory.Trim('"'), "npx.cmd"))
-            .FirstOrDefault(File.Exists);
+            .FirstOrDefault(candidate => File.Exists(candidate) &&
+                File.Exists(Path.Combine(Path.GetDirectoryName(candidate)!, "node.exe")) &&
+                Directory.Exists(Path.Combine(Path.GetDirectoryName(candidate)!, "node_modules", "npm")));
         var npmCache = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "npm-cache");
         var serverPackageDirectory = Directory.Exists(Path.Combine(npmCache, "_npx"))
             ? Directory.EnumerateDirectories(Path.Combine(npmCache, "_npx"))
                 .Select(directory => Path.Combine(directory, "node_modules", "@modelcontextprotocol", "server-everything"))
                 .FirstOrDefault(Directory.Exists)
             : null;
-        if (npx is not null && serverPackageDirectory is not null)
+        if (npx is null || serverPackageDirectory is null)
+        {
+            Console.WriteLine(npx is null
+                ? "  [not run] brokered npx stage: no npx.cmd on PATH has node.exe and node_modules/npm beside it."
+                : "  [not run] brokered npx stage: the official MCP server package is not in the npm cache.");
+        }
+        else
         {
             var sourceNodeDirectory = Path.GetDirectoryName(npx)!;
             var npxTestRoot = Path.Combine(Environment.CurrentDirectory, ".tools", $"axis-npx-fixture-{Guid.NewGuid():N}");
@@ -2847,16 +3008,11 @@ static async Task PluginHostStartsRealMcpServer()
                             ["NPM_CONFIG_USERCONFIG"] = npmUserConfig,
                             ["NPM_CONFIG_GLOBALCONFIG"] = npmGlobalConfig,
                             ["NPM_CONFIG_PREFIX"] = npxRuntimeDirectory,
-                            ["USERPROFILE"] = npxTestRoot,
-                            ["HOME"] = npxTestRoot,
-                            ["APPDATA"] = npxTestRoot,
-                            ["LOCALAPPDATA"] = npxTestRoot,
+                            // The profile directories and TEMP/TMP are set by the broker; a manifest cannot supply them.
                             ["HOMEDRIVE"] = Path.GetPathRoot(npxTestRoot)!,
                             ["HOMEPATH"] = npxTestRoot[Path.GetPathRoot(npxTestRoot)!.Length..],
                             ["PATH"] = string.Join(Path.PathSeparator, npxRuntimeDirectory, systemDirectory),
-                            ["ComSpec"] = Path.Combine(systemDirectory, "cmd.exe"),
-                            ["TEMP"] = npxTempDirectory,
-                            ["TMP"] = npxTempDirectory
+                            ["ComSpec"] = Path.Combine(systemDirectory, "cmd.exe")
                         }),
                     [
                         new PluginResourceGrant(PluginResourceKind.DirectoryRead, npxRuntimeDirectory),
@@ -3220,6 +3376,33 @@ sealed class NeverConnectMcpClientFactory : IPluginMcpClientFactory
     {
         ConnectCount++;
         throw new InvalidOperationException("The rejected start must not connect to a process.");
+    }
+}
+
+/// <summary>
+/// Starts this test program as a real MCP stdio server in place of the broker (no sandbox). It exits
+/// with the chosen broker exit code, which lets the host's cleanup reporting run on every OS.
+/// </summary>
+sealed class FixtureAsBrokerMcpClientFactory(int brokerExitCode, int? exitAfterMilliseconds = null) : IPluginMcpClientFactory
+{
+    public async Task<McpClient> ConnectAsync(PluginBrokerRequest request, CancellationToken cancellationToken)
+    {
+        var executable = Environment.ProcessPath ?? throw new InvalidOperationException("The test process path is unknown.");
+        var arguments = new List<string>();
+        if (Path.GetFileNameWithoutExtension(executable).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+            arguments.Add(typeof(FixtureAsBrokerMcpClientFactory).Assembly.Location);
+        arguments.Add("--mcp-fixture-as-broker");
+        arguments.Add(brokerExitCode.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        if (exitAfterMilliseconds is { } delay)
+            arguments.Add(delay.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        var transport = new StdioClientTransport(new StdioClientTransportOptions
+        {
+            Name = $"Axis cleanup fixture {request.PluginId}",
+            Command = executable,
+            Arguments = arguments,
+            ShutdownTimeout = TimeSpan.FromSeconds(10)
+        });
+        return await McpClient.CreateAsync(transport, cancellationToken: cancellationToken);
     }
 }
 

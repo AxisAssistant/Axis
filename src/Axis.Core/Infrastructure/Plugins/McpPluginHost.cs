@@ -86,11 +86,22 @@ public sealed class McpPluginHost : IPluginHost, IAsyncDisposable
     private readonly HashSet<Task> _retiringCleanups = [];
     private readonly StartPluginTool _startPluginTool;
     private readonly StopPluginTool _stopPluginTool;
+    private readonly Action<string>? _onDiagnostic;
     private Task? _shutdownTask;
     private bool _disposing;
 
-    public McpPluginHost(IPluginMcpClientFactory clientFactory, MutableToolSet toolSet, IExecutionGateway gateway)
+    /// <param name="onDiagnostic">
+    /// Receives Axis-composed notices about sessions that ended without an explicit stop (host shutdown,
+    /// lost connection) and whose sandbox cleanup could not be confirmed. An explicit stop reports the
+    /// same condition through its own result instead.
+    /// </param>
+    public McpPluginHost(
+        IPluginMcpClientFactory clientFactory,
+        MutableToolSet toolSet,
+        IExecutionGateway gateway,
+        Action<string>? onDiagnostic = null)
     {
+        _onDiagnostic = onDiagnostic;
         _clientFactory = clientFactory ?? throw new ArgumentNullException(nameof(clientFactory));
         _toolSet = toolSet ?? throw new ArgumentNullException(nameof(toolSet));
         _gateway = gateway ?? throw new ArgumentNullException(nameof(gateway));
@@ -158,7 +169,7 @@ public sealed class McpPluginHost : IPluginHost, IAsyncDisposable
         }
     }
 
-    public async Task StopAsync(string pluginId, CancellationToken cancellationToken)
+    public async Task<string> StopAsync(string pluginId, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(pluginId);
         using var args = JsonDocument.Parse(JsonSerializer.Serialize(new { plugin_id = pluginId }));
@@ -166,6 +177,8 @@ public sealed class McpPluginHost : IPluginHost, IAsyncDisposable
             .ConfigureAwait(false);
         if (!result.Succeeded)
             throw new InvalidOperationException($"Plugin stop was not completed: {result.Content}");
+        // Composed by StopFromGatewayAsync; carries the server's exit code when it was not zero.
+        return result.Content;
     }
 
     public IReadOnlyList<IPluginSession> GetRunningSessions() => _sessions.Values.Cast<IPluginSession>().ToArray();
@@ -193,7 +206,7 @@ public sealed class McpPluginHost : IPluginHost, IAsyncDisposable
             {
                 _sessions.TryRemove(new KeyValuePair<string, PluginSession>(session.Manifest.Id, session));
                 _toolSet.RemoveRange(session.RegisteredTools);
-                TrackCleanupLocked(session);
+                TrackCleanupLocked(session, reportIncomplete: true);
             }
             _toolSet.RemoveRange([_startPluginTool, _stopPluginTool]);
             cleanups = _retiringCleanups.ToArray();
@@ -322,7 +335,8 @@ public sealed class McpPluginHost : IPluginHost, IAsyncDisposable
                 return ToolResult.Failure("plugin_not_running", "The requested plugin session is no longer running.");
             if (expectedSession is not null) _pendingSessionStops.TryRemove(token, out _);
             _toolSet.RemoveRange(session.RegisteredTools);
-            cleanupTask = TrackCleanupLocked(session);
+            // This result reports the cleanup state, so no separate diagnostic is raised for the session.
+            cleanupTask = TrackCleanupLocked(session, reportIncomplete: false);
         }
         var cleanup = await cleanupTask.ConfigureAwait(false);
         return cleanup.Clean
@@ -352,19 +366,50 @@ public sealed class McpPluginHost : IPluginHost, IAsyncDisposable
         {
             if (_sessions.TryRemove(new KeyValuePair<string, PluginSession>(session.Manifest.Id, session)))
                 _toolSet.RemoveRange(session.RegisteredTools);
-            return TrackCleanupLocked(session);
+            return TrackCleanupLocked(session, reportIncomplete: true);
         }
     }
 
-    private Task<CleanupResult> TrackCleanupLocked(PluginSession session)
+    private Task<CleanupResult> TrackCleanupLocked(PluginSession session, bool reportIncomplete)
     {
         var cleanup = session.DisposeFromHostAsync().AsTask();
-        if (_retiringCleanups.Add(cleanup))
-            _ = cleanup.ContinueWith(_ =>
+        // Whoever claims the session first owns reporting its cleanup result, so it is reported once.
+        // The report is part of the tracked task: shutdown waits for it, not only for the cleanup.
+        var claimed = session.TryClaimCleanupReport();
+        Task tracked = reportIncomplete && claimed ? ReportIncompleteCleanupAsync(session, cleanup) : cleanup;
+        if (_retiringCleanups.Add(tracked))
+            _ = tracked.ContinueWith(_ =>
             {
-                lock (_lifecycleLock) _retiringCleanups.Remove(cleanup);
+                lock (_lifecycleLock) _retiringCleanups.Remove(tracked);
             }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         return cleanup;
+    }
+
+    private async Task ReportIncompleteCleanupAsync(PluginSession session, Task<CleanupResult> cleanup)
+    {
+        // Always yield: the caller holds the lifecycle lock, and the callback must not run under it.
+        string state;
+        try
+        {
+            var result = await cleanup.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+            if (result.Clean) return;
+            state = result.Message;
+        }
+        catch (Exception exception)
+        {
+            state = $"unconfirmed ({exception.Message})";
+        }
+        try
+        {
+            // The state can quote broker or SDK error text, so it is flattened and bounded before display.
+            var detail = TaskNotificationFormatter.TruncateForDisplay(
+                TaskNotificationFormatter.SanitizeSingleLine(state, "unconfirmed"), 1024);
+            _onDiagnostic?.Invoke($"[Notice] Plugin '{session.Manifest.Id}' ended, but its sandbox cleanup is {detail}.");
+        }
+        catch (Exception)
+        {
+            // A failing notifier must not fault the cleanup that shutdown is waiting on.
+        }
     }
 
     private static void ValidateManifest(PluginManifest manifest)
@@ -589,6 +634,7 @@ public sealed class McpPluginHost : IPluginHost, IAsyncDisposable
         IReadOnlyList<ITool> registeredTools) : IPluginSession
     {
         private int _disposed;
+        private int _cleanupReportClaimed;
         private readonly CancellationTokenSource _monitorCancellation = new();
         private readonly CancellationTokenSource _invocationCancellation = new();
         private readonly object _invocationLock = new();
@@ -646,6 +692,8 @@ public sealed class McpPluginHost : IPluginHost, IAsyncDisposable
         }
 
         public ValueTask DisposeAsync() => host.DisposeSessionAsync(this);
+
+        public bool TryClaimCleanupReport() => Interlocked.Exchange(ref _cleanupReportClaimed, 1) == 0;
 
         public ValueTask<CleanupResult> DisposeFromHostAsync()
         {

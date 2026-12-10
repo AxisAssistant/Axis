@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace Axis.Core.Contracts.Plugins;
 
 public enum PluginTransportKind
@@ -14,8 +16,12 @@ public sealed record PluginProcessLaunchSpec(
     IReadOnlyDictionary<string, string>? EnvironmentVariables = null);
 
 /// <summary>Axis/user-selected handling for one tool discovered from the MCP server.</summary>
+/// <remarks>
+/// <c>risk</c> must be written out. Without the requirement, an entry that omits it would deserialize to
+/// the enum's zero value, <see cref="ToolRisk.ReadOnly"/>, and skip the confirmation for unclassified tools.
+/// </remarks>
 public sealed record PluginToolPolicy(
-    ToolRisk Risk,
+    [property: JsonRequired] ToolRisk Risk,
     IReadOnlySet<string>? ExternalDataArguments = null);
 
 /// <summary>Launch configuration and user-selected per-tool handling; tool names and schemas come from MCP.</summary>

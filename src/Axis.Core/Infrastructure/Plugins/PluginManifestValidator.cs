@@ -8,6 +8,16 @@ internal static partial class PluginManifestValidator
     [GeneratedRegex("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\\z", RegexOptions.CultureInvariant)]
     private static partial Regex IdPattern();
 
+    [GeneratedRegex("^[A-Za-z_][A-Za-z0-9_]{0,127}\\z", RegexOptions.CultureInvariant)]
+    private static partial Regex EnvironmentVariableNamePattern();
+
+    // The sandbox points these at the plugin's private profile directory, replacing any supplied value.
+    // They are rejected so that the launch confirmation never shows a value the plugin will not receive.
+    private static readonly HashSet<string> SandboxOwnedEnvironmentVariables = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "LOCALAPPDATA", "APPDATA", "USERPROFILE", "HOME", "TEMP", "TMP"
+    };
+
     public static void Validate(PluginManifest manifest)
     {
         ArgumentNullException.ThrowIfNull(manifest);
@@ -25,7 +35,7 @@ internal static partial class PluginManifestValidator
             ValidateText(directory, 4096, "Plugin working directory");
         if (manifest.Launch.EnvironmentVariables?.Count > 32 ||
             manifest.Launch.EnvironmentVariables?.Any(entry => string.IsNullOrWhiteSpace(entry.Key) ||
-                !Regex.IsMatch(entry.Key, "^[A-Za-z_][A-Za-z0-9_]{0,127}$", RegexOptions.CultureInvariant) ||
+                !EnvironmentVariableNamePattern().IsMatch(entry.Key) ||
                 entry.Value is null || entry.Value.Length > 8192 || entry.Value.Any(char.IsControl) ||
                 entry.Key.Contains("TOKEN", StringComparison.OrdinalIgnoreCase) ||
                 entry.Key.Contains("KEY", StringComparison.OrdinalIgnoreCase) ||
@@ -34,6 +44,9 @@ internal static partial class PluginManifestValidator
                 entry.Key.Contains("CREDENTIAL", StringComparison.OrdinalIgnoreCase) ||
                 entry.Key.Contains("AUTH", StringComparison.OrdinalIgnoreCase)) == true)
             throw new ArgumentException("Plugin environment variables are invalid or exceed the configured limits.", nameof(manifest));
+        if (manifest.Launch.EnvironmentVariables?.Keys.FirstOrDefault(SandboxOwnedEnvironmentVariables.Contains) is { } sandboxOwned)
+            throw new ArgumentException(
+                $"Plugin environment variable '{sandboxOwned}' is set by the sandbox and cannot be supplied by a manifest.", nameof(manifest));
         if (!Enum.IsDefined(manifest.Launch.Transport) || manifest.Launch.Transport != PluginTransportKind.Stdio)
             throw new NotSupportedException("Only MCP stdio plugin transport is supported.");
         ArgumentNullException.ThrowIfNull(manifest.ToolPolicies);

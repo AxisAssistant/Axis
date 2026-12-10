@@ -105,7 +105,7 @@ public sealed class PluginCommandHandler : ITool
             }
             if (action == "stop")
             {
-                try { await _host.StopAsync(pluginId, cancellationToken).ConfigureAwait(false); return $"Stopped plugin '{pluginId}'."; }
+                try { return await _host.StopAsync(pluginId, cancellationToken).ConfigureAwait(false); }
                 catch (InvalidOperationException exception) { return exception.Message; }
             }
             if (action is not "remove")

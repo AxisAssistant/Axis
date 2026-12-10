@@ -317,8 +317,9 @@ public static class AppContainerPluginProcessBroker
             var waitResult = await processWait.ConfigureAwait(false);
             if (waitResult != 0)
                 throw new InvalidOperationException($"Waiting for the sandboxed plugin failed (Windows error {Marshal.GetLastWin32Error()}).");
-            if (!GetExitCodeProcess(processInfo.Process, out var exitCode))
-                return 126;
+            // Read the error now, before other calls overwrite it, but drain the output first either way.
+            var exitCodeRead = GetExitCodeProcess(processInfo.Process, out var exitCode);
+            var exitCodeError = exitCodeRead ? 0 : Marshal.GetLastWin32Error();
             var outputDrain = Task.WhenAll(forwardOutput, forwardError!);
             if (await Task.WhenAny(outputDrain, Task.Delay(TimeSpan.FromSeconds(5))).ConfigureAwait(false) != outputDrain)
             {
@@ -329,6 +330,9 @@ public static class AppContainerPluginProcessBroker
                 throw new InvalidOperationException("The MCP output pipe did not close after the launcher exited; the sandbox job was terminated.");
             }
             await outputDrain.ConfigureAwait(false);
+            // A failed query is a broker error. Returning a number here would be logged as the child's exit code.
+            if (!exitCodeRead)
+                throw new InvalidOperationException($"Could not read the sandboxed plugin's exit code (Windows error {exitCodeError}).");
             return unchecked((int)exitCode);
         }
         finally
@@ -519,8 +523,10 @@ public static class AppContainerPluginProcessBroker
                 if (opened.Status == RegularFileOpenStatus.NotFound) continue;
                 if (opened.Status != RegularFileOpenStatus.Opened || opened.Stream is null)
                     throw new IOException($"A sandbox recovery journal could not be safely opened ({opened.Status}).");
-                using var journalStream = opened.Stream;
-                var journal = ReadRecoveryJournal(journalStream);
+                // Closed before the delete below: the handle is opened without FILE_SHARE_DELETE.
+                SandboxRecoveryJournal? journal;
+                using (var journalStream = opened.Stream)
+                    journal = ReadRecoveryJournal(journalStream);
                 if (journal is null || !System.Text.RegularExpressions.Regex.IsMatch(journal.ProfileName,
                         "^Axis\\.Plugin\\.[0-9a-f]{32}$", System.Text.RegularExpressions.RegexOptions.CultureInvariant) ||
                     !Path.GetFileName(path).Equals($"{journal.ProfileName}.json", StringComparison.Ordinal) ||

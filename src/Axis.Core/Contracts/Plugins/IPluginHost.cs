@@ -29,7 +29,8 @@ public interface IPluginHost
         IReadOnlyCollection<PluginResourceGrant> resourceGrants,
         CancellationToken cancellationToken);
 
-    Task StopAsync(string pluginId, CancellationToken cancellationToken);
+    /// <summary>Stops the plugin and returns the host's own status line (for example, the server's exit code).</summary>
+    Task<string> StopAsync(string pluginId, CancellationToken cancellationToken);
     IReadOnlyList<IPluginSession> GetRunningSessions();
 }
 
