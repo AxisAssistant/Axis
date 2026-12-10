@@ -13,7 +13,7 @@ public sealed class BackgroundTaskManager : IAsyncDisposable
     private static readonly TimeSpan CompletionSummaryTimeout = TimeSpan.FromSeconds(15);
     private readonly ITaskStore _store;
     private readonly IToolRegistry _toolRegistry;
-    private readonly Func<BackgroundTaskRecord, IReadOnlyList<ITool>>? _taskToolFactory;
+    private readonly Func<BackgroundTaskToolContext, IReadOnlyList<ITool>>? _taskToolFactory;
     private readonly IPermissionPolicy _permissionPolicy;
     private readonly IBackgroundTaskRunner _runner;
     private readonly ITaskNotifier _notifier;
@@ -34,7 +34,7 @@ public sealed class BackgroundTaskManager : IAsyncDisposable
         ILocalModel? completionSummaryModel = null,
         string? summaryReasoningEffort = null,
         TimeProvider? timeProvider = null,
-        Func<BackgroundTaskRecord, IReadOnlyList<ITool>>? taskToolFactory = null)
+        Func<BackgroundTaskToolContext, IReadOnlyList<ITool>>? taskToolFactory = null)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _toolRegistry = toolRegistry ?? throw new ArgumentNullException(nameof(toolRegistry));
@@ -367,7 +367,9 @@ public sealed class BackgroundTaskManager : IAsyncDisposable
             var activeRegistry = _toolRegistry;
             if (_taskToolFactory is not null)
             {
-                scopedTools = _taskToolFactory(currentRecord);
+                // Budget confirmations from this task's tools go through the same approval as its tool confirmations,
+                // so they stop the task in WaitingApproval too.
+                scopedTools = _taskToolFactory(new BackgroundTaskToolContext(currentRecord, new BudgetApprovalPrompt(approval)));
                 activeRegistry = new Infrastructure.ToolRegistry(scopedTools);
             }
             var gateway = new ExecutionGateway(activeRegistry, _permissionPolicy, approval);

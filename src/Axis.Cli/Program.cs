@@ -8,6 +8,7 @@ using Axis.Core.Infrastructure;
 using Axis.Core.Infrastructure.Models;
 using Axis.Core.Infrastructure.Memory;
 using Axis.Core.Infrastructure.Tasks;
+using Axis.Core.Infrastructure.Budget;
 using Axis.Core.Infrastructure.Files;
 using Axis.Core.Infrastructure.Web;
 using Axis.Core.Infrastructure.Weather;
@@ -77,6 +78,11 @@ catch (Exception exception) when (exception is IOException or UnauthorizedAccess
 using var _ = instanceLock;
 var memory = new SqliteMemoryStore(Path.Combine(dataDirectory, "memory.db"));
 var taskStore = new SqliteTaskStore(Path.Combine(dataDirectory, "tasks.db"));
+// External AI adapters (Issue #3) will be given budgetGate as IBudgetGate, which cannot change limits.
+// Limits change only through the /budget commands the user types below.
+var budgetStore = new SqliteBudgetStore(Path.Combine(dataDirectory, "budget.db"));
+var budgetGate = new BudgetGate(budgetStore);
+var budgetCommandHandler = new BudgetCommandHandler(budgetStore, budgetGate);
 var searchEnabled = SearchToolRegistration.IsEnabled(
     Environment.GetEnvironmentVariable("AXIS_SEARCH_ENABLED"),
     Environment.GetEnvironmentVariable("AXIS_SEARXNG_ENDPOINT"));
@@ -140,10 +146,10 @@ await using var taskManager = new BackgroundTaskManager(
     notifier: taskNotifier,
     completionSummaryModel: modelScheduler.BackgroundModel,
     summaryReasoningEffort: modelReasoningEffort,
-    taskToolFactory: record =>
+    taskToolFactory: toolContext =>
     {
         var taskAllowlist = new NewsArticleUrlAllowlist();
-        OrchestratorBackgroundTaskRunner.HydrateNewsAllowlistFromCheckpoint(record.CheckpointJson, taskAllowlist);
+        OrchestratorBackgroundTaskRunner.HydrateNewsAllowlistFromCheckpoint(toolContext.Task.CheckpointJson, taskAllowlist);
         return BuildBaseTools(taskAllowlist);
     });
 await using var recurringScheduler = new RecurringTaskScheduler(
@@ -177,7 +183,7 @@ Console.CancelKeyPress += (_, eventArgs) =>
     activeTurn.Cancel();
 };
 
-Console.WriteLine($"Axis text session — local model '{modelName}', platform '{platform.PlatformName}'. Commands: /remember, /memories, /edit, /forget, /tasks, /task, /bg, /clear, /exit.");
+Console.WriteLine($"Axis text session — local model '{modelName}', platform '{platform.PlatformName}'. Commands: /remember, /memories, /edit, /forget, /tasks, /task, /bg, /budget, /clear, /exit.");
 Console.WriteLine(searchEnabled
     ? "Local SearXNG search is enabled. Queries may be forwarded to its configured upstream search engines."
     : "Web search is disabled. Set AXIS_SEARCH_ENABLED=true to enable the configured local search provider.");
@@ -225,6 +231,11 @@ while (true)
     {
         var commandOutput = await taskCommandHandler.HandleAsync(text);
         WriteConsoleLine(consoleOutputLock, commandOutput);
+        continue;
+    }
+    if (BudgetCommandHandler.CanHandle(text))
+    {
+        WriteConsoleLine(consoleOutputLock, budgetCommandHandler.Handle(text));
         continue;
     }
     if (text.Equals("/clear", StringComparison.OrdinalIgnoreCase))
