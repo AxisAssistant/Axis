@@ -1,5 +1,7 @@
 # Axis — Local-first Personal AI Assistant
 
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
 This repository is starting from the requirements in [AI_ASSISTANT_SPEC.md](AI_ASSISTANT_SPEC.md). The specification remains authoritative. Requirements marked **Required** and the approved autonomy policy are binding; items marked **Desired** describe goals; **Proposed** items and all stack decisions below remain recommendations until accepted.
 
 ## Current status
@@ -53,3 +55,15 @@ $env:AXIS_MODEL_ENDPOINT = 'http://127.0.0.1:11434/v1/chat/completions'
 $env:AXIS_MODEL_NAME = '<installed-model-name>'
 .\.tools\dotnet\dotnet.exe run --project src/Axis.Cli
 ```
+
+## License
+
+Axis is licensed under the Apache License, Version 2.0.
+
+See [LICENSE](LICENSE) for the full license text and [NOTICE](NOTICE) for copyright and attribution information.
+
+## Contributing
+
+Contributions are welcome!
+
+Please read [CONTRIBUTING.md](CONTRIBUTING.md) before submitting a contribution.
