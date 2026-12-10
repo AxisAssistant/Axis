@@ -17,6 +17,9 @@ public sealed class UnixFileSystem : IPlatformFileSystem
     private const int EACCES = 13;
     private const int ENOTDIR = 20;
     private const int EISDIR = 21;
+    private const ushort FileTypeMask = 0xF000;
+    private const ushort RegularFileType = 0x8000;
+    private const ushort SymbolicLinkType = 0xA000;
 
     public StringComparison PathComparison => StringComparison.Ordinal;
 
@@ -38,9 +41,15 @@ public sealed class UnixFileSystem : IPlatformFileSystem
     /// Opens the root with O_DIRECTORY | O_NOFOLLOW, then each directory beneath it with openat(2) relative to the
     /// previous directory descriptor and O_NOFOLLOW, so a component that is (or is swapped for) a symbolic link fails
     /// instead of being followed. Directories are opened search-only (O_SEARCH on macOS, O_PATH on Linux), so, as
-    /// with an absolute-path open, they need search permission but not read permission. The file is opened the same
-    /// way with O_NONBLOCK (a named pipe does not block) and checked with fstat on the opened descriptor. Links in
-    /// the root's own ancestors are followed: the root is the configured trust boundary.
+    /// with an absolute-path open, they need search permission but not read permission. Before opening the final
+    /// entry, fstatat(AT_SYMLINK_NOFOLLOW) rejects symbolic links and anything that is not a regular file (devices,
+    /// named pipes, sockets, directories), so open(2) is not called on an entry that is already one of those and
+    /// may have open side effects. The check and the open are two lookups of the same name, so this is best effort:
+    /// an entry swapped in between the two is still opened. For that case the open uses O_NONBLOCK | O_NOFOLLOW |
+    /// O_NOCTTY | O_CLOEXEC (a named pipe does not block, a link is not followed, a terminal does not become the
+    /// controlling terminal) and fstat on the opened descriptor rejects anything that is not a regular file, so its
+    /// content is never returned; only the side effect of the open itself cannot be prevented. Links in the root's
+    /// own ancestors are followed: the root is the configured trust boundary.
     /// </summary>
     public RegularFileOpenResult OpenRegularFileForRead(string root, string relativePath)
     {
@@ -75,7 +84,14 @@ public sealed class UnixFileSystem : IPlatformFileSystem
                 directory = new SafeFileHandle(childFd, ownsHandle: true);
             }
 
-            var fileFd = OpenAt(directory, components[^1], flags.NonBlock | flags.NoFollow | flags.CloseOnExec);
+            var fileName = components[^1];
+            if (CheckRegularFileAt(directory, fileName, flags) is { } rejection)
+                return RegularFileOpenResult.Rejected(rejection);
+
+            var fileFd = OpenAt(
+                directory,
+                fileName,
+                flags.NonBlock | flags.NoFollow | flags.NoCtty | flags.CloseOnExec);
             if (fileFd < 0)
                 return RegularFileOpenResult.Rejected(MapErrno(Marshal.GetLastPInvokeError(), flags, static () => false));
             file = new SafeFileHandle(fileFd, ownsHandle: true);
@@ -94,11 +110,20 @@ public sealed class UnixFileSystem : IPlatformFileSystem
     }
 
     /// <summary>
-    /// open(2) flag values, ELOOP and the byte offset of st_mode in struct stat for one OS and architecture.
-    /// <paramref name="SearchOnly"/> opens a directory for lookups only, without needing read permission on it.
+    /// open(2)/fstatat(2) flag values, ELOOP and the byte offset of st_mode in struct stat for one OS and
+    /// architecture. <paramref name="SearchOnly"/> opens a directory for lookups only, without needing read
+    /// permission on it.
     /// </summary>
     internal sealed record OpenFlags(
-        int NonBlock, int NoFollow, int Directory, int SearchOnly, int CloseOnExec, int Eloop, int StatModeOffset);
+        int NonBlock,
+        int NoFollow,
+        int NoCtty,
+        int Directory,
+        int SearchOnly,
+        int CloseOnExec,
+        int AtSymlinkNoFollow,
+        int Eloop,
+        int StatModeOffset);
 
     private static OpenFlags? CurrentOpenFlags()
     {
@@ -109,22 +134,50 @@ public sealed class UnixFileSystem : IPlatformFileSystem
         return null;
     }
 
-    // macOS (Darwin, sys/fcntl.h): O_NONBLOCK=0x4, O_NOFOLLOW=0x100, O_DIRECTORY=0x100000, O_EXEC=0x40000000
-    // (O_SEARCH is O_EXEC | O_DIRECTORY), O_CLOEXEC=0x1000000; ELOOP=62. st_mode is at byte offset 4 of the
-    // 144-byte struct stat on both Arm64 and x64.
-    internal static readonly OpenFlags MacOsOpenFlags = new(0x0004, 0x0100, 0x100000, 0x40000000, 0x1000000, 62, 4);
+    // macOS (Darwin, sys/fcntl.h): O_NONBLOCK=0x4, O_NOFOLLOW=0x100, O_NOCTTY=0x20000, O_DIRECTORY=0x100000,
+    // O_EXEC=0x40000000 (O_SEARCH is O_EXEC | O_DIRECTORY), O_CLOEXEC=0x1000000, AT_SYMLINK_NOFOLLOW=0x20; ELOOP=62.
+    // st_mode is at byte offset 4 of the 144-byte struct stat on both Arm64 and x64.
+    internal static readonly OpenFlags MacOsOpenFlags = new(
+        NonBlock: 0x0004,
+        NoFollow: 0x0100,
+        NoCtty: 0x20000,
+        Directory: 0x100000,
+        SearchOnly: 0x40000000,
+        CloseOnExec: 0x1000000,
+        AtSymlinkNoFollow: 0x0020,
+        Eloop: 62,
+        StatModeOffset: 4);
 
     /// <summary>
-    /// Linux flag values. O_NONBLOCK (0x800), O_PATH (0x200000) and O_CLOEXEC (0x80000) are shared, but O_NOFOLLOW
-    /// and O_DIRECTORY are 0x20000 and 0x10000 on x64 (include/uapi/asm-generic/fcntl.h) and 0x8000 and 0x4000 on
-    /// Arm64 (arch/arm64/include/uapi/asm/fcntl.h), where 0x10000 is O_DIRECT and 0x20000 is O_LARGEFILE. ELOOP is
-    /// 40. st_mode is at byte offset 24 of struct stat on x64 and 16 on Arm64. Other architectures return null and
-    /// are refused.
+    /// Linux flag values. O_NONBLOCK (0x800), O_NOCTTY (0x100), O_PATH (0x200000), O_CLOEXEC (0x80000) and
+    /// AT_SYMLINK_NOFOLLOW (0x100, include/uapi/linux/fcntl.h) are shared, but O_NOFOLLOW and O_DIRECTORY are
+    /// 0x20000 and 0x10000 on x64 (include/uapi/asm-generic/fcntl.h) and 0x8000 and 0x4000 on Arm64
+    /// (arch/arm64/include/uapi/asm/fcntl.h), where 0x10000 is O_DIRECT and 0x20000 is O_LARGEFILE. ELOOP is 40.
+    /// st_mode is at byte offset 24 of struct stat on x64 and 16 on Arm64. Other architectures return null and are
+    /// refused.
     /// </summary>
     internal static OpenFlags? LinuxOpenFlags(Architecture architecture) => architecture switch
     {
-        Architecture.X64 => new(0x0800, 0x20000, 0x10000, 0x200000, 0x80000, 40, 24),
-        Architecture.Arm64 => new(0x0800, 0x8000, 0x4000, 0x200000, 0x80000, 40, 16),
+        Architecture.X64 => new(
+            NonBlock: 0x0800,
+            NoFollow: 0x20000,
+            NoCtty: 0x0100,
+            Directory: 0x10000,
+            SearchOnly: 0x200000,
+            CloseOnExec: 0x80000,
+            AtSymlinkNoFollow: 0x0100,
+            Eloop: 40,
+            StatModeOffset: 24),
+        Architecture.Arm64 => new(
+            NonBlock: 0x0800,
+            NoFollow: 0x8000,
+            NoCtty: 0x0100,
+            Directory: 0x4000,
+            SearchOnly: 0x200000,
+            CloseOnExec: 0x80000,
+            AtSymlinkNoFollow: 0x0100,
+            Eloop: 40,
+            StatModeOffset: 16),
         _ => null
     };
 
@@ -171,6 +224,36 @@ public sealed class UnixFileSystem : IPlatformFileSystem
         return isLink;
     }
 
+    /// <summary>
+    /// Inspects the final entry with fstatat(AT_SYMLINK_NOFOLLOW) before openat(2) so devices, named pipes, sockets,
+    /// directories and symbolic links are rejected without calling open(2) on them. Returns null for a regular file.
+    /// The entry can still change before the open, so the caller checks the opened descriptor again.
+    /// </summary>
+    private static RegularFileOpenStatus? CheckRegularFileAt(SafeFileHandle directory, string name, OpenFlags flags)
+    {
+        Span<byte> statBuffer = stackalloc byte[256];
+        var dirfd = (int)directory.DangerousGetHandle();
+        var status = OperatingSystem.IsMacOS() && RuntimeInformation.ProcessArchitecture == Architecture.X64
+            ? MacOsFstatAtInode64(dirfd, name, ref MemoryMarshal.GetReference(statBuffer), flags.AtSymlinkNoFollow)
+            : UnixFstatAt(dirfd, name, ref MemoryMarshal.GetReference(statBuffer), flags.AtSymlinkNoFollow);
+        var errno = status == 0 ? 0 : Marshal.GetLastPInvokeError();
+        GC.KeepAlive(directory);
+        if (status != 0)
+            return MapErrno(errno, flags, static () => false);
+
+        return ClassifyFileMode(ReadStatMode(statBuffer, flags));
+    }
+
+    internal static RegularFileOpenStatus? ClassifyFileMode(ushort mode) => (mode & FileTypeMask) switch
+    {
+        RegularFileType => null,
+        SymbolicLinkType => RegularFileOpenStatus.LinkDenied,
+        _ => RegularFileOpenStatus.NotRegularFile
+    };
+
+    private static ushort ReadStatMode(ReadOnlySpan<byte> statBuffer, OpenFlags flags) =>
+        MemoryMarshal.Read<ushort>(statBuffer[flags.StatModeOffset..]);
+
     private static bool IsRegularFileDescriptor(int fd, OpenFlags flags)
     {
         // Large enough for struct stat on every supported OS and architecture (144 bytes on macOS and Linux x64,
@@ -182,8 +265,7 @@ public sealed class UnixFileSystem : IPlatformFileSystem
             : UnixFstat(fd, ref MemoryMarshal.GetReference(statBuffer));
         if (status != 0)
             return false;
-        var mode = MemoryMarshal.Read<ushort>(statBuffer[flags.StatModeOffset..]);
-        return (mode & 0xF000) == 0x8000;
+        return (ReadStatMode(statBuffer, flags) & FileTypeMask) == RegularFileType;
     }
 
     [DllImport("libc", EntryPoint = "open", SetLastError = true)]
@@ -203,4 +285,12 @@ public sealed class UnixFileSystem : IPlatformFileSystem
 
     [DllImport("libc", EntryPoint = "fstat$INODE64", SetLastError = true)]
     private static extern int MacOsFstatInode64(int fd, ref byte statBuffer);
+
+    [DllImport("libc", EntryPoint = "fstatat", SetLastError = true)]
+    private static extern int UnixFstatAt(
+        int dirfd, [MarshalAs(UnmanagedType.LPUTF8Str)] string pathname, ref byte statBuffer, int flags);
+
+    [DllImport("libc", EntryPoint = "fstatat$INODE64", SetLastError = true)]
+    private static extern int MacOsFstatAtInode64(
+        int dirfd, [MarshalAs(UnmanagedType.LPUTF8Str)] string pathname, ref byte statBuffer, int flags);
 }
