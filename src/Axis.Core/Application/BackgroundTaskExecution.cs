@@ -24,6 +24,12 @@ public sealed class BackgroundTaskExecutionContext(
         reportProgress(progressMessage, checkpointJson);
 }
 
+/// <summary>
+/// What a task's tools are built from. <see cref="BudgetApproval"/> asks the user through the task's own approval,
+/// so a tool that calls an external AI over the budget puts the task into WaitingApproval instead of going ahead.
+/// </summary>
+public sealed record BackgroundTaskToolContext(BackgroundTaskRecord Task, IBudgetApproval BudgetApproval);
+
 public sealed class BackgroundTaskToolFailureException(string toolName, string? errorCode, string detail)
     : Exception($"{toolName} failed: {detail}")
 {

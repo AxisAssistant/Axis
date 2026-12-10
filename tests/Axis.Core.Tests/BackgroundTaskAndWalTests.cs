@@ -1287,7 +1287,7 @@ internal static class BackgroundTaskAndWalTests
                 new ToolRegistry(Array.Empty<ITool>()),
                 new DefaultPermissionPolicy(),
                 runner1,
-                taskToolFactory: BuildTaskTools))
+                taskToolFactory: context => BuildTaskTools(context.Task)))
             {
                 var task = manager1.StartTask("Search news then read article");
                 taskId = task.Id;
@@ -1319,7 +1319,7 @@ internal static class BackgroundTaskAndWalTests
                 new ToolRegistry(Array.Empty<ITool>()),
                 new DefaultPermissionPolicy(),
                 runner2,
-                taskToolFactory: BuildTaskTools))
+                taskToolFactory: context => BuildTaskTools(context.Task)))
             {
                 var resumed = manager2.ResumeTask(taskId);
                 Assert(resumed.Succeeded, resumed.Message);

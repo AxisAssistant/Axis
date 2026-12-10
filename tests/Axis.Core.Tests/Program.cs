@@ -89,7 +89,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("plugin permission evaluator rejects invalid arguments", PluginPermissionEvaluatorRejectsInvalidArguments),
     ("permission gateway and policy are isolated in Axis.Security", PermissionSystemIsIsolatedInSecurityAssembly),
     ("null platform adapter reports capabilities as not implemented", NullPlatformAdapterReportsNotImplemented)
-}.Concat(BackgroundTaskAndWalTests.All).ToArray();
+}.Concat(BackgroundTaskAndWalTests.All).Concat(BudgetTests.All).ToArray();
 
 var failures = 0;
 foreach (var (name, run) in tests)
