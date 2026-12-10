@@ -107,6 +107,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("plugin resource grants accept only explicit supported scopes", PluginResourceGrantsValidateClosedSet),
     ("plugin registry persists manifests and explicit resource grants", PluginRegistryPersistsEntries),
     ("execution gateway validates full JSON Schema arguments", GatewayValidatesFullJsonSchema),
+    ("execution gateway resolves local JSON Schema anchors and boolean pointers", GatewayResolvesLocalSchemaReferences),
     ("execution gateway rejects external JSON Schema references", GatewayRejectsExternalJsonSchemaReferences),
     ("execution gateway rejects malformed JSON Schemas", GatewayRejectsMalformedJsonSchema),
     ("execution gateway treats dollar-ref property names as data", GatewayAllowsDollarRefPropertyName),
@@ -2462,6 +2463,23 @@ static async Task GatewayRejectsExternalJsonSchemaReferences()
     Equal("invalid_arguments", nestedResult.ErrorCode);
 }
 
+static async Task GatewayResolvesLocalSchemaReferences()
+{
+    using var arguments = JsonDocument.Parse("{}");
+    using var anchorSchema = JsonDocument.Parse("""{"type":"object","$ref":"#input","$defs":{"schema":{"$anchor":"input","type":"object"}}}""");
+    var anchorTool = new FakeTool(new ToolDefinition("anchor_schema", "Anchor reference",
+        new ToolInputSchema(new Dictionary<string, ToolValueType>(), new HashSet<string>(), JsonSchema: anchorSchema.RootElement.Clone()), ToolRisk.ReadOnly));
+    True((await Gateway(anchorTool, new FakeApproval(approved: true)).ExecuteAsync(
+        new ToolCall(anchorTool.Definition.Name, arguments.RootElement), CancellationToken.None)).Succeeded);
+
+    using var booleanSchema = JsonDocument.Parse("""{"type":"object","properties":{"value":{"$ref":"#/$defs/accept"}},"$defs":{"accept":true}}""");
+    var booleanTool = new FakeTool(new ToolDefinition("boolean_pointer_schema", "Boolean pointer reference",
+        new ToolInputSchema(new Dictionary<string, ToolValueType>(), new HashSet<string>(), JsonSchema: booleanSchema.RootElement.Clone()), ToolRisk.ReadOnly));
+    using var booleanArguments = JsonDocument.Parse("""{"value":"accepted"}""");
+    True((await Gateway(booleanTool, new FakeApproval(approved: true)).ExecuteAsync(
+        new ToolCall(booleanTool.Definition.Name, booleanArguments.RootElement), CancellationToken.None)).Succeeded);
+}
+
 static async Task GatewayRejectsMalformedJsonSchema()
 {
     var schema = JsonDocument.Parse("""{"type":"object","minimum":"not-a-number"}""").RootElement.Clone();
@@ -2538,6 +2556,16 @@ static async Task GatewayBoundsSchemaRegex()
         new ToolInputSchema(new Dictionary<string, ToolValueType>(), new HashSet<string>(), JsonSchema: amplifiedSchema.RootElement.Clone()), ToolRisk.ReadOnly));
     Equal("invalid_arguments", (await Gateway(amplifiedTool, new FakeApproval(approved: true)).ExecuteAsync(
         new ToolCall(amplifiedTool.Definition.Name, Arguments("{}")), CancellationToken.None)).ErrorCode);
+
+    using var patternPropertySchema = JsonDocument.Parse("""{"type":"object","patternProperties":{"(?=a)a":{"type":"string"}}}""");
+    var patternPropertyTool = new FakeTool(new ToolDefinition("pattern_property_regex_guard", "Pattern property regex guard",
+        new ToolInputSchema(new Dictionary<string, ToolValueType>(), new HashSet<string>(), JsonSchema: patternPropertySchema.RootElement.Clone()), ToolRisk.ReadOnly));
+    Equal("invalid_arguments", (await Gateway(patternPropertyTool, new FakeApproval(approved: true)).ExecuteAsync(
+        new ToolCall(patternPropertyTool.Definition.Name, Arguments("{}")), CancellationToken.None)).ErrorCode);
+
+    var largeArguments = Arguments("{\"value\":\"" + new string('x', 1024 * 1024) + "\"}");
+    Equal("invalid_arguments", (await Gateway(tool, new FakeApproval(approved: true)).ExecuteAsync(
+        new ToolCall(tool.Definition.Name, largeArguments), CancellationToken.None)).ErrorCode);
 }
 
 static async Task MutablePluginToolsUseGateway()
@@ -2555,6 +2583,11 @@ static async Task MutablePluginToolsUseGateway()
     tools.RegisterRange([pluginTool]);
     using var pluginArguments = JsonDocument.Parse("{}");
     True((await gateway.ExecuteAsync(new ToolCall("remote_mcp_tool", pluginArguments.RootElement), CancellationToken.None)).Succeeded);
+    Equal(1, pluginTool.InvocationCount);
+    var exposed = tools.DefinitionOnlyView.Single(tool => tool.Definition.Name == "remote_mcp_tool");
+    var direct = await exposed.InvokeAsync(pluginArguments.RootElement, CancellationToken.None);
+    True(!direct.Succeeded);
+    Equal("gateway_required", direct.ErrorCode);
     Equal(1, pluginTool.InvocationCount);
     Equal(2, tools.Count);
     Equal(1, tools.RemoveRange(["remote_mcp_tool"]));

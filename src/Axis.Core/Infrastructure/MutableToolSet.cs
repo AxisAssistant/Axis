@@ -8,6 +8,10 @@ public sealed class MutableToolSet : IToolRegistry, IReadOnlyList<ITool>
     private readonly object _gate = new();
     private readonly Dictionary<string, ITool> _tools = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<ITool> _ordered = [];
+    private readonly IReadOnlyList<ITool> _definitionOnlyView;
+
+    public MutableToolSet() => _definitionOnlyView = new DefinitionOnlyCatalog(this);
+    public IReadOnlyList<ITool> DefinitionOnlyView => _definitionOnlyView;
 
     public int Count
     {
@@ -93,4 +97,19 @@ public sealed class MutableToolSet : IToolRegistry, IReadOnlyList<ITool>
     }
 
     System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+
+    private sealed class DefinitionOnlyCatalog(MutableToolSet source) : IReadOnlyList<ITool>
+    {
+        public int Count => source.Count;
+        public ITool this[int index] => new DefinitionOnlyTool(source[index].Definition);
+        public IEnumerator<ITool> GetEnumerator() => source.Select(tool => (ITool)new DefinitionOnlyTool(tool.Definition)).GetEnumerator();
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+
+    private sealed class DefinitionOnlyTool(ToolDefinition definition) : ITool
+    {
+        public ToolDefinition Definition { get; } = definition;
+        public Task<ToolResult> InvokeAsync(System.Text.Json.JsonElement arguments, CancellationToken cancellationToken) =>
+            Task.FromResult(ToolResult.Failure("gateway_required", "Tools can only be invoked through Axis's execution gateway."));
+    }
 }

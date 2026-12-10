@@ -181,7 +181,7 @@ var brokerArguments = Path.GetFileNameWithoutExtension(brokerExecutable).Equals(
 await using var pluginHost = new McpPluginHost(new BrokeredMcpClientFactory(brokerExecutable, brokerArguments), interactiveTools, gateway);
 var pluginCommands = new PluginCommandHandler(pluginRegistry, pluginHost, gateway, fileSystem);
 interactiveTools.RegisterRange([pluginCommands]);
-var orchestrator = new AssistantOrchestrator(modelScheduler.InteractiveModel, interactiveTools, gateway, onToolCall: call =>
+var orchestrator = new AssistantOrchestrator(modelScheduler.InteractiveModel, interactiveTools.DefinitionOnlyView, gateway, onToolCall: call =>
     WriteConsoleLine(consoleOutputLock, TaskNotificationFormatter.FormatToolCallLog(call.Name, call.Arguments.GetRawText())),
     modelReasoningEffort: modelReasoningEffort,
     maxModelOutputTokens: maxModelOutputTokens);

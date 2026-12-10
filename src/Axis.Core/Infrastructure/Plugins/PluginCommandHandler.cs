@@ -143,6 +143,8 @@ public sealed class PluginCommandHandler : ITool
         {
             if (!_pending.TryGetValue(requestId, out var document) || document.Manifest.Id != pluginId)
                 return ToolResult.Failure("plugin_install_not_authorized", "No matching user-requested installation is pending.");
+            if (_host.GetRunningSessions().Any(session => session.Manifest.Id.Equals(pluginId, StringComparison.OrdinalIgnoreCase)))
+                return ToolResult.Failure("plugin_running", "Stop the plugin before installing a new version of it.");
             try
             {
                 await ((IPluginRegistry)_registry).RegisterAsync(document.Manifest, document.ResourceGrants, cancellationToken).ConfigureAwait(false);

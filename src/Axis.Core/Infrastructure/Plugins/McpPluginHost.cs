@@ -77,6 +77,9 @@ public sealed class McpPluginHost : IPluginHost, IAsyncDisposable
     private readonly ConcurrentDictionary<string, PendingStart> _pendingStarts = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, PluginSession> _pendingSessionStops = new(StringComparer.Ordinal);
     private readonly object _lifecycleLock = new();
+    private readonly Dictionary<string, StartLifecycle> _startLifecycles = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _startingPluginIds = new(StringComparer.OrdinalIgnoreCase);
+    private Task? _shutdownTask;
     private bool _disposing;
 
     public McpPluginHost(IPluginMcpClientFactory clientFactory, MutableToolSet toolSet, IExecutionGateway gateway)
@@ -94,15 +97,23 @@ public sealed class McpPluginHost : IPluginHost, IAsyncDisposable
     {
         ValidateManifest(manifest);
         PluginResourceGrantEvaluator.Validate(resourceGrants);
-        lock (_lifecycleLock)
-            ObjectDisposedException.ThrowIf(_disposing, this);
-        if (_sessions.ContainsKey(manifest.Id))
-            throw new InvalidOperationException($"Plugin '{manifest.Id}' is already running.");
-
         var requestId = Guid.NewGuid().ToString("N");
         var pending = new PendingStart(manifest, resourceGrants.ToArray());
-        if (!_pendingStarts.TryAdd(requestId, pending))
-            throw new InvalidOperationException("Could not register the plugin start request.");
+        var lifecycle = new StartLifecycle(cancellationToken);
+        lock (_lifecycleLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposing, this);
+            if (_sessions.ContainsKey(manifest.Id) || !_startingPluginIds.Add(manifest.Id))
+                throw new InvalidOperationException($"Plugin '{manifest.Id}' is already running or starting.");
+            _startLifecycles.Add(requestId, lifecycle);
+            if (!_pendingStarts.TryAdd(requestId, pending))
+            {
+                _startingPluginIds.Remove(manifest.Id);
+                _startLifecycles.Remove(requestId);
+                lifecycle.Dispose();
+                throw new InvalidOperationException("Could not register the plugin start request.");
+            }
+        }
 
         try
         {
@@ -119,7 +130,7 @@ public sealed class McpPluginHost : IPluginHost, IAsyncDisposable
                 confirmationDetails["working_directory"] = workingDirectory;
             using var args = JsonDocument.Parse(JsonSerializer.Serialize(confirmationDetails, JsonOptions));
             var result = await _gateway.ExecuteAsync(
-                new ToolCall(StartPluginTool.ToolName, args.RootElement), cancellationToken).ConfigureAwait(false);
+                new ToolCall(StartPluginTool.ToolName, args.RootElement), lifecycle.Token).ConfigureAwait(false);
             if (!result.Succeeded)
                 throw new InvalidOperationException($"Plugin start was not completed: {result.Content}");
             if (!_sessions.TryGetValue(manifest.Id, out var session))
@@ -129,6 +140,12 @@ public sealed class McpPluginHost : IPluginHost, IAsyncDisposable
         finally
         {
             _pendingStarts.TryRemove(requestId, out _);
+            lock (_lifecycleLock)
+            {
+                _startingPluginIds.Remove(manifest.Id);
+                _startLifecycles.Remove(requestId);
+                lifecycle.Complete();
+            }
         }
     }
 
@@ -144,13 +161,24 @@ public sealed class McpPluginHost : IPluginHost, IAsyncDisposable
 
     public IReadOnlyList<IPluginSession> GetRunningSessions() => _sessions.Values.Cast<IPluginSession>().ToArray();
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
+        lock (_lifecycleLock)
+        {
+            _disposing = true;
+            _shutdownTask ??= ShutdownAsync(_startLifecycles.Values.ToArray());
+            return new ValueTask(_shutdownTask);
+        }
+    }
+
+    private async Task ShutdownAsync(IReadOnlyList<StartLifecycle> starts)
+    {
+        await Task.Yield();
+        foreach (var start in starts) start.Cancel();
+        await Task.WhenAll(starts.Select(start => start.Completion)).ConfigureAwait(false);
         PluginSession[] sessions;
         lock (_lifecycleLock)
         {
-            if (_disposing) return;
-            _disposing = true;
             sessions = _sessions.Values.ToArray();
             foreach (var session in sessions)
                 _sessions.TryRemove(new KeyValuePair<string, PluginSession>(session.Manifest.Id, session));
@@ -166,6 +194,11 @@ public sealed class McpPluginHost : IPluginHost, IAsyncDisposable
             !StartArgumentsMatch(arguments, pending))
             return ToolResult.Failure("plugin_start_not_authorized", "No matching user-authorized plugin start is pending.");
 
+        lock (_lifecycleLock)
+        {
+            if (_disposing || !_startingPluginIds.Contains(pending.Manifest.Id))
+                return ToolResult.Failure("plugin_start_not_authorized", "The plugin start is no longer active.");
+        }
         if (_sessions.ContainsKey(pending.Manifest.Id))
             return ToolResult.Failure("plugin_already_running", "The plugin is already running.");
 
@@ -271,8 +304,10 @@ public sealed class McpPluginHost : IPluginHost, IAsyncDisposable
             return ToolResult.Failure("plugin_not_running", "The requested plugin session is no longer running.");
         if (expectedSession is not null) _pendingSessionStops.TryRemove(token, out _);
         _toolSet.RemoveRange(session.RegisteredTools);
-        await session.DisposeFromHostAsync().ConfigureAwait(false);
-        return ToolResult.Success($"Plugin '{session.Manifest.Name}' stopped.");
+        var cleanup = await session.DisposeFromHostAsync().ConfigureAwait(false);
+        return cleanup.Clean
+            ? ToolResult.Success($"Plugin '{session.Manifest.Name}' stopped.")
+            : ToolResult.Failure("plugin_cleanup_incomplete", $"Plugin '{session.Manifest.Name}' stopped, but sandbox cleanup is {cleanup.Message}.");
     }
 
     private async ValueTask DisposeSessionAsync(PluginSession session)
@@ -358,6 +393,17 @@ public sealed class McpPluginHost : IPluginHost, IAsyncDisposable
     }
 
     private sealed record PendingStart(PluginManifest Manifest, IReadOnlyList<PluginResourceGrant> ResourceGrants);
+
+    private sealed class StartLifecycle(CancellationToken cancellationToken) : IDisposable
+    {
+        private readonly CancellationTokenSource _cancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        private readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public CancellationToken Token => _cancellation.Token;
+        public Task Completion => _completion.Task;
+        public void Cancel() { try { _cancellation.Cancel(); } catch (ObjectDisposedException) { } }
+        public void Complete() { _completion.TrySetResult(); _cancellation.Dispose(); }
+        public void Dispose() => _cancellation.Dispose();
+    }
 
     private sealed class StartPluginTool(McpPluginHost host) : ITool
     {
@@ -567,12 +613,22 @@ public sealed class McpPluginHost : IPluginHost, IAsyncDisposable
 
         public ValueTask DisposeAsync() => host.DisposeSessionAsync(this);
 
-        public async ValueTask DisposeFromHostAsync()
+        public ValueTask<CleanupResult> DisposeFromHostAsync()
+        {
+            lock (_invocationLock)
+            {
+                _disposeTask ??= Task.Run(DisposeCoreAsync);
+                return new ValueTask<CleanupResult>(_disposeTask);
+            }
+        }
+
+        private Task<CleanupResult>? _disposeTask;
+
+        private async Task<CleanupResult> DisposeCoreAsync()
         {
             Task? drain = null;
             lock (_invocationLock)
             {
-                if (_disposed != 0) return;
                 Volatile.Write(ref _disposed, 1);
                 if (_activeInvocations > 0)
                     drain = (_invocationsDrained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
@@ -581,10 +637,32 @@ public sealed class McpPluginHost : IPluginHost, IAsyncDisposable
             _invocationCancellation.Cancel();
             if (drain is not null)
                 await Task.WhenAny(drain, Task.Delay(TimeSpan.FromSeconds(5))).ConfigureAwait(false);
-            await client.DisposeAsync().ConfigureAwait(false);
+            string? disposalError = null;
+            try { await client.DisposeAsync().ConfigureAwait(false); }
+            catch (Exception exception) { disposalError = exception.Message; }
             if (drain is not null) await Task.WhenAny(drain, Task.Delay(TimeSpan.FromSeconds(5))).ConfigureAwait(false);
             _monitorCancellation.Dispose();
             _invocationCancellation.Dispose();
+            try
+            {
+                var completion = await Task.WhenAny(client.Completion, Task.Delay(TimeSpan.FromSeconds(5))).ConfigureAwait(false);
+                if (completion != client.Completion) return new CleanupResult(false, "unconfirmed (broker shutdown timed out)");
+                var details = await client.Completion.ConfigureAwait(false);
+                if (details is StdioClientCompletionDetails stdio && stdio.ExitCode == 0 && details.Exception is null && disposalError is null)
+                    return new CleanupResult(true, "complete");
+                if (details is StdioClientCompletionDetails { ExitCode: 126 })
+                    return new CleanupResult(false, "incomplete (the broker reported cleanup failure; recovery is journaled)");
+                if (disposalError is not null)
+                    return new CleanupResult(false, $"unconfirmed ({disposalError})");
+                var state = details is StdioClientCompletionDetails { ExitCode: { } exitCode }
+                    ? $"incomplete (broker exit code {exitCode})"
+                    : "unconfirmed (broker did not provide an exit code)";
+                return new CleanupResult(false, state);
+            }
+            catch (Exception exception)
+            {
+                return new CleanupResult(false, $"unconfirmed ({exception.Message})");
+            }
         }
 
         public sealed class InvocationLease(PluginSession session, CancellationToken cancellationToken) : IDisposable
@@ -601,4 +679,6 @@ public sealed class McpPluginHost : IPluginHost, IAsyncDisposable
                 Task.FromResult(ToolResult.Failure("gateway_required", "Plugin tools can only be invoked through Axis's execution gateway."));
         }
     }
+
+    private sealed record CleanupResult(bool Clean, string Message);
 }
