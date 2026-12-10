@@ -1,0 +1,28 @@
+name: Feature request / 機能の要望
+description: Suggest a new feature or an improvement. / 新しい機能や改善を提案する。
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        English or Japanese is fine. / 英語でも日本語でも構いません。
+        The requirements are in [AI_ASSISTANT_SPEC.md](https://github.com/AxisAssistant/Axis/blob/main/AI_ASSISTANT_SPEC.md) and the staged plan is in [docs/IMPLEMENTATION_PLAN.md](https://github.com/AxisAssistant/Axis/blob/main/docs/IMPLEMENTATION_PLAN.md). / 仕様と実装計画はリンク先にあります。
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / 困っていること
+      description: What you want to do, and why it is hard today. / やりたいことと、今それが難しい理由。
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal / 提案
+      description: How Axis could solve it. / Axis でどう解決できるか。
+    validations:
+      required: true
+  - type: textarea
+    id: permissions
+    attributes:
+      label: Permissions / 権限
+      description: Does this need new access to the PC, files, the network, or an external service? Every action goes through the permission gateway. / PC・ファイル・ネットワーク・外部サービスへの新しい権限が必要か。すべての操作は権限ゲートウェイを通ります。
