@@ -236,7 +236,15 @@ public sealed class SqliteBudgetStore : IBudgetStore
         var created = createdUtc.ToUniversalTime();
 
         using var connection = Open();
+        // A write transaction, like SetPrice: if the caller looked for a price before the user entered it, the price
+        // is either visible here, or SetPrice runs after this row exists and fills it in.
+        using var transaction = connection.BeginTransaction();
+        if (costYen is null && inputTokens.HasValue && outputTokens.HasValue &&
+            ReadPrice(connection, transaction, normalizedProvider, normalizedModel) is { } price)
+            costYen = price.CostYen(inputTokens.Value, outputTokens.Value);
+
         using var command = connection.CreateCommand();
+        command.Transaction = transaction;
         command.CommandText = """
             INSERT INTO budget_usage (provider, model, task_id, input_tokens, output_tokens, cost_yen, created_utc, updated_utc)
             VALUES ($provider, $model, $taskId, $input, $output, $cost, $created, $created);
@@ -250,6 +258,7 @@ public sealed class SqliteBudgetStore : IBudgetStore
         command.Parameters.AddWithValue("$cost", costYen.HasValue ? FormatDecimal(costYen.Value) : DBNull.Value);
         command.Parameters.AddWithValue("$created", FormatTimestamp(created));
         var id = (long)command.ExecuteScalar()!;
+        transaction.Commit();
         return new BudgetUsageRecord(id, normalizedProvider, normalizedModel, taskId, inputTokens, outputTokens, costYen, created);
     }
 

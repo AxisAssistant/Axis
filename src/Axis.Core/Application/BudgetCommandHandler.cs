@@ -33,12 +33,13 @@ public sealed class BudgetCommandHandler(IBudgetStore store, BudgetGate gate)
                 return FormatStatus();
 
             var args = parts[2..];
+            // Changes run under the gate's lock, so a limit check in progress never sees half of an edit.
             return parts[1].ToLowerInvariant() switch
             {
-                "set" => SetLimit(args),
-                "clear" => ClearLimit(args),
-                "plan" => SetPlan(args),
-                "price" => SetPrice(args),
+                "set" => _gate.ChangeSettings(() => SetLimit(args)),
+                "clear" => _gate.ChangeSettings(() => ClearLimit(args)),
+                "plan" => _gate.ChangeSettings(() => SetPlan(args)),
+                "price" => _gate.ChangeSettings(() => SetPrice(args)),
                 "help" => HelpText,
                 _ => $"Unknown /budget subcommand.\n{HelpText}"
             };

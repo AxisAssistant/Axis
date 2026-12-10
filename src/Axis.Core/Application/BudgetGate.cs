@@ -89,6 +89,19 @@ public sealed class BudgetGate(IBudgetStore store, TimeProvider? timeProvider = 
         }
     }
 
+    /// <summary>
+    /// Runs a change to limits, plans or prices under the same lock as limit checks and recording, so a check sees
+    /// the settings either wholly before or wholly after the change, never a price from one and a limit from the
+    /// other. Everything in this process that changes budget settings goes through here. It is on this class only,
+    /// not on <see cref="IBudgetGate"/>: adapters and tools never get it.
+    /// </summary>
+    public T ChangeSettings<T>(Func<T> change)
+    {
+        ArgumentNullException.ThrowIfNull(change);
+        lock (_sync)
+            return change();
+    }
+
     /// <summary>The reasons a call would need confirmation right now. Empty when it would go ahead without asking.</summary>
     public IReadOnlyList<BudgetConfirmationReason> Evaluate(BudgetRequest request)
     {

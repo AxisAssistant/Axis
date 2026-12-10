@@ -29,6 +29,8 @@ internal static class BudgetTests
         ("budget: reporting the same usage again never re-prices a recorded cost", RepeatedUsageReportKeepsRecordedCost),
         ("budget: a call that reports zero tokens costs zero yen even without a price", ZeroTokenReportCostsNothing),
         ("budget: token counts reported while the first price is being set always end with a cost", ActualUsageAndFirstPriceCannotMissEachOther),
+        ("budget: a call recorded with known tokens gets its cost from the stored price even when none was passed", RecordedUsageResolvesCostFromStoredPrice),
+        ("budget: a /budget change waits for a limit check in progress instead of mixing old and new settings", SettingsChangeWaitsForEvaluation),
         ("budget: token counts over the allowed range are rejected before the user is asked", OversizedTokenCountsAreRejectedBeforeAsking),
         ("budget: periods start at the first local midnight when a clock change repeats or skips it", WindowStartHandlesClockChanges),
         ("budget: a database error during /budget is reported instead of ending the session", CommandHandlerReportsDatabaseErrors),
@@ -278,6 +280,44 @@ internal static class BudgetTests
             Equal(7m, store.GetUsage(call.UsageId!.Value)!.CostYen);
         }
         Equal(0L, store.GetTotals(null, null, null).UnknownCostCalls);
+    });
+
+    private static Task RecordedUsageResolvesCostFromStoredPrice() => WithBudget((store, _, _) =>
+    {
+        // The caller looked up the price before the user entered it and so passes no cost. The row must not be
+        // stored as "unknown" when the price is there by the time it is written.
+        store.SetPrice(new BudgetPrice("codex", "gpt-x", 100m, 200m));
+        var resolved = store.AddUsage("codex", "gpt-x", taskId: null, inputTokens: 1_000_000, outputTokens: 1_000_000, costYen: null, Noon);
+        Equal(300m, resolved.CostYen);
+        Equal(300m, store.GetUsage(resolved.Id)!.CostYen);
+
+        // A cost that was passed is kept, and unknown tokens or a missing price still mean unknown.
+        Equal(5m, store.AddUsage("codex", "gpt-x", null, 1_000_000, 1_000_000, 5m, Noon).CostYen);
+        Assert(store.AddUsage("codex", "gpt-x", null, 1_000_000, null, null, Noon).CostYen is null, "Unknown tokens mean unknown cost.");
+        Assert(store.AddUsage("codex", "gpt-y", null, 1, 1, null, Noon).CostYen is null, "No price means unknown cost.");
+        return Task.CompletedTask;
+    });
+
+    private static Task SettingsChangeWaitsForEvaluation() => WithBudget(async (store, _, clock) =>
+    {
+        // A limit check reads the price and then the limits. A /budget change must not land between the two reads,
+        // or the check would compare a cost from the old price with a limit from the new settings.
+        var blocking = new BlockingListLimitsStore(store);
+        var gate = new BudgetGate(blocking, clock, Tokyo);
+        var handler = new BudgetCommandHandler(blocking, gate);
+
+        var evaluation = Task.Run(() => gate.Evaluate(new BudgetRequest("codex", "gpt-x", EstimatedInputTokens: 1, EstimatedOutputTokens: 1)));
+        Assert(blocking.Entered.Wait(TimeSpan.FromSeconds(5)), "The evaluation should reach the limits read.");
+
+        var change = Task.Run(() => handler.Handle("/budget set yen month 150"));
+        var finishedEarly = await Task.WhenAny(change, Task.Delay(300)) == change;
+        var limitsDuringEvaluation = store.ListLimits().Count;
+        blocking.Release.Set();
+        await Task.WhenAll(evaluation, change);
+
+        Assert(!finishedEarly, "The settings change must wait until the evaluation in progress has finished.");
+        Equal(0, limitsDuringEvaluation);
+        Equal(150m, store.ListLimits().Single().Amount);
     });
 
     private static Task OversizedTokenCountsAreRejectedBeforeAsking() => WithBudget(async (store, gate, _) =>
@@ -796,6 +836,38 @@ internal static class BudgetTests
                 _requests.Add(confirmation);
             return Task.FromResult(approved);
         }
+    }
+
+    /// <summary>The real store, except that the first ListLimits call waits until the test lets it continue.</summary>
+    private sealed class BlockingListLimitsStore(IBudgetStore inner) : IBudgetStore
+    {
+        private int _blocked;
+        public ManualResetEventSlim Entered { get; } = new();
+        public ManualResetEventSlim Release { get; } = new();
+
+        public IReadOnlyList<BudgetLimit> ListLimits()
+        {
+            if (Interlocked.Exchange(ref _blocked, 1) == 0)
+            {
+                Entered.Set();
+                Release.Wait(TimeSpan.FromSeconds(10));
+            }
+            return inner.ListLimits();
+        }
+
+        public void SetLimit(BudgetLimit limit) => inner.SetLimit(limit);
+        public bool RemoveLimit(BudgetUnit unit, BudgetPeriod? period, string? provider) => inner.RemoveLimit(unit, period, provider);
+        public IReadOnlyList<BudgetPlan> ListPlans() => inner.ListPlans();
+        public void SetPlan(BudgetPlan plan) => inner.SetPlan(plan);
+        public bool RemovePlan(string provider) => inner.RemovePlan(provider);
+        public IReadOnlyList<BudgetPrice> ListPrices() => inner.ListPrices();
+        public void SetPrice(BudgetPrice price) => inner.SetPrice(price);
+        public bool RemovePrice(string provider, string model) => inner.RemovePrice(provider, model);
+        public BudgetUsageRecord AddUsage(string provider, string model, long? taskId, long? inputTokens, long? outputTokens, decimal? costYen, DateTimeOffset createdUtc) =>
+            inner.AddUsage(provider, model, taskId, inputTokens, outputTokens, costYen, createdUtc);
+        public BudgetUsageRecord? GetUsage(long id) => inner.GetUsage(id);
+        public BudgetUsageRecord? RecordActualUsage(long id, long? inputTokens, long? outputTokens) => inner.RecordActualUsage(id, inputTokens, outputTokens);
+        public BudgetUsageTotals GetTotals(DateTimeOffset? sinceUtc, long? taskId, string? provider) => inner.GetTotals(sinceUtc, taskId, provider);
     }
 
     private sealed class ThrowingBudgetApproval(Exception exception) : IBudgetApproval

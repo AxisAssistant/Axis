@@ -149,6 +149,10 @@ public interface IBudgetStore
     void SetPrice(BudgetPrice price);
     bool RemovePrice(string provider, string model);
 
+    /// <summary>
+    /// Records one call. When <paramref name="costYen"/> is null but both token counts are known, the cost is taken
+    /// from the stored price if there is one, in the same transaction as the insert.
+    /// </summary>
     BudgetUsageRecord AddUsage(
         string provider,
         string model,
