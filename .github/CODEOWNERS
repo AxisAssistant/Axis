@@ -1,0 +1,6 @@
+# Changes to these paths request review from the maintainers.
+# The permission code is off-limits without an explicit maintainer request (AGENTS.md, rule 2).
+
+/src/Axis.Security/     @luna1-sol @basketballsmash
+/.github/               @luna1-sol @basketballsmash
+/SECURITY.md            @luna1-sol @basketballsmash

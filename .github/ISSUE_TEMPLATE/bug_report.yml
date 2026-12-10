@@ -1,0 +1,56 @@
+name: Bug report / 不具合の報告
+description: Something in Axis does not work as expected. / Axis が期待どおりに動かない。
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        English or Japanese is fine. / 英語でも日本語でも構いません。
+
+        **Do not report security vulnerabilities here.** A way around the permission gateway, a skipped confirmation, or untrusted content overriding instructions must be reported privately: see [SECURITY.md](https://github.com/AxisAssistant/Axis/blob/main/SECURITY.md).
+        **脆弱性はここに書かないでください。** 権限ゲートウェイの迂回、確認の省略、信頼できないデータによる指示の上書きなどは、[SECURITY.md](https://github.com/AxisAssistant/Axis/blob/main/SECURITY.md) の手順で非公開で報告してください。
+
+        Remove API keys, tokens, and personal data from logs before posting. / ログから API キー・トークン・個人情報を消してから貼ってください。
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened / 起きたこと
+      description: What you did, what you expected, and what happened instead. / 何をして、何を期待し、実際に何が起きたか。
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce / 再現手順
+      placeholder: |
+        1. ./run-axis.sh
+        2. ...
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: OS
+      options:
+        - Windows
+        - macOS
+        - Other / その他
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Commit / コミット
+      description: Output of `git rev-parse --short HEAD`. / `git rev-parse --short HEAD` の出力。
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Local model / ローカルモデル
+      description: The value of AXIS_MODEL_NAME (default qwen3.5:4b) and the Ollama version. / AXIS_MODEL_NAME の値（既定は qwen3.5:4b）と Ollama のバージョン。
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / ログ
+      render: text
