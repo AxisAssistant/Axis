@@ -534,7 +534,7 @@ static async Task PlatformFileSystemOpensOnlyRegularFiles()
         var fileSystem = TestPlatform.FileSystem;
         var regular = Path.Combine(root, "notes.txt");
         await File.WriteAllTextAsync(regular, "hello");
-        Directory.CreateDirectory(Path.Combine(root, "nested", "deeper"));
+        CreateOwnerOnlyDirectory(Path.Combine(root, "nested", "deeper"));
         await File.WriteAllTextAsync(Path.Combine(root, "nested", "deeper", "inner.txt"), "inner");
 
         var opened = fileSystem.OpenRegularFileForRead(root, "notes.txt");
@@ -597,7 +597,7 @@ static async Task PlatformFileSystemRefusesLinkedParentComponents()
     {
         var fileSystem = TestPlatform.FileSystem;
         await File.WriteAllTextAsync(Path.Combine(outside, "secret.txt"), "outside the root");
-        Directory.CreateDirectory(Path.Combine(root, "real"));
+        CreateOwnerOnlyDirectory(Path.Combine(root, "real"));
 
         // A parent directory replaced by a link to a directory outside the root, as an attacker would swap it in
         // after the tool's path check. Opening by absolute path would follow it; the root-relative walk must not.
@@ -653,7 +653,7 @@ static async Task UnixFileSystemWalksSearchOnlyDirectories()
     var searchOnly = Path.Combine(root, "search-only");
     try
     {
-        Directory.CreateDirectory(Path.Combine(searchOnly, "inner"));
+        CreateOwnerOnlyDirectory(Path.Combine(searchOnly, "inner"));
         await File.WriteAllTextAsync(Path.Combine(searchOnly, "inner", "notes.txt"), "reachable");
         // Search (execute) permission without read permission: the directory can be passed through but not listed.
         // An absolute-path open reads the file, so the root-relative walk must too.
@@ -681,7 +681,7 @@ static async Task FileToolNeverReadsOutsideRootWhileParentIsSwapped()
     {
         var sub = Path.Combine(root, "sub");
         var parked = Path.Combine(root, "sub-parked");
-        Directory.CreateDirectory(sub);
+        CreateOwnerOnlyDirectory(sub);
         await File.WriteAllTextAsync(Path.Combine(sub, "data.txt"), "inside");
         await File.WriteAllTextAsync(Path.Combine(outside, "data.txt"), "OUTSIDE");
         var probe = Path.Combine(root, "probe");
@@ -933,7 +933,7 @@ static async Task UnixFileSystemRefusesFilesOtherUsersCouldReplace()
     try
     {
         var fileSystem = TestPlatform.FileSystem;
-        Directory.CreateDirectory(folder);
+        CreateOwnerOnlyDirectory(folder);
         await File.WriteAllTextAsync(Path.Combine(folder, "notes.txt"), "inside");
         var notes = Path.Combine("folder", "notes.txt");
         var tool = new ReadTextFileTool([root], fileSystem);
@@ -1218,7 +1218,7 @@ static async Task FileToolRejectsNonRegularFiles()
     {
         var tool = new ReadTextFileTool([root], TestPlatform.FileSystem);
         var subDir = Path.Combine(root, "subdir");
-        Directory.CreateDirectory(subDir);
+        CreateOwnerOnlyDirectory(subDir);
         var dirResult = await tool.InvokeAsync(Arguments("{\"path\":\"subdir\"}"), default);
         True(!dirResult.Succeeded);
         Equal("not_regular_file", dirResult.ErrorCode);
@@ -2441,8 +2441,18 @@ static string NewDatabasePath()
 static string NewDirectory()
 {
     var path = Path.Combine(Path.GetTempPath(), $"axis-file-{Guid.NewGuid():N}");
-    Directory.CreateDirectory(path);
+    CreateOwnerOnlyDirectory(path);
     return path;
+}
+
+// Creates the directory, and any missing parents, owner-only (0700) on macOS and Linux whatever the umask: the Unix
+// file system refuses to read files from a directory that the group or others can write to.
+static void CreateOwnerOnlyDirectory(string path)
+{
+    if (OperatingSystem.IsWindows())
+        Directory.CreateDirectory(path);
+    else
+        Directory.CreateDirectory(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
 }
 
 static void RemoveDatabase(string path)
