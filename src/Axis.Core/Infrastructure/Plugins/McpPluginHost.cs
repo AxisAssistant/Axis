@@ -419,7 +419,8 @@ public sealed class McpPluginHost : IPluginHost, IAsyncDisposable
             }
             catch (Exception exception)
             {
-                return ToolResult.Failure("plugin_connection_failed", $"MCP tool '{definition.Name}' on plugin '{pluginId}' failed: {exception.Message}");
+                return ToolResult.Failure("plugin_connection_failed",
+                    $"Untrusted MCP plugin error: {LimitText(exception.Message, 1024)}");
             }
         }
 
@@ -445,7 +446,7 @@ public sealed class McpPluginHost : IPluginHost, IAsyncDisposable
                 if (remaining <= 0) break;
                 text = LimitText(text, Math.Min(remaining, maxCharacters));
                 remaining -= text.Length;
-                safeContent.Add(new { type = block.Type, text });
+                safeContent.Add(new { type = LimitText(block.Type, 32), text });
             }
             if (result.Content.Count > 32 || remaining <= 0)
                 safeContent.Add(new { type = "notice", text = "Additional plugin output was omitted." });
