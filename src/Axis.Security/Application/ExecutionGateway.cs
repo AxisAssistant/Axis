@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Axis.Core.Contracts;
 using Json.Schema;
 
@@ -95,6 +96,8 @@ public sealed class ExecutionGateway(
         // validation must never fetch a URL or read another file on the plugin's behalf.
         if (ContainsExternalReference(schemaElement))
             return "The tool JSON Schema contains an external reference, which is not allowed.";
+        if (!SchemaEvaluationWithinBudget(schemaElement))
+            return "The tool JSON Schema exceeds the validation work limit.";
 
         try
         {
@@ -103,6 +106,8 @@ public sealed class ExecutionGateway(
                 Dialect = Dialect.Draft202012,
                 SchemaRegistry = new SchemaRegistry()
             };
+            if (!PatternsAreBounded(schemaElement))
+                return "The tool JSON Schema contains a pattern that cannot be safely evaluated.";
             var parsed = JsonSchema.FromText(schemaElement.GetRawText(), buildOptions);
             return parsed.Evaluate(arguments).IsValid
                 ? null
@@ -112,6 +117,151 @@ public sealed class ExecutionGateway(
         {
             return "The tool provided an invalid JSON Schema.";
         }
+    }
+
+    private static bool SchemaEvaluationWithinBudget(JsonElement root)
+    {
+        const int workLimit = 10_000;
+        var activeReferences = new HashSet<string>(StringComparer.Ordinal);
+        return Estimate(root, "#", 0) is { } work && work <= workLimit;
+
+        int? Estimate(JsonElement schema, string identity, int depth)
+        {
+            if (depth > 32 || !activeReferences.Add(identity)) return null;
+            try
+            {
+                var work = 1;
+                if (schema.ValueKind != JsonValueKind.Object) return work;
+                foreach (var property in schema.EnumerateObject())
+                {
+                    if (property.Name is "$ref" or "$dynamicRef")
+                    {
+                        if (property.Value.ValueKind != JsonValueKind.String ||
+                            !TryResolveLocalReference(root, property.Value.GetString()!, out var referenced)) return null;
+                        var referenceIdentity = property.Value.GetString()!;
+                        var referenceWork = Estimate(referenced, referenceIdentity, depth + 1);
+                        if (referenceWork is null || work > workLimit - referenceWork.Value) return null;
+                        work += referenceWork.Value;
+                        continue;
+                    }
+
+                    var children = SchemaChildren(property).ToArray();
+                    foreach (var child in children)
+                    {
+                        if (work >= workLimit) return null;
+                        var childWork = Estimate(child.Element, $"{identity}/{property.Name}/{child.Index}", depth + 1);
+                        if (childWork is null || work > workLimit - childWork.Value) return null;
+                        work += childWork.Value;
+                    }
+                    if (work > workLimit) return null;
+                }
+                return work;
+            }
+            finally { activeReferences.Remove(identity); }
+        }
+    }
+
+    private static IEnumerable<(JsonElement Element, int Index)> SchemaChildren(JsonProperty property)
+    {
+        if (property.Name is "$defs" or "definitions" or "properties" or "patternProperties" or "dependentSchemas")
+        {
+            if (property.Value.ValueKind == JsonValueKind.Object)
+            {
+                var index = 0;
+                foreach (var child in property.Value.EnumerateObject()) yield return (child.Value, index++);
+            }
+            yield break;
+        }
+        if (property.Name is "allOf" or "anyOf" or "oneOf" or "prefixItems")
+        {
+            if (property.Value.ValueKind == JsonValueKind.Array)
+            {
+                var index = 0;
+                foreach (var child in property.Value.EnumerateArray()) yield return (child, index++);
+            }
+            yield break;
+        }
+        if (property.Name is "items" or "additionalItems" or "additionalProperties" or "unevaluatedItems" or
+            "unevaluatedProperties" or "propertyNames" or "contains" or "not" or "if" or "then" or "else" or "contentSchema")
+        {
+            if (property.Value.ValueKind == JsonValueKind.Object) yield return (property.Value, 0);
+            else if (property.Value.ValueKind == JsonValueKind.Array)
+            {
+                var index = 0;
+                foreach (var child in property.Value.EnumerateArray()) yield return (child, index++);
+            }
+        }
+    }
+
+    private static bool TryResolveLocalReference(JsonElement root, string reference, out JsonElement schema)
+    {
+        schema = root;
+        if (reference == "#") return true;
+        if (!reference.StartsWith("#/", StringComparison.Ordinal)) return false;
+        foreach (var rawSegment in reference[2..].Split('/'))
+        {
+            var segment = rawSegment.Replace("~1", "/", StringComparison.Ordinal).Replace("~0", "~", StringComparison.Ordinal);
+            if (schema.ValueKind == JsonValueKind.Object && schema.TryGetProperty(segment, out var child)) schema = child;
+            else if (schema.ValueKind == JsonValueKind.Array && int.TryParse(segment, out var index) && index >= 0 && index < schema.GetArrayLength())
+                schema = schema[index];
+            else return false;
+        }
+        return schema.ValueKind == JsonValueKind.Object;
+    }
+
+    private static bool PatternsAreBounded(JsonElement schema)
+    {
+        var pending = new Stack<(JsonElement Element, int Depth)>();
+        pending.Push((schema, 0));
+        var visited = 0;
+        while (pending.Count > 0)
+        {
+            var (current, depth) = pending.Pop();
+            if (++visited > 2_000 || depth > 32) return false;
+            if (current.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var property in current.EnumerateObject())
+                {
+                    if (property.Name == "pattern" && !IsBoundedPattern(property.Value)) return false;
+                    switch (property.Name)
+                    {
+                        case "$defs": case "definitions": case "properties": case "patternProperties": case "dependentSchemas":
+                            if (property.Value.ValueKind == JsonValueKind.Object)
+                                foreach (var child in property.Value.EnumerateObject()) pending.Push((child.Value, depth + 1));
+                            break;
+                        case "items": case "prefixItems": case "additionalItems": case "additionalProperties":
+                        case "unevaluatedItems": case "unevaluatedProperties": case "propertyNames": case "contains":
+                        case "not": case "if": case "then": case "else": case "contentSchema":
+                            if (property.Value.ValueKind == JsonValueKind.Object) pending.Push((property.Value, depth + 1));
+                            else if (property.Value.ValueKind == JsonValueKind.Array)
+                                foreach (var child in property.Value.EnumerateArray()) pending.Push((child, depth + 1));
+                            break;
+                        case "allOf": case "anyOf": case "oneOf":
+                            if (property.Value.ValueKind == JsonValueKind.Array)
+                                foreach (var child in property.Value.EnumerateArray()) pending.Push((child, depth + 1));
+                            break;
+                    }
+                }
+            }
+            else if (current.ValueKind == JsonValueKind.Array)
+                foreach (var child in current.EnumerateArray()) pending.Push((child, depth + 1));
+        }
+        return true;
+    }
+
+    private static bool IsBoundedPattern(JsonElement pattern)
+    {
+        if (pattern.ValueKind != JsonValueKind.String || pattern.GetString() is not { Length: <= 512 } value)
+            return false;
+        try
+        {
+            // Patterns accepted by the non-backtracking engine have bounded linear matching
+            // cost. JsonSchema.Net uses .NET regex; this preflight rejects constructs it cannot
+            // guarantee to evaluate within the same resource bound.
+            _ = new Regex(value, RegexOptions.NonBacktracking, TimeSpan.FromSeconds(1));
+            return true;
+        }
+        catch (ArgumentException) { return false; }
     }
 
     private static bool ContainsExternalReference(JsonElement element)
@@ -144,8 +294,11 @@ public sealed class ExecutionGateway(
                                 schemaChildren.AddRange(property.Value.EnumerateObject().Select(child => child.Value));
                             break;
                         case "items":
+                        case "prefixItems":
+                        case "additionalItems":
                         case "additionalProperties":
                         case "unevaluatedProperties":
+                        case "unevaluatedItems":
                         case "propertyNames":
                         case "contains":
                         case "not":
@@ -155,6 +308,9 @@ public sealed class ExecutionGateway(
                         case "contentSchema":
                             if (property.Value.ValueKind == JsonValueKind.Object)
                                 schemaChildren.Add(property.Value);
+                            else if (property.Value.ValueKind == JsonValueKind.Array &&
+                                     property.Name is "prefixItems" or "additionalItems" or "unevaluatedItems")
+                                schemaChildren.AddRange(property.Value.EnumerateArray());
                             break;
                         case "allOf":
                         case "anyOf":

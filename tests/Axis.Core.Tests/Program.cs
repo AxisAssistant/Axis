@@ -2453,6 +2453,13 @@ static async Task GatewayRejectsExternalJsonSchemaReferences()
     True(!result.Succeeded);
     Equal("invalid_arguments", result.ErrorCode);
     Equal(0, tool.InvocationCount);
+
+    using var nestedSchema = JsonDocument.Parse("""{"type":"object","properties":{"items":{"type":"array","prefixItems":[{"$ref":"https://example.invalid/schema.json"}]}}}""");
+    var nestedTool = new FakeTool(new ToolDefinition("nested_external_schema", "Has a nested external schema reference",
+        new ToolInputSchema(new Dictionary<string, ToolValueType>(), new HashSet<string>(), JsonSchema: nestedSchema.RootElement.Clone()), ToolRisk.ReadOnly));
+    var nestedResult = await Gateway(nestedTool, new FakeApproval(approved: true)).ExecuteAsync(
+        new ToolCall(nestedTool.Definition.Name, arguments.RootElement), CancellationToken.None);
+    Equal("invalid_arguments", nestedResult.ErrorCode);
 }
 
 static async Task GatewayRejectsMalformedJsonSchema()
@@ -2511,6 +2518,26 @@ static async Task GatewayBoundsSchemaRegex()
     Equal("invalid_arguments", result.ErrorCode);
     if (stopwatch.Elapsed >= TimeSpan.FromSeconds(15))
         throw new InvalidOperationException($"Schema regex validation exceeded its bounded timeout: {stopwatch.Elapsed}.");
+
+    var definitions = new Dictionary<string, object?>();
+    for (var index = 0; index < 14; index++)
+        definitions[$"level{index}"] = index == 13 ? new { type = "object" } : new
+        {
+            allOf = new object[]
+            {
+                new Dictionary<string, string> { ["$ref"] = $"#/$defs/level{index + 1}" },
+                new Dictionary<string, string> { ["$ref"] = $"#/$defs/level{index + 1}" }
+            }
+        };
+    definitions["entry"] = new Dictionary<string, string> { ["$ref"] = "#/$defs/level0" };
+    using var amplifiedSchema = JsonDocument.Parse(JsonSerializer.Serialize(new Dictionary<string, object?>
+    {
+        ["type"] = "object", ["$ref"] = "#/$defs/entry", ["$defs"] = definitions
+    }));
+    var amplifiedTool = new FakeTool(new ToolDefinition("schema_work_budget", "Schema work budget",
+        new ToolInputSchema(new Dictionary<string, ToolValueType>(), new HashSet<string>(), JsonSchema: amplifiedSchema.RootElement.Clone()), ToolRisk.ReadOnly));
+    Equal("invalid_arguments", (await Gateway(amplifiedTool, new FakeApproval(approved: true)).ExecuteAsync(
+        new ToolCall(amplifiedTool.Definition.Name, Arguments("{}")), CancellationToken.None)).ErrorCode);
 }
 
 static async Task MutablePluginToolsUseGateway()
@@ -2668,6 +2695,8 @@ static async Task PluginHostStartsRealMcpServer()
             var sandboxNpmCache = Path.Combine(npxTestRoot, "cache");
             var npxWorkingDirectory = Path.Combine(npxTestRoot, "working");
             var npxTempDirectory = Path.Combine(npxTestRoot, "temp");
+            try
+            {
             Directory.CreateDirectory(npxRuntimeDirectory);
             Directory.CreateDirectory(sandboxNpmCache);
             Directory.CreateDirectory(npxWorkingDirectory);
@@ -2686,8 +2715,6 @@ static async Task PluginHostStartsRealMcpServer()
                 Path.Combine(sourceNodeDirectory, "node_modules", "npm"),
                 Path.Combine(npxRuntimeDirectory, "node_modules", "npm"));
             var systemDirectory = Environment.GetFolderPath(Environment.SpecialFolder.System);
-            try
-            {
                 await VerifyBrokeredMcpStageAsync(
                     "npx command",
                     executable,
@@ -2721,6 +2748,7 @@ static async Task PluginHostStartsRealMcpServer()
                         new PluginResourceGrant(PluginResourceKind.DirectoryWrite, npxTempDirectory)
                     ], requireFixtureTools: false);
             }
+            catch (TestSkippedException) { throw; }
             catch (Exception exception)
             {
                 var logDirectory = Path.Combine(sandboxNpmCache, "_logs");

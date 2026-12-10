@@ -39,6 +39,8 @@ public sealed class PluginCommandHandler : ITool
                 ["plugin_id"] = ToolValueType.String,
                 ["command"] = ToolValueType.String,
                 ["arguments"] = ToolValueType.Array,
+                ["working_directory"] = ToolValueType.String,
+                ["environment_variables"] = ToolValueType.Object,
                 ["resource_grants"] = ToolValueType.Array,
                 ["tool_policies"] = ToolValueType.Object
             },
@@ -77,7 +79,7 @@ public sealed class PluginCommandHandler : ITool
                 installDocument = await ReadInstallDocumentAsync(target, cancellationToken).ConfigureAwait(false);
                 pluginId = installDocument.Manifest.Id;
             }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException or ArgumentException)
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException or ArgumentException or NotSupportedException)
             {
                 return $"Plugin manifest was rejected: {exception.Message}";
             }
@@ -117,7 +119,8 @@ public sealed class PluginCommandHandler : ITool
             };
             if (installDocument is not null)
             {
-                confirmation["working_directory"] = installDocument.Manifest.Launch.WorkingDirectory;
+                if (installDocument.Manifest.Launch.WorkingDirectory is { } workingDirectory)
+                    confirmation["working_directory"] = workingDirectory;
                 confirmation["command"] = installDocument.Manifest.Launch.Command;
                 confirmation["arguments"] = installDocument.Manifest.Launch.Arguments;
                 confirmation["environment_variables"] = installDocument.Manifest.Launch.EnvironmentVariables ?? new Dictionary<string, string>();
