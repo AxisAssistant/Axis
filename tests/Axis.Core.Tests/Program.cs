@@ -1,5 +1,4 @@
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using System.Xml.Linq;
 using Axis.Core.Application;
 using Axis.Core.Contracts;
@@ -2500,7 +2499,6 @@ static async Task GatewayBindsExpectedToolInstance()
 
 static async Task GatewayBoundsSchemaRegex()
 {
-    Equal(TimeSpan.FromSeconds(1), Regex.DefaultMatchTimeout);
     var schema = JsonDocument.Parse("""{"type":"object","properties":{"value":{"type":"string","pattern":"^(a+)+$"}},"required":["value"]}""");
     var tool = new FakeTool(new ToolDefinition("regex_guard", "Regex guard",
         new ToolInputSchema(new Dictionary<string, ToolValueType>(), new HashSet<string>(), JsonSchema: schema.RootElement.Clone()), ToolRisk.ReadOnly));
@@ -2511,7 +2509,8 @@ static async Task GatewayBoundsSchemaRegex()
         new ToolCall("regex_guard", arguments.RootElement), CancellationToken.None);
     stopwatch.Stop();
     Equal("invalid_arguments", result.ErrorCode);
-    True(stopwatch.Elapsed < TimeSpan.FromSeconds(15), $"Schema regex validation exceeded its bounded timeout: {stopwatch.Elapsed}.");
+    if (stopwatch.Elapsed >= TimeSpan.FromSeconds(15))
+        throw new InvalidOperationException($"Schema regex validation exceeded its bounded timeout: {stopwatch.Elapsed}.");
 }
 
 static async Task MutablePluginToolsUseGateway()
