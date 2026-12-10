@@ -122,7 +122,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("official MCP SDK connects to the published npx server over real stdio", NpxMcpServerUsesRealStdio),
     ("permission gateway and policy are isolated in Axis.Security", PermissionSystemIsIsolatedInSecurityAssembly),
     ("null platform adapter reports capabilities as not implemented", NullPlatformAdapterReportsNotImplemented)
-}.Concat(BackgroundTaskAndWalTests.All).ToArray();
+}.Concat(BackgroundTaskAndWalTests.All).Concat(BudgetTests.All).ToArray();
 
 var failures = 0;
 var skips = 0;
