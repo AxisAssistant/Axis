@@ -2248,22 +2248,12 @@ static async Task PluginHostStartsRealMcpServer()
 
     try
     {
-        try
-        {
-            await VerifyRealMcpProcessAsync(
-                executable,
-                "axis.plugin.real-mcp-fixture",
-                new PluginProcessLaunchSpec(executable, ["--mcp-fixture"]),
-                [new PluginResourceGrant(PluginResourceKind.DirectoryRead, fixtureDirectory)]);
-        }
-        catch (Exception exception) when (exception.ToString().Contains("Could not create the AppContainer profile (HRESULT 0x80070057)", StringComparison.Ordinal))
-        {
-            throw new TestSkippedException("This Windows host does not permit creation of temporary AppContainer profiles; brokered process checks could not run.");
-        }
-        catch (Exception exception) when (exception.ToString().Contains("Attempted to perform an unauthorized operation", StringComparison.Ordinal))
-        {
-            throw new TestSkippedException("This host blocks changing temporary directory ACLs for AppContainer grants; brokered process checks could not run.");
-        }
+        await VerifyBrokeredMcpStageAsync(
+            "direct executable",
+            executable,
+            "axis.plugin.real-mcp-fixture",
+            new PluginProcessLaunchSpec(executable, ["--mcp-fixture"]),
+            [new PluginResourceGrant(PluginResourceKind.DirectoryRead, fixtureDirectory)]);
 
         var scriptDirectory = Path.Combine(fixtureDirectory, "cmd");
         Directory.CreateDirectory(scriptDirectory);
@@ -2271,7 +2261,8 @@ static async Task PluginHostStartsRealMcpServer()
         {
             var commandScript = Path.Combine(scriptDirectory, "run-fixture.cmd");
             await File.WriteAllTextAsync(commandScript, $"@echo off\r\n\"{executable}\" --mcp-fixture\r\n");
-            await VerifyRealMcpProcessAsync(
+            await VerifyBrokeredMcpStageAsync(
+                "batch command (.cmd)",
                 executable,
                 "axis.plugin.real-mcp-cmd-fixture",
                 new PluginProcessLaunchSpec(commandScript, [], WorkingDirectory: scriptDirectory),
@@ -2282,37 +2273,41 @@ static async Task PluginHostStartsRealMcpServer()
         }
         finally { Directory.Delete(scriptDirectory, recursive: true); }
 
-    var npx = (Environment.GetEnvironmentVariable("PATH") ?? string.Empty)
-        .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
-        .Select(directory => Path.Combine(directory.Trim('"'), "npx.cmd"))
-        .FirstOrDefault(File.Exists);
-    var npmCache = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "npm-cache");
-        if (npx is not null && Directory.Exists(Path.Combine(npmCache, "_npx")))
-        {
-            await VerifyRealMcpProcessAsync(
-                executable,
-                "axis.plugin.real-mcp-npx-fixture",
-                new PluginProcessLaunchSpec(
-                    npx,
-                    ["--offline", "--yes", "--package", "@modelcontextprotocol/server-everything", "mcp-server-everything", "stdio"],
-                    WorkingDirectory: Path.GetTempPath(),
-                    EnvironmentVariables: new Dictionary<string, string> { ["NPM_CONFIG_CACHE"] = npmCache }),
-                [
-                    new PluginResourceGrant(PluginResourceKind.DirectoryRead, Path.GetDirectoryName(npx)!),
-                    new PluginResourceGrant(PluginResourceKind.DirectoryWrite, npmCache),
-                    new PluginResourceGrant(PluginResourceKind.DirectoryWrite, Path.GetTempPath())
-                ], requireFixtureTools: false);
-        }
-    }
-    catch (Exception exception) when (exception.ToString().Contains("Attempted to perform an unauthorized operation", StringComparison.Ordinal))
-    {
-        throw new TestSkippedException("This host blocks changing temporary directory ACLs for AppContainer grants; brokered process checks could not run.");
+        // The real npx server is tested over stdio in NpxMcpServerUsesRealStdio.
+        // Do not launch Node inside AppContainer here: Node's main-module resolution
+        // stats the volume root (for example C:\), which would require granting the
+        // sandbox access broader than the specific runtime and cache directories.
     }
     finally { if (Directory.Exists(fixtureDirectory)) Directory.Delete(fixtureDirectory, recursive: true); }
 #else
     // The process broker is intentionally unavailable off Windows until a supported macOS sandbox is selected.
     True(true);
 #endif
+}
+
+static async Task VerifyBrokeredMcpStageAsync(
+    string stage,
+    string brokerExecutable,
+    string pluginId,
+    PluginProcessLaunchSpec launch,
+    IReadOnlyCollection<PluginResourceGrant> grants,
+    bool requireFixtureTools = true)
+{
+    try
+    {
+        await VerifyRealMcpProcessAsync(brokerExecutable, pluginId, launch, grants, requireFixtureTools);
+    }
+    catch (Exception exception) when (exception.ToString().Contains("Could not create the AppContainer profile (HRESULT 0x80070057)", StringComparison.Ordinal))
+    {
+        throw new TestSkippedException($"The Windows host refused AppContainer profile creation during the {stage} check.");
+    }
+    catch (Exception exception) when (
+        exception.ToString().Contains("Windows denied adding an AppContainer grant to directory", StringComparison.Ordinal) ||
+        exception.ToString().Contains("Windows denied removing an AppContainer grant from directory", StringComparison.Ordinal) ||
+        exception.ToString().Contains("Attempted to perform an unauthorized operation", StringComparison.Ordinal))
+    {
+        throw new TestSkippedException($"Windows denied an AppContainer ACL update during the {stage} check. {exception.Message}");
+    }
 }
 
 static async Task VerifyRealMcpProcessAsync(

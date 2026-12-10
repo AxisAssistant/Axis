@@ -351,7 +351,12 @@ public static class AppContainerPluginProcessBroker
         var directoryInfo = new DirectoryInfo(path);
         var security = directoryInfo.GetAccessControl();
         security.AddAccessRule(rule);
-        directoryInfo.SetAccessControl(security);
+        try { directoryInfo.SetAccessControl(security); }
+        catch (UnauthorizedAccessException exception)
+        {
+            throw new UnauthorizedAccessException(
+                $"Windows denied adding an AppContainer grant to directory '{path}': {exception.Message}", exception);
+        }
         return (path, rule);
     }
 
@@ -361,7 +366,12 @@ public static class AppContainerPluginProcessBroker
         var directoryInfo = new DirectoryInfo(path);
         var security = directoryInfo.GetAccessControl();
         security.RemoveAccessRuleSpecific(rule);
-        directoryInfo.SetAccessControl(security);
+        try { directoryInfo.SetAccessControl(security); }
+        catch (UnauthorizedAccessException exception)
+        {
+            throw new UnauthorizedAccessException(
+                $"Windows denied removing an AppContainer grant from directory '{path}': {exception.Message}", exception);
+        }
     }
 
     [StructLayout(LayoutKind.Sequential)]
