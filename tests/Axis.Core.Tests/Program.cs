@@ -105,6 +105,9 @@ var tests = new (string Name, Func<Task> Run)[]
     ("plugin grantable risks are an explicit allowlist", PluginGrantableRisksAreExplicitAllowlist),
     ("plugin permission evaluator rejects invalid arguments", PluginPermissionEvaluatorRejectsInvalidArguments),
     ("plugin resource grants accept only explicit supported scopes", PluginResourceGrantsValidateClosedSet),
+#if WINDOWS
+    ("plugin write grants allow safe sibling folders under LocalAppData", PluginWriteGrantAllowsSiblingFolder),
+#endif
     ("plugin registry persists manifests and explicit resource grants", PluginRegistryPersistsEntries),
     ("execution gateway validates full JSON Schema arguments", GatewayValidatesFullJsonSchema),
     ("execution gateway resolves local JSON Schema anchors and boolean pointers", GatewayResolvesLocalSchemaReferences),
@@ -2419,6 +2422,30 @@ static Task PluginResourceGrantsValidateClosedSet()
     Throws<ArgumentException>(() => PluginResourceGrantEvaluator.Validate([new PluginResourceGrant((PluginResourceKind)999)]));
     return Task.CompletedTask;
 }
+
+#if WINDOWS
+static Task PluginWriteGrantAllowsSiblingFolder()
+{
+    var folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), $"axis-plugin-sibling-{Guid.NewGuid():N}");
+    Directory.CreateDirectory(folder);
+    try
+    {
+        var broker = typeof(Axis.Platform.Windows.AppContainerPluginProcessBroker);
+        var method = broker.GetMethod("EnsureRecoveryStoreIsNotWritableByPlugin", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)
+            ?? throw new InvalidOperationException("Could not locate the broker protected-path validator.");
+        try
+        {
+            method.Invoke(null, new object?[] { new[] { new PluginResourceGrant(PluginResourceKind.DirectoryWrite, folder) } });
+        }
+        catch (System.Reflection.TargetInvocationException exception) when (exception.InnerException is not null)
+        {
+            throw exception.InnerException;
+        }
+    }
+    finally { Directory.Delete(folder); }
+    return Task.CompletedTask;
+}
+#endif
 
 static async Task GatewayValidatesFullJsonSchema()
 {

@@ -81,27 +81,37 @@ public static class AppContainerPluginProcessBroker
         var axisDirectory = Path.GetFullPath(Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Axis"));
         var protectedIdentitySet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        string? axisIdentity = null;
         foreach (var protectedPath in GetGrantPathChain(axisDirectory, includeTarget: true))
         {
             if (!Directory.Exists(protectedPath)) continue;
-            var identity = GetRecoveryDirectoryIdentity(protectedPath);
-            protectedIdentitySet.Add($"{identity.VolumeSerial:X8}:{identity.FileIndexHigh:X8}:{identity.FileIndexLow:X8}");
+            var key = DirectoryIdentityKey(GetRecoveryDirectoryIdentity(protectedPath));
+            protectedIdentitySet.Add(key);
+            if (protectedPath.Equals(axisDirectory, StringComparison.OrdinalIgnoreCase)) axisIdentity = key;
         }
         foreach (var grant in grants.Where(grant => grant.Kind == PluginResourceKind.DirectoryWrite))
         {
             var target = Path.GetFullPath(grant.Target!);
             if (IsSameOrChild(target, axisDirectory) || IsSameOrChild(axisDirectory, target))
                 throw new InvalidOperationException("Plugin write grants cannot overlap Axis's trusted application data directory.");
+            if (!Directory.Exists(target)) continue;
+            var targetIdentity = DirectoryIdentityKey(GetRecoveryDirectoryIdentity(target));
+            // An alias to Axis data or to one of its ancestors must remain protected.
+            if (protectedIdentitySet.Contains(targetIdentity))
+                throw new InvalidOperationException("Plugin write grants cannot overlap Axis's trusted application data directory, including through path aliases.");
+            if (axisIdentity is null) continue;
             foreach (var grantPath in GetGrantPathChain(target, includeTarget: true))
             {
                 if (!Directory.Exists(grantPath)) continue;
-                var identity = GetRecoveryDirectoryIdentity(grantPath);
-                var key = $"{identity.VolumeSerial:X8}:{identity.FileIndexHigh:X8}:{identity.FileIndexLow:X8}";
-                if (protectedIdentitySet.Contains(key))
+                var key = DirectoryIdentityKey(GetRecoveryDirectoryIdentity(grantPath));
+                if (key == axisIdentity)
                     throw new InvalidOperationException("Plugin write grants cannot overlap Axis's trusted application data directory, including through path aliases.");
             }
         }
     }
+
+    private static string DirectoryIdentityKey(RecoveryDirectory identity) =>
+        $"{identity.VolumeSerial:X8}:{identity.FileIndexHigh:X8}:{identity.FileIndexLow:X8}";
 
     private static bool IsSameOrChild(string path, string root)
     {

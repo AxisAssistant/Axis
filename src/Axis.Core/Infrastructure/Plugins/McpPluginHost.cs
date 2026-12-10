@@ -79,6 +79,7 @@ public sealed class McpPluginHost : IPluginHost, IAsyncDisposable
     private readonly object _lifecycleLock = new();
     private readonly Dictionary<string, StartLifecycle> _startLifecycles = new(StringComparer.Ordinal);
     private readonly HashSet<string> _startingPluginIds = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<Task> _retiringCleanups = [];
     private Task? _shutdownTask;
     private bool _disposing;
 
@@ -176,15 +177,19 @@ public sealed class McpPluginHost : IPluginHost, IAsyncDisposable
         await Task.Yield();
         foreach (var start in starts) start.Cancel();
         await Task.WhenAll(starts.Select(start => start.Completion)).ConfigureAwait(false);
-        PluginSession[] sessions;
+        Task[] cleanups;
         lock (_lifecycleLock)
         {
-            sessions = _sessions.Values.ToArray();
+            var sessions = _sessions.Values.ToArray();
             foreach (var session in sessions)
+            {
                 _sessions.TryRemove(new KeyValuePair<string, PluginSession>(session.Manifest.Id, session));
+                _toolSet.RemoveRange(session.RegisteredTools);
+                TrackCleanupLocked(session);
+            }
+            cleanups = _retiringCleanups.ToArray();
         }
-        foreach (var session in sessions) _toolSet.RemoveRange(session.RegisteredTools);
-        foreach (var session in sessions) await session.DisposeFromHostAsync().ConfigureAwait(false);
+        await Task.WhenAll(cleanups).ConfigureAwait(false);
     }
 
     private async Task<ToolResult> StartFromGatewayAsync(JsonElement arguments, CancellationToken cancellationToken)
@@ -324,11 +329,25 @@ public sealed class McpPluginHost : IPluginHost, IAsyncDisposable
         finally { _pendingSessionStops.TryRemove(token, out _); }
     }
 
-    private async Task RetireSessionAsync(PluginSession session)
+    private Task RetireSessionAsync(PluginSession session)
     {
-        if (_sessions.TryRemove(new KeyValuePair<string, PluginSession>(session.Manifest.Id, session)))
-            _toolSet.RemoveRange(session.RegisteredTools);
-        await session.DisposeFromHostAsync().ConfigureAwait(false);
+        lock (_lifecycleLock)
+        {
+            if (_sessions.TryRemove(new KeyValuePair<string, PluginSession>(session.Manifest.Id, session)))
+                _toolSet.RemoveRange(session.RegisteredTools);
+            return TrackCleanupLocked(session);
+        }
+    }
+
+    private Task TrackCleanupLocked(PluginSession session)
+    {
+        var cleanup = session.DisposeFromHostAsync().AsTask();
+        if (_retiringCleanups.Add(cleanup))
+            _ = cleanup.ContinueWith(_ =>
+            {
+                lock (_lifecycleLock) _retiringCleanups.Remove(cleanup);
+            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        return cleanup;
     }
 
     private static void ValidateManifest(PluginManifest manifest)
@@ -596,13 +615,9 @@ public sealed class McpPluginHost : IPluginHost, IAsyncDisposable
         {
             try
             {
-                while (State == PluginState.Running)
-                {
-                    await Task.Delay(TimeSpan.FromSeconds(5), _monitorCancellation.Token).ConfigureAwait(false);
-                    using var pingTimeout = CancellationTokenSource.CreateLinkedTokenSource(_monitorCancellation.Token);
-                    pingTimeout.CancelAfter(TimeSpan.FromSeconds(10));
-                    await client.PingAsync(cancellationToken: pingTimeout.Token).ConfigureAwait(false);
-                }
+                await client.Completion.WaitAsync(_monitorCancellation.Token).ConfigureAwait(false);
+                if (State == PluginState.Running)
+                    await host.RetireSessionAsync(this).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (_monitorCancellation.IsCancellationRequested) { }
             catch
