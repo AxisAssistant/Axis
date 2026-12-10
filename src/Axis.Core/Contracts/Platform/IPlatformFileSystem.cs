@@ -23,7 +23,9 @@ public interface IPlatformFileSystem
     /// swapped for a link after any earlier check therefore cannot redirect the open outside the root; it is refused
     /// with <see cref="RegularFileOpenStatus.LinkDenied"/> (or another rejection). The regular-file check is made on
     /// the opened handle, so a named pipe, device or directory is never read, and opening must not block on a named
-    /// pipe. Components may not be empty, "." or "..". The caller owns <see cref="RegularFileOpenResult.Stream"/>
+    /// pipe. An implementation that cannot open exactly the object it checked may refuse with
+    /// <see cref="RegularFileOpenStatus.DirectoryWritableByOthers"/> when another user could replace the entry in
+    /// between. Components may not be empty, "." or "..". The caller owns <see cref="RegularFileOpenResult.Stream"/>
     /// when the status is <see cref="RegularFileOpenStatus.Opened"/>. Implementations may also throw
     /// <see cref="IOException"/> or <see cref="UnauthorizedAccessException"/>.
     /// </summary>
@@ -37,6 +39,8 @@ public enum RegularFileOpenStatus
     AccessDenied,
     NotRegularFile,
     LinkDenied,
+    /// <summary>Another user could replace the file in its directory, so it is not opened.</summary>
+    DirectoryWritableByOthers,
     Failed
 }
 

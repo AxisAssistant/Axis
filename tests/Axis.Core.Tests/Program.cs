@@ -53,6 +53,9 @@ var tests = new (string Name, Func<Task> Run)[]
     ("SQLite stores refuse a missing data directory instead of creating it", SqliteStoresRefuseMissingDirectory),
     ("platform file system opens only regular files, without following links or blocking on pipes", PlatformFileSystemOpensOnlyRegularFiles),
     ("Linux open flags use each architecture's O_NOFOLLOW and refuse unverified architectures", UnixFileSystemUsesLinuxOpenFlagsPerArchitecture),
+    ("Unix file system rejects devices and pipes before opening them", UnixFileSystemRejectsNonRegularFilesBeforeOpening),
+    ("Unix file system never follows a link swapped in for the file between the check and the open", UnixFileSystemNeverFollowsFinalLinkWhileFileIsSwapped),
+    ("Unix file system refuses files in directories other users could change", UnixFileSystemRefusesFilesOtherUsersCouldReplace),
     ("platform file system refuses linked parent directories and a linked root", PlatformFileSystemRefusesLinkedParentComponents),
     ("Unix file system reads through directories that grant search but not read permission", UnixFileSystemWalksSearchOnlyDirectories),
     ("file tool never reads outside the root while a parent directory is swapped for a link", FileToolNeverReadsOutsideRootWhileParentIsSwapped),
@@ -579,7 +582,7 @@ static async Task PlatformFileSystemOpensOnlyRegularFiles()
         var fileSystem = TestPlatform.FileSystem;
         var regular = Path.Combine(root, "notes.txt");
         await File.WriteAllTextAsync(regular, "hello");
-        Directory.CreateDirectory(Path.Combine(root, "nested", "deeper"));
+        CreateOwnerOnlyDirectory(Path.Combine(root, "nested", "deeper"));
         await File.WriteAllTextAsync(Path.Combine(root, "nested", "deeper", "inner.txt"), "inner");
 
         var opened = fileSystem.OpenRegularFileForRead(root, "notes.txt");
@@ -605,7 +608,9 @@ static async Task PlatformFileSystemOpensOnlyRegularFiles()
             Equal(RegularFileOpenStatus.Failed, fileSystem.OpenRegularFileForRead(root, invalid).Status);
         }
 
-        // The opener itself refuses a final symbolic link (O_NOFOLLOW on macOS and Linux, FILE_OPEN_REPARSE_POINT on Windows).
+        // A final symbolic link is refused. On macOS and Linux the fstatat check before the open refuses it, so this
+        // does not reach the open's own O_NOFOLLOW; UnixFileSystemNeverFollowsFinalLinkWhileFileIsSwapped covers
+        // that. On Windows the open uses FILE_OPEN_REPARSE_POINT.
         var link = Path.Combine(root, "link.txt");
         if (TryCreateSymbolicLink(() => File.CreateSymbolicLink(link, regular)))
             Equal(RegularFileOpenStatus.LinkDenied, fileSystem.OpenRegularFileForRead(root, "link.txt").Status);
@@ -640,7 +645,7 @@ static async Task PlatformFileSystemRefusesLinkedParentComponents()
     {
         var fileSystem = TestPlatform.FileSystem;
         await File.WriteAllTextAsync(Path.Combine(outside, "secret.txt"), "outside the root");
-        Directory.CreateDirectory(Path.Combine(root, "real"));
+        CreateOwnerOnlyDirectory(Path.Combine(root, "real"));
 
         // A parent directory replaced by a link to a directory outside the root, as an attacker would swap it in
         // after the tool's path check. Opening by absolute path would follow it; the root-relative walk must not.
@@ -696,7 +701,7 @@ static async Task UnixFileSystemWalksSearchOnlyDirectories()
     var searchOnly = Path.Combine(root, "search-only");
     try
     {
-        Directory.CreateDirectory(Path.Combine(searchOnly, "inner"));
+        CreateOwnerOnlyDirectory(Path.Combine(searchOnly, "inner"));
         await File.WriteAllTextAsync(Path.Combine(searchOnly, "inner", "notes.txt"), "reachable");
         // Search (execute) permission without read permission: the directory can be passed through but not listed.
         // An absolute-path open reads the file, so the root-relative walk must too.
@@ -724,7 +729,7 @@ static async Task FileToolNeverReadsOutsideRootWhileParentIsSwapped()
     {
         var sub = Path.Combine(root, "sub");
         var parked = Path.Combine(root, "sub-parked");
-        Directory.CreateDirectory(sub);
+        CreateOwnerOnlyDirectory(sub);
         await File.WriteAllTextAsync(Path.Combine(sub, "data.txt"), "inside");
         await File.WriteAllTextAsync(Path.Combine(outside, "data.txt"), "OUTSIDE");
         var probe = Path.Combine(root, "probe");
@@ -830,15 +835,34 @@ static Task UnixFileSystemUsesLinuxOpenFlagsPerArchitecture()
     var x64 = Axis.Platform.Unix.UnixFileSystem.LinuxOpenFlags(System.Runtime.InteropServices.Architecture.X64)!;
     var arm64 = Axis.Platform.Unix.UnixFileSystem.LinuxOpenFlags(System.Runtime.InteropServices.Architecture.Arm64)!;
     Equal(new Axis.Platform.Unix.UnixFileSystem.OpenFlags(
-        NonBlock: 0x0800, NoFollow: 0x20000, Directory: 0x10000, SearchOnly: 0x200000, CloseOnExec: 0x80000, Eloop: 40,
-        StatModeOffset: 24), x64);
+        NonBlock: 0x0800, NoFollow: 0x20000, NoCtty: 0x0100, Directory: 0x10000, SearchOnly: 0x200000,
+        CloseOnExec: 0x80000, AtSymlinkNoFollow: 0x0100, Eloop: 40, StatModeOffset: 24, StatOwnerOffset: 28), x64);
     Equal(new Axis.Platform.Unix.UnixFileSystem.OpenFlags(
-        NonBlock: 0x0800, NoFollow: 0x8000, Directory: 0x4000, SearchOnly: 0x200000, CloseOnExec: 0x80000, Eloop: 40,
-        StatModeOffset: 16), arm64);
+        NonBlock: 0x0800, NoFollow: 0x8000, NoCtty: 0x0100, Directory: 0x4000, SearchOnly: 0x200000,
+        CloseOnExec: 0x80000, AtSymlinkNoFollow: 0x0100, Eloop: 40, StatModeOffset: 16, StatOwnerOffset: 24), arm64);
     // macOS: O_SEARCH is O_EXEC (0x40000000) | O_DIRECTORY.
     Equal(new Axis.Platform.Unix.UnixFileSystem.OpenFlags(
-        NonBlock: 0x0004, NoFollow: 0x0100, Directory: 0x100000, SearchOnly: 0x40000000, CloseOnExec: 0x1000000, Eloop: 62,
-        StatModeOffset: 4), Axis.Platform.Unix.UnixFileSystem.MacOsOpenFlags);
+        NonBlock: 0x0004, NoFollow: 0x0100, NoCtty: 0x20000, Directory: 0x100000, SearchOnly: 0x40000000,
+        CloseOnExec: 0x1000000, AtSymlinkNoFollow: 0x0020, Eloop: 62, StatModeOffset: 4, StatOwnerOffset: 16),
+        Axis.Platform.Unix.UnixFileSystem.MacOsOpenFlags);
+
+    // Pre-open fstatat classification distinguishes regular files, links and all other special file types.
+    True(Axis.Platform.Unix.UnixFileSystem.ClassifyFileMode(0x81A4) is null); // S_IFREG | 0644
+    Equal(RegularFileOpenStatus.LinkDenied, Axis.Platform.Unix.UnixFileSystem.ClassifyFileMode(0xA1FF)); // S_IFLNK
+    foreach (ushort nonRegularMode in new ushort[] { 0x1180, 0x21B6, 0x41ED, 0x61A0, 0xC1ED }) // FIFO, CHR, DIR, BLK, SOCK
+        Equal(RegularFileOpenStatus.NotRegularFile, Axis.Platform.Unix.UnixFileSystem.ClassifyFileMode(nonRegularMode));
+
+    // A file is only opened when no other user can add an entry to its directory: owned by the current user (501
+    // here) or root, with no group or other write bit. Sticky shared directories such as /tmp are refused too.
+    True(Axis.Platform.Unix.UnixFileSystem.IsWritableOnlyByOwner(501, 0x41ED, 501));  // drwxr-xr-x, mine
+    True(Axis.Platform.Unix.UnixFileSystem.IsWritableOnlyByOwner(501, 0x41C0, 501));  // drwx------, mine
+    True(Axis.Platform.Unix.UnixFileSystem.IsWritableOnlyByOwner(0, 0x41ED, 501));    // drwxr-xr-x, root
+    True(Axis.Platform.Unix.UnixFileSystem.IsWritableOnlyByOwner(0, 0x4140, 501));    // dr-xr-----, root
+    True(!Axis.Platform.Unix.UnixFileSystem.IsWritableOnlyByOwner(502, 0x41ED, 501)); // another user's directory
+    True(!Axis.Platform.Unix.UnixFileSystem.IsWritableOnlyByOwner(501, 0x41FD, 501)); // drwxrwxr-x
+    True(!Axis.Platform.Unix.UnixFileSystem.IsWritableOnlyByOwner(501, 0x41EF, 501)); // drwxr-xrwx
+    True(!Axis.Platform.Unix.UnixFileSystem.IsWritableOnlyByOwner(0, 0x43FF, 501));   // drwxrwxrwt, like /tmp
+    True(!Axis.Platform.Unix.UnixFileSystem.IsWritableOnlyByOwner(0, 0x41FD, 501));   // drwxrwxr-x, root
 
     // Architectures without verified values are refused instead of guessed.
     foreach (var other in new[]
@@ -850,6 +874,307 @@ static Task UnixFileSystemUsesLinuxOpenFlagsPerArchitecture()
         True(Axis.Platform.Unix.UnixFileSystem.LinuxOpenFlags(other) is null);
     }
     return Task.CompletedTask;
+}
+
+static async Task UnixFileSystemRejectsNonRegularFilesBeforeOpening()
+{
+    if (OperatingSystem.IsWindows())
+        return;
+
+    var root = NewDirectory();
+    var unreadableFifo = Path.Combine(root, "unreadable.pipe");
+    var unreadableRegular = Path.Combine(root, "unreadable.txt");
+    var sideEffectFifo = Path.Combine(root, "side-effect.pipe");
+    Task? blockedWriter = null;
+    try
+    {
+        var fileSystem = TestPlatform.FileSystem;
+
+        // 1. Real open side-effect check: a writer blocked in open(O_WRONLY) on a FIFO only unblocks when a reader
+        // actually calls open(O_RDONLY). Pre-open fstatat must reject the FIFO without unblocking the writer.
+        await CreateFifoAsync(sideEffectFifo);
+        using var writerEntering = new ManualResetEventSlim(false);
+        blockedWriter = Task.Run(() =>
+        {
+            writerEntering.Set();
+            using var writer = File.Open(sideEffectFifo, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
+        });
+        True(writerEntering.Wait(TimeSpan.FromSeconds(5)));
+
+        // The signal is set just before the writer enters open(2), and nothing reports that it is blocked there. So
+        // keep probing for a full second: a probe only proves something once the writer is waiting, and a probe that
+        // opens the FIFO any time after that releases it.
+        var probeTimer = System.Diagnostics.Stopwatch.StartNew();
+        while (probeTimer.Elapsed < TimeSpan.FromSeconds(1))
+        {
+            var result = fileSystem.OpenRegularFileForRead(root, "side-effect.pipe");
+            Equal(RegularFileOpenStatus.NotRegularFile, result.Status);
+            await Task.Delay(10);
+        }
+        True(!blockedWriter.IsCompleted);
+
+        // Positive control: a real open for read does release the writer, so it was waiting on this FIFO.
+        await ReleaseFifoWriterAsync(sideEffectFifo, blockedWriter);
+        blockedWriter = null;
+
+        // 2. Unreadable FIFO (0000) must return NotRegularFile (from fstatat) rather than AccessDenied (from openat),
+        // while an unreadable regular file still reaches openat and returns AccessDenied for non-root users.
+        await CreateFifoAsync(unreadableFifo);
+        File.SetUnixFileMode(unreadableFifo, UnixFileMode.None);
+        Equal(RegularFileOpenStatus.NotRegularFile, fileSystem.OpenRegularFileForRead(root, "unreadable.pipe").Status);
+
+        await File.WriteAllTextAsync(unreadableRegular, "secret");
+        File.SetUnixFileMode(unreadableRegular, UnixFileMode.None);
+        if (!string.Equals(Environment.UserName, "root", StringComparison.Ordinal))
+            Equal(RegularFileOpenStatus.AccessDenied, fileSystem.OpenRegularFileForRead(root, "unreadable.txt").Status);
+
+        // 3. Dangling symlinks and symlinks to devices are rejected as LinkDenied before opening.
+        File.CreateSymbolicLink(Path.Combine(root, "dangling.txt"), Path.Combine(root, "missing.txt"));
+        Equal(RegularFileOpenStatus.LinkDenied, fileSystem.OpenRegularFileForRead(root, "dangling.txt").Status);
+
+        File.CreateSymbolicLink(Path.Combine(root, "link-to-null"), "/dev/null");
+        Equal(RegularFileOpenStatus.LinkDenied, fileSystem.OpenRegularFileForRead(root, "link-to-null").Status);
+
+        // 4. Real device nodes under /dev (both directly, with "/" as the configured root, and through ReadTextFileTool).
+        Equal(RegularFileOpenStatus.NotRegularFile, fileSystem.OpenRegularFileForRead("/dev", "null").Status);
+        Equal(RegularFileOpenStatus.NotRegularFile,
+            fileSystem.OpenRegularFileForRead("/", Path.Combine("dev", "null")).Status);
+        var devTool = new ReadTextFileTool(["/dev"], fileSystem);
+        var devResult = await devTool.InvokeAsync(Arguments("{\"path\":\"null\"}"), default);
+        True(!devResult.Succeeded);
+        Equal("not_regular_file", devResult.ErrorCode);
+        if (Path.Exists("/dev/tty"))
+            Equal(RegularFileOpenStatus.NotRegularFile, fileSystem.OpenRegularFileForRead("/dev", "tty").Status);
+        if (Path.Exists("/dev/klog"))
+            Equal(RegularFileOpenStatus.NotRegularFile, fileSystem.OpenRegularFileForRead("/dev", "klog").Status);
+    }
+    finally
+    {
+        // Only a writer that is still waiting can be released. If a probe already released it (the failure this test
+        // exists to catch), nothing is waiting and a blocking open for read would never return.
+        if (blockedWriter is { IsCompleted: false })
+        {
+            try
+            {
+                await ReleaseFifoWriterAsync(sideEffectFifo, blockedWriter);
+            }
+            catch (Exception exception) when (exception is TimeoutException or IOException or UnauthorizedAccessException)
+            {
+                // Best-effort cleanup if the test already failed.
+            }
+        }
+        if (Path.Exists(unreadableFifo))
+            File.SetUnixFileMode(unreadableFifo, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        if (File.Exists(unreadableRegular))
+            File.SetUnixFileMode(unreadableRegular, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        Directory.Delete(root, recursive: true);
+    }
+}
+
+static async Task UnixFileSystemRefusesFilesOtherUsersCouldReplace()
+{
+    if (OperatingSystem.IsWindows())
+        return;
+
+    var root = NewDirectory();
+    var folder = Path.Combine(root, "folder");
+    try
+    {
+        var fileSystem = TestPlatform.FileSystem;
+        CreateOwnerOnlyDirectory(folder);
+        await File.WriteAllTextAsync(Path.Combine(folder, "notes.txt"), "inside");
+        var notes = Path.Combine("folder", "notes.txt");
+        var tool = new ReadTextFileTool([root], fileSystem);
+        var readArguments = Arguments(JsonSerializer.Serialize(new { path = notes }));
+        const UnixFileMode ownerAll = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+        const UnixFileMode groupOtherReadSearch = UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+            UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
+
+        // Owned by the current user and writable only by the owner: opened. This also reads st_uid from the real
+        // struct stat, so a wrong owner offset would refuse the file here.
+        File.SetUnixFileMode(folder, ownerAll | groupOtherReadSearch);
+        Equal(RegularFileOpenStatus.Opened, OpenAndClose(fileSystem, root, notes));
+
+        // Writable by the group, by others, or shared with the sticky bit: another user could swap the file for a
+        // named pipe between the check and the open, so it is refused before opening, also through the tool.
+        foreach (var writableByOthers in new[]
+                 {
+                     ownerAll | groupOtherReadSearch | UnixFileMode.GroupWrite,
+                     ownerAll | groupOtherReadSearch | UnixFileMode.OtherWrite,
+                     ownerAll | groupOtherReadSearch | UnixFileMode.GroupWrite | UnixFileMode.OtherWrite | UnixFileMode.StickyBit
+                 })
+        {
+            File.SetUnixFileMode(folder, writableByOthers);
+            Equal(RegularFileOpenStatus.DirectoryWritableByOthers, fileSystem.OpenRegularFileForRead(root, notes).Status);
+            var refused = await tool.InvokeAsync(readArguments, default);
+            True(!refused.Succeeded);
+            Equal("directory_writable_by_others", refused.ErrorCode);
+        }
+        File.SetUnixFileMode(folder, ownerAll | groupOtherReadSearch);
+
+        // Only the directory that holds the file matters: a writable directory above it cannot change its entries.
+        File.SetUnixFileMode(root, ownerAll | groupOtherReadSearch | UnixFileMode.OtherWrite);
+        Equal(RegularFileOpenStatus.Opened, OpenAndClose(fileSystem, root, notes));
+        File.SetUnixFileMode(root, ownerAll | groupOtherReadSearch);
+
+        // A directory owned by root and writable only by root is trusted.
+        var systemDirectory = OperatingSystem.IsMacOS() ? "/private/etc" : "/etc";
+        if (File.Exists(Path.Combine(systemDirectory, "hosts")))
+            Equal(RegularFileOpenStatus.Opened, OpenAndClose(fileSystem, systemDirectory, "hosts"));
+
+        if (OperatingSystem.IsMacOS())
+        {
+            // macOS ACLs are separate from the mode bits. An allow entry that lets anyone add files is refused; a deny
+            // entry (as on ~/Documents) and an entry that only applies to children are not.
+            await ChmodAsync("+a", "everyone allow add_file", folder);
+            Equal(RegularFileOpenStatus.DirectoryWritableByOthers, fileSystem.OpenRegularFileForRead(root, notes).Status);
+            await ChmodAsync("-N", null, folder);
+            // So is one that lets anyone change the folder's permissions or owner: they could then allow themselves
+            // to add files.
+            foreach (var escalation in new[] { "everyone allow writesecurity", "everyone allow chown" })
+            {
+                await ChmodAsync("+a", escalation, folder);
+                Equal(RegularFileOpenStatus.DirectoryWritableByOthers, fileSystem.OpenRegularFileForRead(root, notes).Status);
+                await ChmodAsync("-N", null, folder);
+            }
+            // An entry for the current user grants nothing the owner does not already have.
+            await ChmodAsync("+a", $"user:{Environment.UserName} allow add_file,delete_child,writesecurity", folder);
+            await ChmodAsync("+a", "everyone allow list,search", folder);
+            Equal(RegularFileOpenStatus.Opened, OpenAndClose(fileSystem, root, notes));
+            await ChmodAsync("-N", null, folder);
+            await ChmodAsync("+a", "group:everyone deny delete", folder);
+            await ChmodAsync("+a", "everyone allow add_file,file_inherit,only_inherit", folder);
+            Equal(RegularFileOpenStatus.Opened, OpenAndClose(fileSystem, root, notes));
+            await ChmodAsync("-N", null, folder);
+        }
+    }
+    finally
+    {
+        // Best effort: a cleanup problem must not replace the failure that led here.
+        try
+        {
+            if (OperatingSystem.IsMacOS() && Directory.Exists(folder))
+                await ChmodAsync("-N", null, folder);
+        }
+        catch (Exception)
+        {
+        }
+        Directory.Delete(root, recursive: true);
+    }
+}
+
+static async Task ChmodAsync(string operation, string? entry, string path)
+{
+    var start = new System.Diagnostics.ProcessStartInfo { FileName = "chmod", UseShellExecute = false, CreateNoWindow = true };
+    start.ArgumentList.Add(operation);
+    if (entry is not null)
+        start.ArgumentList.Add(entry);
+    start.ArgumentList.Add(path);
+    using var chmod = System.Diagnostics.Process.Start(start)!;
+    await chmod.WaitForExitAsync();
+    Equal(0, chmod.ExitCode);
+}
+
+// Opens the FIFO for reading so that a writer blocked in open(O_WRONLY) returns. The open runs on another thread with
+// a time limit: a blocking open for read of a FIFO that no writer is opening never returns, and must not hang the run.
+static async Task ReleaseFifoWriterAsync(string fifoPath, Task writer)
+{
+    var release = Task.Run(() =>
+    {
+        using var reader = File.Open(fifoPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+    });
+    await Task.WhenAll(release, writer).WaitAsync(TimeSpan.FromSeconds(5));
+}
+
+static async Task UnixFileSystemNeverFollowsFinalLinkWhileFileIsSwapped()
+{
+    if (OperatingSystem.IsWindows())
+        return;
+
+    var root = NewDirectory();
+    var outside = NewDirectory();
+    using var stop = new CancellationTokenSource();
+    Task swapper = Task.CompletedTask;
+    try
+    {
+        var data = Path.Combine(root, "data.txt");
+        var staged = Path.Combine(root, "data.staged");
+        var outsideFile = Path.Combine(outside, "data.txt");
+        await File.WriteAllTextAsync(data, "inside");
+        await File.WriteAllTextAsync(outsideFile, "OUTSIDE");
+
+        // A real race: one thread keeps replacing root/data.txt, by rename so the name always exists, with a regular
+        // file and then with a link to a file outside the root. The fstatat check before the open refuses a link that
+        // is already there; a link swapped in between that check and the open is refused only by the open's own
+        // O_NOFOLLOW. No read may ever return the outside file.
+        var fileSystem = TestPlatform.FileSystem;
+        var swaps = 0;
+        swapper = Task.Run(() =>
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                File.CreateSymbolicLink(staged, outsideFile);
+                File.Move(staged, data, overwrite: true);
+                File.WriteAllText(staged, "inside");
+                File.Move(staged, data, overwrite: true);
+                Interlocked.Increment(ref swaps);
+            }
+        });
+
+        var insideReads = 0;
+        var linkRefusals = 0;
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        while (!swapper.IsCompleted && elapsed.Elapsed < TimeSpan.FromSeconds(60) &&
+               (elapsed.Elapsed < TimeSpan.FromSeconds(1) || Volatile.Read(ref swaps) < 20 ||
+                insideReads < 20 || linkRefusals < 20))
+        {
+            var result = fileSystem.OpenRegularFileForRead(root, "data.txt");
+            if (result.Status == RegularFileOpenStatus.Opened)
+            {
+                using var reader = new StreamReader(result.Stream!);
+                Equal("inside", await reader.ReadToEndAsync());
+                insideReads++;
+            }
+            else
+            {
+                Equal(RegularFileOpenStatus.LinkDenied, result.Status);
+                linkRefusals++;
+            }
+        }
+        stop.Cancel();
+        await swapper;
+        True(swaps >= 20);
+        True(insideReads >= 20);
+        True(linkRefusals >= 20);
+    }
+    finally
+    {
+        // Stop the swapper before cleaning up, so a failed assertion is reported instead of a cleanup race.
+        stop.Cancel();
+        try
+        {
+            await swapper;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            // The swapper's own failure is reported by the await in the test body.
+        }
+        Directory.Delete(root, recursive: true);
+        Directory.Delete(outside, recursive: true);
+    }
+}
+
+static async Task CreateFifoAsync(string path)
+{
+    using var mkfifo = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+    {
+        FileName = "mkfifo",
+        ArgumentList = { path },
+        UseShellExecute = false,
+        CreateNoWindow = true
+    })!;
+    await mkfifo.WaitForExitAsync();
+    Equal(0, mkfifo.ExitCode);
 }
 
 static async Task FileToolUsesPlatformPathComparison()
@@ -941,7 +1266,7 @@ static async Task FileToolRejectsNonRegularFiles()
     {
         var tool = new ReadTextFileTool([root], TestPlatform.FileSystem);
         var subDir = Path.Combine(root, "subdir");
-        Directory.CreateDirectory(subDir);
+        CreateOwnerOnlyDirectory(subDir);
         var dirResult = await tool.InvokeAsync(Arguments("{\"path\":\"subdir\"}"), default);
         True(!dirResult.Succeeded);
         Equal("not_regular_file", dirResult.ErrorCode);
@@ -2490,8 +2815,18 @@ static string NewDatabasePath()
 static string NewDirectory()
 {
     var path = Path.Combine(Path.GetTempPath(), $"axis-file-{Guid.NewGuid():N}");
-    Directory.CreateDirectory(path);
+    CreateOwnerOnlyDirectory(path);
     return path;
+}
+
+// Creates the directory, and any missing parents, owner-only (0700) on macOS and Linux whatever the umask: the Unix
+// file system refuses to read files from a directory that the group or others can write to.
+static void CreateOwnerOnlyDirectory(string path)
+{
+    if (OperatingSystem.IsWindows())
+        Directory.CreateDirectory(path);
+    else
+        Directory.CreateDirectory(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
 }
 
 static void RemoveDatabase(string path)
