@@ -96,7 +96,7 @@ public static class AppContainerPluginProcessBroker
             !relative.StartsWith(".." + Path.AltDirectorySeparatorChar, StringComparison.Ordinal));
     }
 
-    private static Task<int> RunAsync(PluginBrokerRequest request, CancellationToken cancellationToken)
+    private static async Task<int> RunAsync(PluginBrokerRequest request, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         RecoverAbandonedSandboxes();
@@ -258,13 +258,22 @@ public static class AppContainerPluginProcessBroker
             {
                 if (!TerminateJobObject(job, 125)) _ = TerminateProcess(processInfo.Process, 125);
             });
-            var waitResult = WaitForSingleObject(processInfo.Process, InfiniteWait);
+            var processWait = Task.Run(() => WaitForSingleObject(processInfo.Process, InfiniteWait));
+            var firstCompleted = await Task.WhenAny(processWait, forwardOutput).ConfigureAwait(false);
+            if (firstCompleted == forwardOutput &&
+                await Task.WhenAny(processWait, Task.Delay(TimeSpan.FromSeconds(1))).ConfigureAwait(false) != processWait)
+            {
+                if (!TerminateJobObject(job, 125)) _ = TerminateProcess(processInfo.Process, 125);
+                await forwardOutput.ConfigureAwait(false);
+                throw new InvalidOperationException("The MCP server closed its output stream while the process was still running.");
+            }
+            var waitResult = await processWait.ConfigureAwait(false);
             if (waitResult != 0)
                 throw new InvalidOperationException($"Waiting for the sandboxed plugin failed (Windows error {Marshal.GetLastWin32Error()}).");
             if (!GetExitCodeProcess(processInfo.Process, out var exitCode))
-                return Task.FromResult(126);
+                return 126;
             forwardOutput.GetAwaiter().GetResult();
-            return Task.FromResult(unchecked((int)exitCode));
+            return unchecked((int)exitCode);
         }
         finally
         {
