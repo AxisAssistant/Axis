@@ -125,7 +125,6 @@ public static class AppContainerPluginProcessBroker
         IntPtr environment = IntPtr.Zero;
         IntPtr job = IntPtr.Zero;
         PROCESS_INFORMATION processInfo = default;
-        var stdHandlesClosed = false;
         AnonymousPipeServerStream? childStdoutPipe = null;
         var attributeListInitialized = false;
         var processResumed = false;
@@ -249,11 +248,9 @@ public static class AppContainerPluginProcessBroker
             processResumed = true;
             childStdoutPipe.DisposeLocalCopyOfClientHandle();
 
-            // The MCP server inherited duplicate handles. Close the broker copies so the SDK observes
-            // EOF when the server exits, and so a killed broker cannot keep the pipes alive.
-            foreach (var handle in new[] { stdin, stdout, stderr })
-                _ = CloseHandle(handle);
-            stdHandlesClosed = true;
+            // The child inherited the input handle. Close only the broker's input copy so the child
+            // receives EOF when the SDK closes its side; retain stdout for the bounded relay below.
+            _ = CloseHandle(stdin);
             var forwardOutput = ForwardMcpOutputAsync(childStdoutPipe, Console.OpenStandardOutput(), () =>
             {
                 if (!TerminateJobObject(job, 125)) _ = TerminateProcess(processInfo.Process, 125);
@@ -287,10 +284,6 @@ public static class AppContainerPluginProcessBroker
             childStdoutPipe?.Dispose();
             if (job != IntPtr.Zero)
                 _ = CloseHandle(job);
-            if (!stdHandlesClosed)
-            {
-                // Keep parent std handles open only if process creation failed before ownership transfer.
-            }
             foreach (var access in temporaryAccess.AsEnumerable().Reverse())
             {
                 try { RevokeDirectoryAccess(access); }
