@@ -140,6 +140,7 @@ public sealed class ReadTextFileTool : ITool
         RegularFileOpenStatus.AccessDenied => ToolResult.Failure("access_denied", "The process does not have access to this file."),
         RegularFileOpenStatus.NotRegularFile => ToolResult.Failure("not_regular_file", "Only regular files can be read by this tool."),
         RegularFileOpenStatus.LinkDenied => ToolResult.Failure("reparse_point_denied", "Symbolic links and junctions are not followed by this tool."),
+        RegularFileOpenStatus.DirectoryWritableByOthers => ToolResult.Failure("directory_writable_by_others", "The file's folder can be changed by other users, so the file is not read."),
         _ => ToolResult.Failure("read_failed", "The file could not be read.")
     };
 }
