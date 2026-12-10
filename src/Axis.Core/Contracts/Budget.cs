@@ -118,6 +118,9 @@ public interface IBudgetGate
     /// <summary>
     /// Must be called before every external AI call. The call may be made only when the result
     /// <see cref="BudgetAuthorization.IsAllowed"/>; an allowed call is recorded here, before it is made.
+    /// A recorded call is never taken back, even if the adapter then fails before reaching the provider: counting
+    /// too much only causes an extra confirmation, while a way to remove records could be used to count too little.
+    /// After such a failure, report (0, 0) with <see cref="RecordActualUsage"/> so no cost stays on the record.
     /// </summary>
     Task<BudgetAuthorization> AuthorizeAsync(BudgetRequest request, IBudgetApproval approval, CancellationToken cancellationToken);
 
@@ -138,6 +141,11 @@ public interface IBudgetStore
     bool RemovePlan(string provider);
 
     IReadOnlyList<BudgetPrice> ListPrices();
+
+    /// <summary>
+    /// Saves the price and gives a cost to earlier calls of this model whose cost was unknown but whose token
+    /// counts are known. Costs that are already recorded stay as they are.
+    /// </summary>
     void SetPrice(BudgetPrice price);
     bool RemovePrice(string provider, string model);
 
@@ -155,6 +163,14 @@ public interface IBudgetStore
 
     /// <summary>Totals of the calls that match every filter given; a null filter matches everything.</summary>
     BudgetUsageTotals GetTotals(DateTimeOffset? sinceUtc, long? taskId, string? provider);
+}
+
+/// <summary>The largest values the budget accepts. They keep every cost and total well inside the range of decimal.</summary>
+public static class BudgetBounds
+{
+    public const long MaxCalls = 1_000_000_000;
+    public const decimal MaxYen = 1_000_000_000_000m;
+    public const long MaxTokens = 1_000_000_000_000;
 }
 
 /// <summary>

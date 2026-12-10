@@ -12,9 +12,6 @@ namespace Axis.Core.Infrastructure.Budget;
 public sealed class SqliteBudgetStore : IBudgetStore
 {
     private const int CurrentSchemaVersion = 1;
-    public const long MaxCalls = 1_000_000_000;
-    public const decimal MaxYen = 1_000_000_000_000m;
-    public const long MaxTokens = 1_000_000_000_000;
     private readonly string _connectionString;
 
     public SqliteBudgetStore(string databasePath)
@@ -99,8 +96,8 @@ public sealed class SqliteBudgetStore : IBudgetStore
         var provider = BudgetNames.Normalize(plan.Provider, "provider");
         if (plan.Period is not (BudgetPeriod.Day or BudgetPeriod.Week or BudgetPeriod.Month))
             throw new ArgumentException("A plan period must be day, week or month.");
-        if (plan.CallsAtFullUsage is < 1 or > MaxCalls)
-            throw new ArgumentException($"The number of calls that count as 100% must be between 1 and {MaxCalls}.");
+        if (plan.CallsAtFullUsage is < 1 or > BudgetBounds.MaxCalls)
+            throw new ArgumentException($"The number of calls that count as 100% must be between 1 and {BudgetBounds.MaxCalls}.");
 
         using var connection = Open();
         using var command = connection.CreateCommand();
@@ -153,11 +150,15 @@ public sealed class SqliteBudgetStore : IBudgetStore
         ArgumentNullException.ThrowIfNull(price);
         var provider = BudgetNames.Normalize(price.Provider, "provider");
         var model = BudgetNames.Normalize(price.Model, "model");
-        if (price.InputYenPerMillionTokens is < 0 or > MaxYen || price.OutputYenPerMillionTokens is < 0 or > MaxYen)
-            throw new ArgumentException($"Prices must be between 0 and {MaxYen} yen per 1M tokens.");
+        if (price.InputYenPerMillionTokens is < 0 or > BudgetBounds.MaxYen || price.OutputYenPerMillionTokens is < 0 or > BudgetBounds.MaxYen)
+            throw new ArgumentException($"Prices must be between 0 and {BudgetBounds.MaxYen} yen per 1M tokens.");
 
+        var normalized = new BudgetPrice(provider, model, price.InputYenPerMillionTokens, price.OutputYenPerMillionTokens);
+        var now = FormatTimestamp(DateTimeOffset.UtcNow);
         using var connection = Open();
+        using var transaction = connection.BeginTransaction();
         using var command = connection.CreateCommand();
+        command.Transaction = transaction;
         command.CommandText = """
             INSERT INTO budget_prices (provider, model, input_yen_per_mtok, output_yen_per_mtok, updated_utc)
             VALUES ($provider, $model, $input, $output, $now)
@@ -170,8 +171,44 @@ public sealed class SqliteBudgetStore : IBudgetStore
         command.Parameters.AddWithValue("$model", model);
         command.Parameters.AddWithValue("$input", FormatDecimal(price.InputYenPerMillionTokens));
         command.Parameters.AddWithValue("$output", FormatDecimal(price.OutputYenPerMillionTokens));
-        command.Parameters.AddWithValue("$now", FormatTimestamp(DateTimeOffset.UtcNow));
+        command.Parameters.AddWithValue("$now", now);
         command.ExecuteNonQuery();
+        FillUnknownCosts(connection, transaction, normalized, now);
+        transaction.Commit();
+    }
+
+    /// <summary>
+    /// Calls recorded before the model had a price have no cost. Once their token counts are known, the new price
+    /// gives them one, so they stop being left out of yen totals. A cost that is already recorded is never changed.
+    /// </summary>
+    private static void FillUnknownCosts(SqliteConnection connection, SqliteTransaction transaction, BudgetPrice price, string now)
+    {
+        var pending = new List<(long Id, long Input, long Output)>();
+        using (var select = connection.CreateCommand())
+        {
+            select.Transaction = transaction;
+            select.CommandText = """
+                SELECT id, input_tokens, output_tokens FROM budget_usage
+                WHERE provider = $provider AND model = $model
+                  AND cost_yen IS NULL AND input_tokens IS NOT NULL AND output_tokens IS NOT NULL;
+                """;
+            select.Parameters.AddWithValue("$provider", price.Provider);
+            select.Parameters.AddWithValue("$model", price.Model);
+            using var reader = select.ExecuteReader();
+            while (reader.Read())
+                pending.Add((reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2)));
+        }
+
+        foreach (var (id, input, output) in pending)
+        {
+            using var update = connection.CreateCommand();
+            update.Transaction = transaction;
+            update.CommandText = "UPDATE budget_usage SET cost_yen = $cost, updated_utc = $now WHERE id = $id;";
+            update.Parameters.AddWithValue("$cost", FormatDecimal(price.CostYen(input, output)));
+            update.Parameters.AddWithValue("$now", now);
+            update.Parameters.AddWithValue("$id", id);
+            update.ExecuteNonQuery();
+        }
     }
 
     public bool RemovePrice(string provider, string model)
@@ -305,20 +342,20 @@ public sealed class SqliteBudgetStore : IBudgetStore
             throw new ArgumentException("Call and yen limits apply to every provider and take no provider name.");
         if (limit.Unit == BudgetUnit.Calls)
         {
-            if (limit.Amount is < 0 or > MaxCalls || limit.Amount != decimal.Truncate(limit.Amount))
-                throw new ArgumentException($"A call limit must be a whole number between 0 and {MaxCalls}.");
+            if (limit.Amount is < 0 or > BudgetBounds.MaxCalls || limit.Amount != decimal.Truncate(limit.Amount))
+                throw new ArgumentException($"A call limit must be a whole number between 0 and {BudgetBounds.MaxCalls}.");
         }
-        else if (limit.Amount is < 0 or > MaxYen)
+        else if (limit.Amount is < 0 or > BudgetBounds.MaxYen)
         {
-            throw new ArgumentException($"A yen limit must be between 0 and {MaxYen}.");
+            throw new ArgumentException($"A yen limit must be between 0 and {BudgetBounds.MaxYen}.");
         }
         return limit;
     }
 
     private static void ValidateUsageNumbers(long? inputTokens, long? outputTokens, decimal? costYen)
     {
-        if (inputTokens is < 0 or > MaxTokens || outputTokens is < 0 or > MaxTokens)
-            throw new ArgumentException($"Token counts must be between 0 and {MaxTokens}.");
+        if (inputTokens is < 0 or > BudgetBounds.MaxTokens || outputTokens is < 0 or > BudgetBounds.MaxTokens)
+            throw new ArgumentException($"Token counts must be between 0 and {BudgetBounds.MaxTokens}.");
         if (costYen is < 0)
             throw new ArgumentException("A cost cannot be negative.");
     }

@@ -1,3 +1,4 @@
+using System.Data.Common;
 using System.Globalization;
 using System.Text;
 using Axis.Core.Contracts;
@@ -18,19 +19,20 @@ public sealed class BudgetCommandHandler(IBudgetStore store, BudgetGate gate)
         if (string.IsNullOrWhiteSpace(input))
             return false;
         var trimmed = input.Trim();
-        return trimmed.Equals("/budget", StringComparison.OrdinalIgnoreCase) ||
-               trimmed.StartsWith("/budget ", StringComparison.OrdinalIgnoreCase);
+        return trimmed.StartsWith(CommandName, StringComparison.OrdinalIgnoreCase) &&
+               (trimmed.Length == CommandName.Length || char.IsWhiteSpace(trimmed[CommandName.Length]));
     }
 
     public string Handle(string input)
     {
-        var parts = input.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        if (parts.Length == 1)
-            return FormatStatus();
-
-        var args = parts[2..];
+        // Split on any whitespace, so a pasted tab separates words like a space does.
+        var parts = input.Trim().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
         try
         {
+            if (parts.Length == 1)
+                return FormatStatus();
+
+            var args = parts[2..];
             return parts[1].ToLowerInvariant() switch
             {
                 "set" => SetLimit(args),
@@ -45,6 +47,11 @@ public sealed class BudgetCommandHandler(IBudgetStore store, BudgetGate gate)
         {
             // Validation messages from the store are fixed Axis text.
             return exception.Message;
+        }
+        catch (DbException exception)
+        {
+            // A locked, full or damaged budget.db must not end the session (background tasks may be running).
+            return $"The budget database could not be used: {TaskNotificationFormatter.SanitizeSingleLine(exception.Message, "unknown error")}";
         }
     }
 
@@ -235,6 +242,8 @@ public sealed class BudgetCommandHandler(IBudgetStore store, BudgetGate gate)
     /// <summary>Plain digits with an optional decimal point: no sign, exponent, or thousands separator.</summary>
     private static bool TryParseAmount(string text, out decimal amount) =>
         decimal.TryParse(text, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out amount);
+
+    private const string CommandName = "/budget";
 
     private const string SetUsage =
         "Usage:\n" +

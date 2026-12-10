@@ -24,6 +24,11 @@ internal static class BudgetTests
         ("budget: a yen limit asks for confirmation when the estimated cost would exceed it", YenLimitUsesEstimatedCost),
         ("budget: with a yen limit set, a call whose cost cannot be estimated cannot skip confirmation", UnknownCostRequiresConfirmationUnderYenLimit),
         ("budget: actual usage reported after the call updates the recorded tokens and cost", ActualUsageUpdatesRecord),
+        ("budget: earlier calls with unknown cost keep a yen limit asking until their cost is known", UnknownCostInWindowKeepsYenLimitAsking),
+        ("budget: setting a price fills in unknown costs, and new token counts never keep a stale cost", PriceFillsUnknownCostsAndStaleCostIsDropped),
+        ("budget: token counts over the allowed range are rejected before the user is asked", OversizedTokenCountsAreRejectedBeforeAsking),
+        ("budget: periods start at the first local midnight when a clock change repeats or skips it", WindowStartHandlesClockChanges),
+        ("budget: a database error during /budget is reported instead of ending the session", CommandHandlerReportsDatabaseErrors),
         ("budget: plan usage is estimated from call counts and its limit requires confirmation", PlanPercentIsEstimatedFromCalls),
         ("budget: day, week, month and per-task limits count only usage inside their own period", PeriodsCountOnlyTheirOwnWindow),
         ("budget: concurrent calls cannot pass a limit together without confirmation", ConcurrentCallsCannotExceedLimit),
@@ -118,7 +123,8 @@ internal static class BudgetTests
         var noTokens = new BudgetRequest("codex", "gpt-x");
 
         // Without a yen limit, a call with unknown cost is only counted.
-        Equal(BudgetAuthorizationOutcome.Allowed, (await gate.AuthorizeAsync(noTokens, deny, CancellationToken.None)).Outcome);
+        var first = await gate.AuthorizeAsync(noTokens, deny, CancellationToken.None);
+        Equal(BudgetAuthorizationOutcome.Allowed, first.Outcome);
         Equal(1L, store.GetTotals(null, null, null).UnknownCostCalls);
 
         store.SetLimit(BudgetLimit.ForYen(BudgetPeriod.Month, 1_000_000m));
@@ -139,10 +145,143 @@ internal static class BudgetTests
         Equal(3, deny.Requests.Count);
         Equal(1L, store.GetTotals(null, null, null).Calls);
 
-        // With both known, the tiny call fits the limit and goes through.
+        // With both known, the tiny call fits the limit and goes through (once the first call's cost is known too).
+        gate.RecordActualUsage(first.UsageId!.Value, new BudgetActualUsage(10, 10));
         var known = new BudgetRequest("codex", "gpt-x", EstimatedInputTokens: 10, EstimatedOutputTokens: 10);
         Equal(BudgetAuthorizationOutcome.Allowed, (await gate.AuthorizeAsync(known, deny, CancellationToken.None)).Outcome);
     });
+
+    private static Task UnknownCostInWindowKeepsYenLimitAsking() => WithBudget(async (store, gate, _) =>
+    {
+        store.SetPrice(new BudgetPrice("openai", "gpt-x", 1m, 1m));
+        store.SetLimit(BudgetLimit.ForYen(BudgetPeriod.Month, 1_000_000m));
+        var priced = new BudgetRequest("openai", "gpt-x", EstimatedInputTokens: 10, EstimatedOutputTokens: 10);
+
+        // The user approves one call whose cost is unknown (no price for this model).
+        var unknown = await gate.AuthorizeAsync(new BudgetRequest("codex", "gpt-y"), new RecordingBudgetApproval(true), CancellationToken.None);
+        Equal(BudgetAuthorizationOutcome.AllowedOnceByUser, unknown.Outcome);
+
+        // Its cost is not 0 yen: the total for the month is not known, so a priced call cannot pass silently.
+        var deny = new RecordingBudgetApproval(approved: false);
+        Equal(BudgetAuthorizationOutcome.Denied, (await gate.AuthorizeAsync(priced, deny, CancellationToken.None)).Outcome);
+        var reason = deny.Requests.Single().Reasons.Single();
+        Equal(BudgetConfirmationKind.CostUnknown, reason.Kind);
+        Assert(reason.Text.Contains("1 earlier call", StringComparison.Ordinal), $"The reason names the earlier calls. Got: {reason.Text}");
+
+        // Tokens alone do not help while there is still no price.
+        gate.RecordActualUsage(unknown.UsageId!.Value, new BudgetActualUsage(5_000_000, 0));
+        Equal(BudgetAuthorizationOutcome.Denied, (await gate.AuthorizeAsync(priced, deny, CancellationToken.None)).Outcome);
+
+        // Once the user enters the price, the cost is filled in and counted (5M tokens at 100 yen per 1M = 500 yen).
+        store.SetPrice(new BudgetPrice("codex", "gpt-y", 100m, 100m));
+        Equal(500m, store.GetUsage(unknown.UsageId.Value)!.CostYen);
+        Equal(BudgetAuthorizationOutcome.Allowed, (await gate.AuthorizeAsync(priced, deny, CancellationToken.None)).Outcome);
+        store.SetLimit(BudgetLimit.ForYen(BudgetPeriod.Month, 500m));
+        Equal(BudgetAuthorizationOutcome.Denied, (await gate.AuthorizeAsync(priced, deny, CancellationToken.None)).Outcome);
+        Equal(BudgetConfirmationKind.LimitReached, deny.Requests[^1].Reasons.Single().Kind);
+    });
+
+    private static Task PriceFillsUnknownCostsAndStaleCostIsDropped() => WithBudget(async (store, gate, _) =>
+    {
+        var approval = new RecordingBudgetApproval(approved: true);
+        store.SetPrice(new BudgetPrice("openai", "gpt-x", 100m, 200m));
+        var estimated = await gate.AuthorizeAsync(new BudgetRequest("openai", "gpt-x", EstimatedInputTokens: 1_000_000, EstimatedOutputTokens: 1_000_000), approval, CancellationToken.None);
+        Equal(300m, store.GetUsage(estimated.UsageId!.Value)!.CostYen);
+
+        // A later price change fills in only costs that were unknown; a cost that was already recorded is history.
+        store.SetPrice(new BudgetPrice("openai", "gpt-x", 1000m, 2000m));
+        Equal(300m, store.GetUsage(estimated.UsageId.Value)!.CostYen);
+
+        // The price is removed, then the real token counts arrive: the old estimate no longer describes this call.
+        store.RemovePrice("openai", "gpt-x");
+        gate.RecordActualUsage(estimated.UsageId.Value, new BudgetActualUsage(10_000, 5_000));
+        var updated = store.GetUsage(estimated.UsageId.Value)!;
+        Equal(10_000L, updated.InputTokens);
+        Assert(updated.CostYen is null, $"A cost computed from other token counts must not be kept. Got: {updated.CostYen}");
+
+        // Reporting the same counts again, still with no price, keeps whatever is recorded.
+        var kept = await gate.AuthorizeAsync(new BudgetRequest("codex", "gpt-x", EstimatedInputTokens: 2_000_000, EstimatedOutputTokens: 0), approval, CancellationToken.None);
+        store.SetPrice(new BudgetPrice("codex", "gpt-x", 50m, 50m));
+        Equal(100m, store.GetUsage(kept.UsageId!.Value)!.CostYen);
+        store.RemovePrice("codex", "gpt-x");
+        gate.RecordActualUsage(kept.UsageId.Value, new BudgetActualUsage(2_000_000, 0));
+        Equal(100m, store.GetUsage(kept.UsageId.Value)!.CostYen);
+    });
+
+    private static Task OversizedTokenCountsAreRejectedBeforeAsking() => WithBudget(async (store, gate, _) =>
+    {
+        store.SetLimit(BudgetLimit.ForCalls(BudgetPeriod.Day, 0));
+        store.SetPrice(new BudgetPrice("codex", "gpt-x", BudgetBounds.MaxYen, BudgetBounds.MaxYen));
+        var approve = new RecordingBudgetApproval(approved: true);
+
+        await ThrowsAsync<ArgumentException>(() => gate.AuthorizeAsync(
+            new BudgetRequest("codex", "gpt-x", EstimatedInputTokens: 1, EstimatedOutputTokens: long.MaxValue), approve, CancellationToken.None));
+        await ThrowsAsync<ArgumentException>(() => gate.AuthorizeAsync(
+            new BudgetRequest("codex", "gpt-x", EstimatedInputTokens: BudgetBounds.MaxTokens + 1, EstimatedOutputTokens: 1), approve, CancellationToken.None));
+        Equal(0, approve.Requests.Count);
+        Equal(0L, store.GetTotals(null, null, null).Calls);
+
+        // The largest allowed values still work: the cost fits and the call is recorded after approval.
+        var largest = await gate.AuthorizeAsync(
+            new BudgetRequest("codex", "gpt-x", EstimatedInputTokens: BudgetBounds.MaxTokens, EstimatedOutputTokens: BudgetBounds.MaxTokens), approve, CancellationToken.None);
+        Equal(BudgetAuthorizationOutcome.AllowedOnceByUser, largest.Outcome);
+        Throws<ArgumentException>(() => gate.RecordActualUsage(largest.UsageId!.Value, new BudgetActualUsage(long.MaxValue, 0)));
+    });
+
+    private static Task WindowStartHandlesClockChanges()
+    {
+        // UTC-5 with one hour of daylight time. It starts on the second Sunday of March at 00:00 (clocks jump to
+        // 01:00, so that day has no midnight) and ends on the first Sunday of November at 01:00 (clocks go back to
+        // 00:00, so that day has two midnights).
+        var rule = TimeZoneInfo.AdjustmentRule.CreateAdjustmentRule(
+            DateTime.MinValue.Date,
+            DateTime.MaxValue.Date,
+            TimeSpan.FromHours(1),
+            TimeZoneInfo.TransitionTime.CreateFloatingDateRule(new DateTime(1, 1, 1, 0, 0, 0), 3, 2, DayOfWeek.Sunday),
+            TimeZoneInfo.TransitionTime.CreateFloatingDateRule(new DateTime(1, 1, 1, 1, 0, 0), 11, 1, DayOfWeek.Sunday));
+        var zone = TimeZoneInfo.CreateCustomTimeZone("Test/MidnightChange", TimeSpan.FromHours(-5), "Test", "Standard", "Daylight", [rule]);
+
+        // 2026-11-01: the first 00:00 is daylight time (UTC-4), so the day starts at 04:00 UTC, not 05:00.
+        var fallBack = new DateTimeOffset(2026, 11, 1, 4, 0, 0, TimeSpan.Zero);
+        Equal(fallBack, BudgetWindow.StartUtc(BudgetPeriod.Day, new DateTimeOffset(2026, 11, 1, 4, 30, 0, TimeSpan.Zero), zone));
+        Equal(fallBack, BudgetWindow.StartUtc(BudgetPeriod.Day, new DateTimeOffset(2026, 11, 1, 18, 0, 0, TimeSpan.Zero), zone));
+        Equal(fallBack, BudgetWindow.StartUtc(BudgetPeriod.Month, new DateTimeOffset(2026, 11, 20, 18, 0, 0, TimeSpan.Zero), zone));
+
+        // 2026-03-08: 00:00 does not exist; the day starts at 01:00 daylight time = 05:00 UTC.
+        Equal(new DateTimeOffset(2026, 3, 8, 5, 0, 0, TimeSpan.Zero),
+            BudgetWindow.StartUtc(BudgetPeriod.Day, new DateTimeOffset(2026, 3, 8, 15, 0, 0, TimeSpan.Zero), zone));
+        return Task.CompletedTask;
+    }
+
+    private static Task CommandHandlerReportsDatabaseErrors()
+    {
+        var directory = CreateTempDirectory();
+        try
+        {
+            var path = Path.Combine(directory, "budget.db");
+            var store = new SqliteBudgetStore(path);
+            var handler = new BudgetCommandHandler(store, new BudgetGate(store));
+            using (var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString()))
+            {
+                connection.Open();
+                using var command = connection.CreateCommand();
+                command.CommandText = "DROP TABLE budget_limits;";
+                command.ExecuteNonQuery();
+            }
+
+            foreach (var input in new[] { "/budget", "/budget set calls day 3", "/budget clear calls day" })
+            {
+                var reply = handler.Handle(input);
+                Assert(reply.StartsWith("The budget database could not be used", StringComparison.Ordinal), $"'{input}' should report the database error. Got: {reply}");
+                Equal(1, reply.Split('\n').Length);
+            }
+        }
+        finally
+        {
+            CleanupDirectory(directory);
+        }
+        return Task.CompletedTask;
+    }
 
     private static Task ActualUsageUpdatesRecord() => WithBudget(async (store, gate, _) =>
     {
@@ -353,6 +492,11 @@ internal static class BudgetTests
         Assert(!BudgetCommandHandler.CanHandle("please run /budget set calls day 3"), "Text that only mentions the command is not handled.");
 
         Assert(handler.Handle("/budget").Contains("No budget limits are set", StringComparison.Ordinal), "The default is no limit.");
+
+        // A tab or several spaces between the words is still the command, not chat text for the model.
+        Assert(BudgetCommandHandler.CanHandle("/budget\tset calls day 9"), "A tab after /budget is still the command.");
+        handler.Handle("/budget\tset  calls\tday 9");
+        Equal(9m, store.ListLimits().Single().Amount);
 
         handler.Handle("/budget set calls day 3");
         handler.Handle("/budget set yen month 3000");

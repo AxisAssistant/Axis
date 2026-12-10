@@ -21,7 +21,11 @@ public static class BudgetWindow
         // Where a clock change skips midnight, the day starts at the first time that exists.
         while (timeZone.IsInvalidTime(start))
             start = start.AddMinutes(30);
-        return new DateTimeOffset(start, timeZone.GetUtcOffset(start)).ToUniversalTime();
+        // Where a clock change repeats midnight, the day starts at the first of the two (the larger UTC offset).
+        var offset = timeZone.IsAmbiguousTime(start)
+            ? timeZone.GetAmbiguousTimeOffsets(start).Max()
+            : timeZone.GetUtcOffset(start);
+        return new DateTimeOffset(start, offset).ToUniversalTime();
     }
 }
 
@@ -74,8 +78,7 @@ public sealed class BudgetGate(IBudgetStore store, TimeProvider? timeProvider = 
     public void RecordActualUsage(long usageId, BudgetActualUsage actual)
     {
         ArgumentNullException.ThrowIfNull(actual);
-        if (actual.InputTokens is < 0 || actual.OutputTokens is < 0)
-            throw new ArgumentException("Token counts cannot be negative.");
+        ValidateTokens(actual.InputTokens, actual.OutputTokens);
 
         lock (_sync)
         {
@@ -83,9 +86,13 @@ public sealed class BudgetGate(IBudgetStore store, TimeProvider? timeProvider = 
             var input = actual.InputTokens ?? usage.InputTokens;
             var output = actual.OutputTokens ?? usage.OutputTokens;
             // The cost uses the price at the time it becomes known and is then kept, so later price edits do not rewrite history.
-            var cost = input.HasValue && output.HasValue && FindPrice(usage.Provider, usage.Model) is { } price
-                ? price.CostYen(input.Value, output.Value)
-                : usage.CostYen;
+            // Without a price, a cost worked out from other token counts no longer describes this call: it becomes
+            // unknown, and SqliteBudgetStore.SetPrice fills it in when the user enters a price.
+            decimal? cost;
+            if (input.HasValue && output.HasValue && FindPrice(usage.Provider, usage.Model) is { } price)
+                cost = price.CostYen(input.Value, output.Value);
+            else
+                cost = input == usage.InputTokens && output == usage.OutputTokens ? usage.CostYen : null;
             _store.UpdateUsage(usageId, input, output, cost);
         }
     }
@@ -199,6 +206,16 @@ public sealed class BudgetGate(IBudgetStore store, TimeProvider? timeProvider = 
                 continue;
             }
 
+            if (totals.UnknownCostCalls > 0)
+            {
+                // A call with unknown cost is not a call that cost 0 yen. Until its cost is known, the total may
+                // already be over the limit, so every call in the same period asks first.
+                reasons.Add(new(BudgetConfirmationKind.CostUnknown, limit,
+                    $"Yen limit per {PeriodName(period)}: {totals.UnknownCostCalls} earlier call(s) in this {PeriodName(period)} have unknown cost, " +
+                    $"so the {FormatYen(totals.KnownCostYen)} yen total may already be over the {FormatYen(limit.Amount)} yen limit."));
+                continue;
+            }
+
             if (totals.KnownCostYen >= limit.Amount || totals.KnownCostYen + estimate > limit.Amount)
                 reasons.Add(new(BudgetConfirmationKind.LimitReached, limit,
                     $"Yen limit per {PeriodName(period)}: {FormatYen(totals.KnownCostYen)} yen used, and about {FormatYen(estimate)} yen for this call " +
@@ -230,13 +247,19 @@ public sealed class BudgetGate(IBudgetStore store, TimeProvider? timeProvider = 
 
     private static BudgetRequest Normalize(BudgetRequest request)
     {
-        if (request.EstimatedInputTokens is < 0 || request.EstimatedOutputTokens is < 0)
-            throw new ArgumentException("Estimated token counts cannot be negative.");
+        // Checked before anything is evaluated or asked, so the user is never asked about a call that cannot be recorded.
+        ValidateTokens(request.EstimatedInputTokens, request.EstimatedOutputTokens);
         return request with
         {
             Provider = BudgetNames.Normalize(request.Provider, "provider"),
             Model = BudgetNames.Normalize(request.Model, "model")
         };
+    }
+
+    private static void ValidateTokens(long? inputTokens, long? outputTokens)
+    {
+        if (inputTokens is < 0 or > BudgetBounds.MaxTokens || outputTokens is < 0 or > BudgetBounds.MaxTokens)
+            throw new ArgumentException($"Token counts must be between 0 and {BudgetBounds.MaxTokens}.");
     }
 
     internal static string PeriodName(BudgetPeriod period) => period switch
