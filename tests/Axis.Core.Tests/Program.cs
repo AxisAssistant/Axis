@@ -40,6 +40,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Linux open flags use each architecture's O_NOFOLLOW and refuse unverified architectures", UnixFileSystemUsesLinuxOpenFlagsPerArchitecture),
     ("Unix file system rejects devices and pipes before opening them", UnixFileSystemRejectsNonRegularFilesBeforeOpening),
     ("Unix file system never follows a link swapped in for the file between the check and the open", UnixFileSystemNeverFollowsFinalLinkWhileFileIsSwapped),
+    ("Unix file system refuses files in directories other users could change", UnixFileSystemRefusesFilesOtherUsersCouldReplace),
     ("platform file system refuses linked parent directories and a linked root", PlatformFileSystemRefusesLinkedParentComponents),
     ("Unix file system reads through directories that grant search but not read permission", UnixFileSystemWalksSearchOnlyDirectories),
     ("file tool never reads outside the root while a parent directory is swapped for a link", FileToolNeverReadsOutsideRootWhileParentIsSwapped),
@@ -787,14 +788,14 @@ static Task UnixFileSystemUsesLinuxOpenFlagsPerArchitecture()
     var arm64 = Axis.Platform.Unix.UnixFileSystem.LinuxOpenFlags(System.Runtime.InteropServices.Architecture.Arm64)!;
     Equal(new Axis.Platform.Unix.UnixFileSystem.OpenFlags(
         NonBlock: 0x0800, NoFollow: 0x20000, NoCtty: 0x0100, Directory: 0x10000, SearchOnly: 0x200000,
-        CloseOnExec: 0x80000, AtSymlinkNoFollow: 0x0100, Eloop: 40, StatModeOffset: 24), x64);
+        CloseOnExec: 0x80000, AtSymlinkNoFollow: 0x0100, Eloop: 40, StatModeOffset: 24, StatOwnerOffset: 28), x64);
     Equal(new Axis.Platform.Unix.UnixFileSystem.OpenFlags(
         NonBlock: 0x0800, NoFollow: 0x8000, NoCtty: 0x0100, Directory: 0x4000, SearchOnly: 0x200000,
-        CloseOnExec: 0x80000, AtSymlinkNoFollow: 0x0100, Eloop: 40, StatModeOffset: 16), arm64);
+        CloseOnExec: 0x80000, AtSymlinkNoFollow: 0x0100, Eloop: 40, StatModeOffset: 16, StatOwnerOffset: 24), arm64);
     // macOS: O_SEARCH is O_EXEC (0x40000000) | O_DIRECTORY.
     Equal(new Axis.Platform.Unix.UnixFileSystem.OpenFlags(
         NonBlock: 0x0004, NoFollow: 0x0100, NoCtty: 0x20000, Directory: 0x100000, SearchOnly: 0x40000000,
-        CloseOnExec: 0x1000000, AtSymlinkNoFollow: 0x0020, Eloop: 62, StatModeOffset: 4),
+        CloseOnExec: 0x1000000, AtSymlinkNoFollow: 0x0020, Eloop: 62, StatModeOffset: 4, StatOwnerOffset: 16),
         Axis.Platform.Unix.UnixFileSystem.MacOsOpenFlags);
 
     // Pre-open fstatat classification distinguishes regular files, links and all other special file types.
@@ -802,6 +803,18 @@ static Task UnixFileSystemUsesLinuxOpenFlagsPerArchitecture()
     Equal(RegularFileOpenStatus.LinkDenied, Axis.Platform.Unix.UnixFileSystem.ClassifyFileMode(0xA1FF)); // S_IFLNK
     foreach (ushort nonRegularMode in new ushort[] { 0x1180, 0x21B6, 0x41ED, 0x61A0, 0xC1ED }) // FIFO, CHR, DIR, BLK, SOCK
         Equal(RegularFileOpenStatus.NotRegularFile, Axis.Platform.Unix.UnixFileSystem.ClassifyFileMode(nonRegularMode));
+
+    // A file is only opened when no other user can add an entry to its directory: owned by the current user (501
+    // here) or root, with no group or other write bit. Sticky shared directories such as /tmp are refused too.
+    True(Axis.Platform.Unix.UnixFileSystem.IsWritableOnlyByOwner(501, 0x41ED, 501));  // drwxr-xr-x, mine
+    True(Axis.Platform.Unix.UnixFileSystem.IsWritableOnlyByOwner(501, 0x41C0, 501));  // drwx------, mine
+    True(Axis.Platform.Unix.UnixFileSystem.IsWritableOnlyByOwner(0, 0x41ED, 501));    // drwxr-xr-x, root
+    True(Axis.Platform.Unix.UnixFileSystem.IsWritableOnlyByOwner(0, 0x4140, 501));    // dr-xr-----, root
+    True(!Axis.Platform.Unix.UnixFileSystem.IsWritableOnlyByOwner(502, 0x41ED, 501)); // another user's directory
+    True(!Axis.Platform.Unix.UnixFileSystem.IsWritableOnlyByOwner(501, 0x41FD, 501)); // drwxrwxr-x
+    True(!Axis.Platform.Unix.UnixFileSystem.IsWritableOnlyByOwner(501, 0x41EF, 501)); // drwxr-xrwx
+    True(!Axis.Platform.Unix.UnixFileSystem.IsWritableOnlyByOwner(0, 0x43FF, 501));   // drwxrwxrwt, like /tmp
+    True(!Axis.Platform.Unix.UnixFileSystem.IsWritableOnlyByOwner(0, 0x41FD, 501));   // drwxrwxr-x, root
 
     // Architectures without verified values are refused instead of guessed.
     foreach (var other in new[]
@@ -908,6 +921,90 @@ static async Task UnixFileSystemRejectsNonRegularFilesBeforeOpening()
             File.SetUnixFileMode(unreadableRegular, UnixFileMode.UserRead | UnixFileMode.UserWrite);
         Directory.Delete(root, recursive: true);
     }
+}
+
+static async Task UnixFileSystemRefusesFilesOtherUsersCouldReplace()
+{
+    if (OperatingSystem.IsWindows())
+        return;
+
+    var root = NewDirectory();
+    var folder = Path.Combine(root, "folder");
+    try
+    {
+        var fileSystem = TestPlatform.FileSystem;
+        Directory.CreateDirectory(folder);
+        await File.WriteAllTextAsync(Path.Combine(folder, "notes.txt"), "inside");
+        var notes = Path.Combine("folder", "notes.txt");
+        var tool = new ReadTextFileTool([root], fileSystem);
+        var readArguments = Arguments(JsonSerializer.Serialize(new { path = notes }));
+        const UnixFileMode ownerAll = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+        const UnixFileMode groupOtherReadSearch = UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+            UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
+
+        // Owned by the current user and writable only by the owner: opened. This also reads st_uid from the real
+        // struct stat, so a wrong owner offset would refuse the file here.
+        File.SetUnixFileMode(folder, ownerAll | groupOtherReadSearch);
+        Equal(RegularFileOpenStatus.Opened, OpenAndClose(fileSystem, root, notes));
+
+        // Writable by the group, by others, or shared with the sticky bit: another user could swap the file for a
+        // named pipe between the check and the open, so it is refused before opening, also through the tool.
+        foreach (var writableByOthers in new[]
+                 {
+                     ownerAll | groupOtherReadSearch | UnixFileMode.GroupWrite,
+                     ownerAll | groupOtherReadSearch | UnixFileMode.OtherWrite,
+                     ownerAll | groupOtherReadSearch | UnixFileMode.GroupWrite | UnixFileMode.OtherWrite | UnixFileMode.StickyBit
+                 })
+        {
+            File.SetUnixFileMode(folder, writableByOthers);
+            Equal(RegularFileOpenStatus.DirectoryWritableByOthers, fileSystem.OpenRegularFileForRead(root, notes).Status);
+            var refused = await tool.InvokeAsync(readArguments, default);
+            True(!refused.Succeeded);
+            Equal("directory_writable_by_others", refused.ErrorCode);
+        }
+        File.SetUnixFileMode(folder, ownerAll | groupOtherReadSearch);
+
+        // Only the directory that holds the file matters: a writable directory above it cannot change its entries.
+        File.SetUnixFileMode(root, ownerAll | groupOtherReadSearch | UnixFileMode.OtherWrite);
+        Equal(RegularFileOpenStatus.Opened, OpenAndClose(fileSystem, root, notes));
+        File.SetUnixFileMode(root, ownerAll | groupOtherReadSearch);
+
+        // A directory owned by root and writable only by root is trusted.
+        var systemDirectory = OperatingSystem.IsMacOS() ? "/private/etc" : "/etc";
+        if (File.Exists(Path.Combine(systemDirectory, "hosts")))
+            Equal(RegularFileOpenStatus.Opened, OpenAndClose(fileSystem, systemDirectory, "hosts"));
+
+        if (OperatingSystem.IsMacOS())
+        {
+            // macOS ACLs are separate from the mode bits. An allow entry that lets anyone add files is refused; a deny
+            // entry (as on ~/Documents) and an entry that only applies to children are not.
+            await ChmodAsync("+a", "everyone allow add_file", folder);
+            Equal(RegularFileOpenStatus.DirectoryWritableByOthers, fileSystem.OpenRegularFileForRead(root, notes).Status);
+            await ChmodAsync("-N", null, folder);
+            await ChmodAsync("+a", "group:everyone deny delete", folder);
+            await ChmodAsync("+a", "everyone allow add_file,file_inherit,only_inherit", folder);
+            Equal(RegularFileOpenStatus.Opened, OpenAndClose(fileSystem, root, notes));
+            await ChmodAsync("-N", null, folder);
+        }
+    }
+    finally
+    {
+        if (OperatingSystem.IsMacOS() && Directory.Exists(folder))
+            await ChmodAsync("-N", null, folder);
+        Directory.Delete(root, recursive: true);
+    }
+}
+
+static async Task ChmodAsync(string operation, string? entry, string path)
+{
+    var start = new System.Diagnostics.ProcessStartInfo { FileName = "chmod", UseShellExecute = false, CreateNoWindow = true };
+    start.ArgumentList.Add(operation);
+    if (entry is not null)
+        start.ArgumentList.Add(entry);
+    start.ArgumentList.Add(path);
+    using var chmod = System.Diagnostics.Process.Start(start)!;
+    await chmod.WaitForExitAsync();
+    Equal(0, chmod.ExitCode);
 }
 
 // Opens the FIFO for reading so that a writer blocked in open(O_WRONLY) returns. The open runs on another thread with
