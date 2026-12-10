@@ -1,5 +1,40 @@
 namespace Axis.Core.Contracts.Plugins;
 
+/// <summary>
+/// User-selected OS resource envelope for one plugin process. These grants are not declared by
+/// the plugin and are separate from the risk assigned to each MCP tool.
+/// </summary>
+public enum PluginResourceKind
+{
+    DirectoryRead,
+    DirectoryWrite,
+    InternetClient
+}
+
+public sealed record PluginResourceGrant(PluginResourceKind Kind, string? Target = null);
+
+public static class PluginResourceGrantEvaluator
+{
+    public static bool IsValid(PluginResourceGrant grant)
+    {
+        ArgumentNullException.ThrowIfNull(grant);
+        return grant.Kind switch
+        {
+            PluginResourceKind.DirectoryRead or PluginResourceKind.DirectoryWrite =>
+                !string.IsNullOrWhiteSpace(grant.Target),
+            PluginResourceKind.InternetClient => grant.Target is null,
+            _ => false
+        };
+    }
+
+    public static void Validate(IReadOnlyCollection<PluginResourceGrant> grants)
+    {
+        ArgumentNullException.ThrowIfNull(grants);
+        if (grants.Any(grant => grant is null || !IsValid(grant)))
+            throw new ArgumentException("Plugin resource grants must have a supported kind and valid target.", nameof(grants));
+    }
+}
+
 public sealed record PluginPermission(
     string Scope,
     ToolRisk Risk,

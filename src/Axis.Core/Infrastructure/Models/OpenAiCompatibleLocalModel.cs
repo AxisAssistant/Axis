@@ -167,6 +167,20 @@ public sealed class OpenAiCompatibleLocalModel(
 
     private static object ToWireTool(ToolDefinition tool)
     {
+        if (tool.InputSchema.JsonSchema is { } jsonSchema)
+        {
+            return new
+            {
+                type = "function",
+                function = new
+                {
+                    name = tool.Name,
+                    description = tool.Description,
+                    parameters = jsonSchema
+                }
+            };
+        }
+
         var properties = tool.InputSchema.Properties.ToDictionary(
             pair => pair.Key,
             pair => (object)new { type = ToJsonType(pair.Value) });

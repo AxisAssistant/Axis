@@ -12,7 +12,19 @@ using Axis.Core.Infrastructure.Budget;
 using Axis.Core.Infrastructure.Files;
 using Axis.Core.Infrastructure.Web;
 using Axis.Core.Infrastructure.Weather;
+using Axis.Core.Infrastructure.Plugins;
 using Axis.Core.Models;
+
+AppContext.SetData("REGEX_DEFAULT_MATCH_TIMEOUT", TimeSpan.FromSeconds(1));
+
+if (args.Length == 1 && args[0] == "--axis-plugin-broker")
+{
+#if WINDOWS
+    return await Axis.Platform.Windows.AppContainerPluginProcessBroker.RunFromEnvironmentAsync();
+#else
+    return 126;
+#endif
+}
 
 var endpointText = Environment.GetEnvironmentVariable("AXIS_MODEL_ENDPOINT");
 var modelName = Environment.GetEnvironmentVariable("AXIS_MODEL_NAME");
@@ -176,10 +188,35 @@ var recoveredTasks = taskManager.RecoverInterruptedTasks();
 var pendingNotifications = taskManager.ConsumePendingNotifications();
 var pausedTasks = taskManager.ListTasks().Count(t => t.Status == BackgroundTaskStatus.Paused);
 
-var interactiveTools = new List<ITool>(interactiveBaseTools) { new StartBackgroundTaskTool(taskManager) };
+var interactiveTools = new MutableToolSet();
+interactiveTools.RegisterRange(interactiveBaseTools);
+interactiveTools.RegisterRange([new StartBackgroundTaskTool(taskManager)]);
 var gateway = new ExecutionGateway(
-    new ToolRegistry(interactiveTools), permissionPolicy, new ConsoleApproval(consoleOutputLock));
-var orchestrator = new AssistantOrchestrator(modelScheduler.InteractiveModel, interactiveTools, gateway, onToolCall: call =>
+    interactiveTools, permissionPolicy, new ConsoleApproval(consoleOutputLock));
+// plugins.db is opened like budget.db: if it cannot be opened, the conversation and background tasks still
+// start, and only plugins are turned off. No plugin tool is registered in that state.
+McpPluginHost? startedPluginHost = null;
+PluginCommandHandler? pluginCommands = null;
+string? pluginsUnavailableReason = null;
+try
+{
+    var pluginRegistry = new SqlitePluginRegistry(Path.Combine(dataDirectory, "plugins.db"));
+    var brokerExecutable = Environment.ProcessPath ?? throw new InvalidOperationException("Could not determine the Axis executable path for the plugin broker.");
+    var brokerArguments = Path.GetFileNameWithoutExtension(brokerExecutable).Equals("dotnet", StringComparison.OrdinalIgnoreCase)
+        ? new[] { System.Reflection.Assembly.GetEntryAssembly()!.Location, "--axis-plugin-broker" }
+        : ["--axis-plugin-broker"];
+    startedPluginHost = new McpPluginHost(
+        new BrokeredMcpClientFactory(brokerExecutable, brokerArguments), interactiveTools, gateway,
+        onDiagnostic: notice => WriteAsyncConsoleNotice(consoleOutputLock, () => waitingForUserPrompt, notice));
+    pluginCommands = new PluginCommandHandler(pluginRegistry, startedPluginHost, gateway, fileSystem);
+    interactiveTools.RegisterRange([pluginCommands]);
+}
+catch (Exception exception) when (exception is System.Data.Common.DbException or InvalidOperationException or IOException or UnauthorizedAccessException)
+{
+    pluginsUnavailableReason = TaskNotificationFormatter.SanitizeSingleLine(exception.Message, "unknown error");
+}
+await using var pluginHost = startedPluginHost;
+var orchestrator = new AssistantOrchestrator(modelScheduler.InteractiveModel, interactiveTools.DefinitionOnlyView, gateway, onToolCall: call =>
     WriteConsoleLine(consoleOutputLock, TaskNotificationFormatter.FormatToolCallLog(call.Name, call.Arguments.GetRawText())),
     modelReasoningEffort: modelReasoningEffort,
     maxModelOutputTokens: maxModelOutputTokens);
@@ -197,12 +234,14 @@ Console.CancelKeyPress += (_, eventArgs) =>
     activeTurn.Cancel();
 };
 
-Console.WriteLine($"Axis text session — local model '{modelName}', platform '{platform.PlatformName}'. Commands: /remember, /memories, /edit, /forget, /tasks, /task, /bg, /budget, /clear, /exit.");
+Console.WriteLine($"Axis text session — local model '{modelName}', platform '{platform.PlatformName}'. Commands: /remember, /memories, /edit, /forget, /tasks, /task, /bg, /plugin, /budget, /clear, /exit.");
 Console.WriteLine(searchEnabled
     ? "Local SearXNG search is enabled. Queries may be forwarded to its configured upstream search engines."
     : "Web search is disabled. Set AXIS_SEARCH_ENABLED=true to enable the configured local search provider.");
 if (budgetUnavailableReason is not null)
     Console.WriteLine($"[Notice] Budget tracking is unavailable (budget.db could not be opened): {budgetUnavailableReason}");
+if (pluginsUnavailableReason is not null)
+    Console.WriteLine($"[Notice] Plugins are unavailable (plugins.db could not be opened): {pluginsUnavailableReason}");
 if (recoveredTasks > 0)
 {
     var totalNote = pausedTasks > recoveredTasks ? $" ({pausedTasks} paused in total)" : string.Empty;
@@ -247,6 +286,20 @@ while (true)
     {
         var commandOutput = await taskCommandHandler.HandleAsync(text);
         WriteConsoleLine(consoleOutputLock, commandOutput);
+        continue;
+    }
+    if (text.Equals("/plugin", StringComparison.OrdinalIgnoreCase) || text.StartsWith("/plugin ", StringComparison.OrdinalIgnoreCase))
+    {
+        if (pluginCommands is null)
+        {
+            WriteConsoleLine(consoleOutputLock, $"Plugins are unavailable: {pluginsUnavailableReason}");
+            continue;
+        }
+        string pluginOutput;
+        try { pluginOutput = await pluginCommands.HandleAsync(text); }
+        catch (Exception exception) when (exception is ArgumentException or InvalidOperationException or IOException or UnauthorizedAccessException or System.Text.Json.JsonException or Microsoft.Data.Sqlite.SqliteException)
+        { pluginOutput = $"Plugin command failed: {exception.Message}"; }
+        WriteConsoleLine(consoleOutputLock, pluginOutput);
         continue;
     }
     if (BudgetCommandHandler.CanHandle(text))

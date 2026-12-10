@@ -37,7 +37,8 @@ public enum PolicyOutcome
 public sealed record ToolInputSchema(
     IReadOnlyDictionary<string, ToolValueType> Properties,
     IReadOnlySet<string> Required,
-    bool AllowAdditionalProperties = false);
+    bool AllowAdditionalProperties = false,
+    JsonElement? JsonSchema = null);
 
 public sealed record ToolDefinition(
     string Name,
@@ -80,4 +81,7 @@ public interface IUserApproval
 public interface IExecutionGateway
 {
     Task<ToolResult> ExecuteAsync(ToolCall call, CancellationToken cancellationToken);
+
+    /// <summary>Execute a specific registered tool instance without resolving a replaceable name again.</summary>
+    Task<ToolResult> ExecuteAsync(ITool expectedTool, ToolCall call, CancellationToken cancellationToken);
 }
