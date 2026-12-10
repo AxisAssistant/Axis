@@ -4,6 +4,7 @@ using System.Text.Json.Serialization;
 using Axis.Core.Contracts;
 using Axis.Core.Contracts.Platform;
 using Axis.Core.Contracts.Plugins;
+using Axis.Core.Application;
 
 namespace Axis.Core.Infrastructure.Plugins;
 
@@ -95,7 +96,12 @@ public sealed class PluginCommandHandler : ITool
                     return $"Plugin '{pluginId}' is not installed.";
                 try { await _host.StartAsync(manifest, grants, cancellationToken).ConfigureAwait(false); return $"Started plugin '{pluginId}'."; }
                 catch (Exception exception) when (exception is InvalidOperationException or NotSupportedException or IOException)
-                { return $"Could not start plugin '{pluginId}': {exception.Message}"; }
+                {
+                    var detail = TaskNotificationFormatter.TruncateForDisplay(
+                        TaskNotificationFormatter.SanitizeSingleLine(exception.Message, "unknown error"), 1024);
+                    var safeId = TaskNotificationFormatter.SanitizeSingleLine(pluginId, "unknown plugin");
+                    return $"Could not start plugin '{safeId}'. Axis reported this untrusted detail: {detail}";
+                }
             }
             if (action == "stop")
             {

@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Axis.Core.Application;
 using Axis.Core.Contracts;
 using Axis.Core.Contracts.Plugins;
 using Axis.Core.Infrastructure;
@@ -39,6 +40,9 @@ public sealed class BrokeredMcpClientFactory(string brokerCommand, IReadOnlyList
 
         var brokerEnvironment = StdioClientTransportOptions.GetDefaultEnvironmentVariables();
         brokerEnvironment[PluginBrokerEnvironment.ConfigVariable] = Convert.ToBase64String(configJson);
+        var configuredDataDirectory = Environment.GetEnvironmentVariable("AXIS_DATA_DIR");
+        if (!string.IsNullOrWhiteSpace(configuredDataDirectory))
+            brokerEnvironment["AXIS_DATA_DIR"] = configuredDataDirectory;
         var transport = new StdioClientTransport(new StdioClientTransportOptions
         {
             Name = $"Axis plugin broker {request.PluginId}",
@@ -80,6 +84,8 @@ public sealed class McpPluginHost : IPluginHost, IAsyncDisposable
     private readonly Dictionary<string, StartLifecycle> _startLifecycles = new(StringComparer.Ordinal);
     private readonly HashSet<string> _startingPluginIds = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<Task> _retiringCleanups = [];
+    private readonly StartPluginTool _startPluginTool;
+    private readonly StopPluginTool _stopPluginTool;
     private Task? _shutdownTask;
     private bool _disposing;
 
@@ -88,7 +94,9 @@ public sealed class McpPluginHost : IPluginHost, IAsyncDisposable
         _clientFactory = clientFactory ?? throw new ArgumentNullException(nameof(clientFactory));
         _toolSet = toolSet ?? throw new ArgumentNullException(nameof(toolSet));
         _gateway = gateway ?? throw new ArgumentNullException(nameof(gateway));
-        _toolSet.RegisterRange([new StartPluginTool(this), new StopPluginTool(this)]);
+        _startPluginTool = new StartPluginTool(this);
+        _stopPluginTool = new StopPluginTool(this);
+        _toolSet.RegisterRange([_startPluginTool, _stopPluginTool]);
     }
 
     public async Task<IPluginSession> StartAsync(
@@ -187,6 +195,7 @@ public sealed class McpPluginHost : IPluginHost, IAsyncDisposable
                 _toolSet.RemoveRange(session.RegisteredTools);
                 TrackCleanupLocked(session);
             }
+            _toolSet.RemoveRange([_startPluginTool, _stopPluginTool]);
             cleanups = _retiringCleanups.ToArray();
         }
         await Task.WhenAll(cleanups).ConfigureAwait(false);
@@ -303,15 +312,23 @@ public sealed class McpPluginHost : IPluginHost, IAsyncDisposable
         if (TryReadString(arguments, "session_token", out var token) &&
             !_pendingSessionStops.TryGetValue(token, out expectedSession))
             return ToolResult.Failure("plugin_not_running", "The requested plugin session is no longer current.");
-        if (!_sessions.TryGetValue(pluginId, out var session) ||
-            (expectedSession is not null && !ReferenceEquals(expectedSession, session)) ||
-            !_sessions.TryRemove(new KeyValuePair<string, PluginSession>(pluginId, session)))
-            return ToolResult.Failure("plugin_not_running", "The requested plugin session is no longer running.");
-        if (expectedSession is not null) _pendingSessionStops.TryRemove(token, out _);
-        _toolSet.RemoveRange(session.RegisteredTools);
-        var cleanup = await session.DisposeFromHostAsync().ConfigureAwait(false);
+        PluginSession session;
+        Task<CleanupResult> cleanupTask;
+        lock (_lifecycleLock)
+        {
+            if (!_sessions.TryGetValue(pluginId, out session!) ||
+                (expectedSession is not null && !ReferenceEquals(expectedSession, session)) ||
+                !_sessions.TryRemove(new KeyValuePair<string, PluginSession>(pluginId, session)))
+                return ToolResult.Failure("plugin_not_running", "The requested plugin session is no longer running.");
+            if (expectedSession is not null) _pendingSessionStops.TryRemove(token, out _);
+            _toolSet.RemoveRange(session.RegisteredTools);
+            cleanupTask = TrackCleanupLocked(session);
+        }
+        var cleanup = await cleanupTask.ConfigureAwait(false);
         return cleanup.Clean
-            ? ToolResult.Success($"Plugin '{session.Manifest.Name}' stopped.")
+            ? ToolResult.Success(cleanup.ServerExitCode is { } serverExitCode
+                ? $"Plugin '{session.Manifest.Name}' stopped; its server exited with code {serverExitCode}."
+                : $"Plugin '{session.Manifest.Name}' stopped.")
             : ToolResult.Failure("plugin_cleanup_incomplete", $"Plugin '{session.Manifest.Name}' stopped, but sandbox cleanup is {cleanup.Message}.");
     }
 
@@ -339,7 +356,7 @@ public sealed class McpPluginHost : IPluginHost, IAsyncDisposable
         }
     }
 
-    private Task TrackCleanupLocked(PluginSession session)
+    private Task<CleanupResult> TrackCleanupLocked(PluginSession session)
     {
         var cleanup = session.DisposeFromHostAsync().AsTask();
         if (_retiringCleanups.Add(cleanup))
@@ -456,7 +473,9 @@ public sealed class McpPluginHost : IPluginHost, IAsyncDisposable
             }
             catch (Exception exception)
             {
-                return ToolResult.Failure("plugin_start_failed", $"Plugin start failed: {exception.Message}");
+                var detail = TaskNotificationFormatter.TruncateForDisplay(
+                    TaskNotificationFormatter.EscapeExactForDisplay(exception.Message, "unknown detail"), 1024);
+                return ToolResult.Failure("plugin_start_failed", $"Axis could not complete the plugin start. Untrusted server or broker detail: {detail}");
             }
         }
     }
@@ -664,9 +683,12 @@ public sealed class McpPluginHost : IPluginHost, IAsyncDisposable
                 if (completion != client.Completion) return new CleanupResult(false, "unconfirmed (broker shutdown timed out)");
                 var details = await client.Completion.ConfigureAwait(false);
                 if (details is StdioClientCompletionDetails stdio && stdio.ExitCode == 0 && details.Exception is null && disposalError is null)
-                    return new CleanupResult(true, "complete");
+                {
+                    var standardError = stdio.StandardErrorTail is { } tail ? string.Join(Environment.NewLine, tail) : null;
+                    return new CleanupResult(true, "complete", TryReadChildExitCode(standardError));
+                }
                 if (details is StdioClientCompletionDetails { ExitCode: 126 })
-                    return new CleanupResult(false, "incomplete (the broker reported cleanup failure; recovery is journaled)");
+                    return new CleanupResult(false, "unconfirmed (the trusted broker exited unsuccessfully; cleanup status is not confirmed)");
                 if (disposalError is not null)
                     return new CleanupResult(false, $"unconfirmed ({disposalError})");
                 var state = details is StdioClientCompletionDetails { ExitCode: { } exitCode }
@@ -695,5 +717,17 @@ public sealed class McpPluginHost : IPluginHost, IAsyncDisposable
         }
     }
 
-    private sealed record CleanupResult(bool Clean, string Message);
+    private sealed record CleanupResult(bool Clean, string Message, int? ServerExitCode = null);
+
+    private static int? TryReadChildExitCode(string? standardErrorTail)
+    {
+        if (string.IsNullOrEmpty(standardErrorTail)) return null;
+        const string prefix = "Axis plugin child exit code: ";
+        foreach (var line in standardErrorTail.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            var candidate = line.StartsWith(prefix, StringComparison.Ordinal) ? line[prefix.Length..].TrimEnd('.') : string.Empty;
+            if (int.TryParse(candidate, out var code)) return code;
+        }
+        return null;
+    }
 }

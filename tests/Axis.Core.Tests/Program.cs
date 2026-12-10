@@ -1,5 +1,7 @@
 using System.Text.Json;
 using System.Xml.Linq;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using Axis.Core.Application;
 using Axis.Core.Contracts;
 using Axis.Core.Contracts.Platform;
@@ -107,6 +109,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("plugin resource grants accept only explicit supported scopes", PluginResourceGrantsValidateClosedSet),
 #if WINDOWS
     ("plugin write grants allow safe sibling folders under LocalAppData", PluginWriteGrantAllowsSiblingFolder),
+    ("plugin directory grants reject null DACLs and accept ordinary DACLs", PluginDirectoryGrantDaclPreflight),
 #endif
     ("plugin registry persists manifests and explicit resource grants", PluginRegistryPersistsEntries),
     ("execution gateway validates full JSON Schema arguments", GatewayValidatesFullJsonSchema),
@@ -118,6 +121,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("execution gateway bounds untrusted schema regular expressions", GatewayBoundsSchemaRegex),
     ("mutable plugin tools remain behind the execution gateway", MutablePluginToolsUseGateway),
     ("plugin starts require gateway approval every time", PluginStartRequiresGatewayApproval),
+    ("plugin host removes its lifecycle tools on shutdown", PluginHostRemovesLifecycleToolsOnShutdown),
     ("Windows plugin host starts an official MCP SDK server over sandboxed stdio", PluginHostStartsRealMcpServer),
     ("official MCP SDK connects to the published npx server over real stdio", NpxMcpServerUsesRealStdio),
     ("permission gateway and policy are isolated in Axis.Security", PermissionSystemIsIsolatedInSecurityAssembly),
@@ -2445,6 +2449,31 @@ static Task PluginWriteGrantAllowsSiblingFolder()
     finally { Directory.Delete(folder); }
     return Task.CompletedTask;
 }
+
+static Task PluginDirectoryGrantDaclPreflight()
+{
+    var system = new SecurityIdentifier("S-1-5-18");
+    var nullDacl = new RawSecurityDescriptor(ControlFlags.SelfRelative, system, system, null, null);
+    var ordinaryDacl = new RawAcl(GenericAcl.AclRevision, 1);
+    ordinaryDacl.InsertAce(0, new CommonAce(AceFlags.None, AceQualifier.AccessAllowed,
+        (int)FileSystemRights.Read, system, isCallback: false, opaque: null));
+    var ordinaryDescriptor = new RawSecurityDescriptor(
+        ControlFlags.SelfRelative | ControlFlags.DiscretionaryAclPresent,
+        system, system, null, ordinaryDacl);
+    var ensureDacl = typeof(Axis.Platform.Windows.AppContainerPluginProcessBroker)
+        .GetMethod("EnsureRestorableDacl", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+
+    _ = ensureDacl.Invoke(null, [ordinaryDescriptor]);
+    try
+    {
+        _ = ensureDacl.Invoke(null, [nullDacl]);
+        throw new InvalidOperationException("Expected the null DACL preflight to reject the descriptor.");
+    }
+    catch (System.Reflection.TargetInvocationException exception) when (exception.InnerException is InvalidOperationException)
+    {
+    }
+    return Task.CompletedTask;
+}
 #endif
 
 static async Task GatewayValidatesFullJsonSchema()
@@ -2590,9 +2619,18 @@ static async Task GatewayBoundsSchemaRegex()
     Equal("invalid_arguments", (await Gateway(patternPropertyTool, new FakeApproval(approved: true)).ExecuteAsync(
         new ToolCall(patternPropertyTool.Definition.Name, Arguments("{}")), CancellationToken.None)).ErrorCode);
 
-    var largeArguments = Arguments("{\"value\":\"" + new string('x', 1024 * 1024) + "\"}");
-    Equal("invalid_arguments", (await Gateway(tool, new FakeApproval(approved: true)).ExecuteAsync(
-        new ToolCall(tool.Definition.Name, largeArguments), CancellationToken.None)).ErrorCode);
+    using var arbitraryStringSchema = JsonDocument.Parse("""{"type":"object","properties":{"value":{"type":"string"}},"required":["value"],"additionalProperties":false}""");
+    var sizeTool = new FakeTool(new ToolDefinition("schema_input_size", "Schema input size",
+        new ToolInputSchema(new Dictionary<string, ToolValueType>(), new HashSet<string>(), JsonSchema: arbitraryStringSchema.RootElement.Clone()), ToolRisk.ReadOnly));
+    var sizeGateway = Gateway(sizeTool, new FakeApproval(approved: true));
+    using var belowLimit = JsonDocument.Parse("{\"value\":\"" + new string('x', 512 * 1024) + "\"}");
+    True((await sizeGateway.ExecuteAsync(
+        new ToolCall(sizeTool.Definition.Name, belowLimit.RootElement), CancellationToken.None)).Succeeded);
+    Equal(1, sizeTool.InvocationCount);
+    using var aboveLimit = JsonDocument.Parse("{\"value\":\"" + new string('x', 1024 * 1024) + "\"}");
+    Equal("invalid_arguments", (await sizeGateway.ExecuteAsync(
+        new ToolCall(sizeTool.Definition.Name, aboveLimit.RootElement), CancellationToken.None)).ErrorCode);
+    Equal(1, sizeTool.InvocationCount);
 }
 
 static async Task MutablePluginToolsUseGateway()
@@ -2660,6 +2698,24 @@ static async Task PluginStartRequiresGatewayApproval()
     Equal(0, factory.ConnectCount);
 }
 
+static async Task PluginHostRemovesLifecycleToolsOnShutdown()
+{
+    var tools = new MutableToolSet();
+    var gateway = new ExecutionGateway(tools, new DefaultPermissionPolicy(), new FakeApproval(approved: true));
+    var firstHost = new McpPluginHost(new NeverConnectMcpClientFactory(), tools, gateway);
+    True(tools.TryGet("start_plugin", out _));
+    True(tools.TryGet("stop_plugin", out _));
+    await firstHost.DisposeAsync();
+    True(!tools.TryGet("start_plugin", out _));
+    True(!tools.TryGet("stop_plugin", out _));
+
+    var secondHost = new McpPluginHost(new NeverConnectMcpClientFactory(), tools, gateway);
+    True(tools.TryGet("start_plugin", out _));
+    True(tools.TryGet("stop_plugin", out _));
+    await secondHost.DisposeAsync();
+    Equal(0, tools.Count);
+}
+
 static Task PluginRegistryPersistsEntries()
 {
     var directory = Path.Combine(Path.GetTempPath(), $"axis-plugin-registry-{Guid.NewGuid():N}");
@@ -2688,6 +2744,8 @@ static Task PluginRegistryPersistsEntries()
             ToolPolicies = new Dictionary<string, PluginToolPolicy> { ["escalate"] = new(ToolRisk.PermissionSystemChange) }
         };
         Throws<ArgumentException>(() => reopened.Register(prohibited, grants));
+        var trailingNewlineId = manifest with { Id = "axis.plugin.trailing-newline\n" };
+        Throws<ArgumentException>(() => reopened.Register(trailingNewlineId, grants));
     }
     finally { Directory.Delete(directory, recursive: true); }
     return Task.CompletedTask;
@@ -2697,20 +2755,20 @@ static async Task PluginHostStartsRealMcpServer()
 {
 #if WINDOWS
     var fixtureDirectory = Path.Combine(Path.GetTempPath(), $"axis-mcp-fixture-{Guid.NewGuid():N}");
-    Directory.CreateDirectory(fixtureDirectory);
-    foreach (var source in Directory.EnumerateFiles(AppContext.BaseDirectory, "*", SearchOption.AllDirectories))
-    {
-        var relative = Path.GetRelativePath(AppContext.BaseDirectory, source);
-        var destination = Path.Combine(fixtureDirectory, relative);
-        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-        File.Copy(source, destination, overwrite: true);
-    }
-    var executable = Path.Combine(fixtureDirectory, Path.GetFileName(Path.ChangeExtension(typeof(Program).Assembly.Location, ".exe")));
-    if (!File.Exists(executable))
-        throw new FileNotFoundException("The test apphost is required for the brokered stdio integration test.", executable);
-
     try
     {
+        Directory.CreateDirectory(fixtureDirectory);
+        foreach (var source in Directory.EnumerateFiles(AppContext.BaseDirectory, "*", SearchOption.AllDirectories))
+        {
+            var relative = Path.GetRelativePath(AppContext.BaseDirectory, source);
+            var destination = Path.Combine(fixtureDirectory, relative);
+            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+            File.Copy(source, destination, overwrite: true);
+        }
+        var executable = Path.Combine(fixtureDirectory, Path.GetFileName(Path.ChangeExtension(typeof(Program).Assembly.Location, ".exe")));
+        if (!File.Exists(executable))
+            throw new FileNotFoundException("The test apphost is required for the brokered stdio integration test.", executable);
+
         await VerifyBrokeredMcpStageAsync(
             "direct executable",
             executable,
