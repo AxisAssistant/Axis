@@ -107,6 +107,9 @@ var tests = new (string Name, Func<Task> Run)[]
     ("execution gateway validates full JSON Schema arguments", GatewayValidatesFullJsonSchema),
     ("execution gateway rejects external JSON Schema references", GatewayRejectsExternalJsonSchemaReferences),
     ("execution gateway rejects malformed JSON Schemas", GatewayRejectsMalformedJsonSchema),
+    ("execution gateway treats dollar-ref property names as data", GatewayAllowsDollarRefPropertyName),
+    ("execution gateway binds calls to the expected registered tool instance", GatewayBindsExpectedToolInstance),
+    ("execution gateway bounds untrusted schema regular expressions", GatewayBoundsSchemaRegex),
     ("mutable plugin tools remain behind the execution gateway", MutablePluginToolsUseGateway),
     ("plugin starts require gateway approval every time", PluginStartRequiresGatewayApproval),
     ("Windows plugin host starts an official MCP SDK server over sandboxed stdio", PluginHostStartsRealMcpServer),
@@ -2467,6 +2470,46 @@ static async Task GatewayRejectsMalformedJsonSchema()
     Equal(0, tool.InvocationCount);
 }
 
+static async Task GatewayAllowsDollarRefPropertyName()
+{
+    using var schema = JsonDocument.Parse("""{"type":"object","properties":{"$ref":{"type":"string"}}}""");
+    var tool = new FakeTool(new ToolDefinition("ref_property", "Schema data test",
+        new ToolInputSchema(new Dictionary<string, ToolValueType>(), new HashSet<string>(), JsonSchema: schema.RootElement.Clone()), ToolRisk.ReadOnly));
+    var result = await Gateway(tool, new FakeApproval(approved: true)).ExecuteAsync(
+        new ToolCall("ref_property", Arguments("{}")), CancellationToken.None);
+    True(result.Succeeded);
+}
+
+static async Task GatewayBindsExpectedToolInstance()
+{
+    var registry = new MutableToolSet();
+    var oldTool = new FakeTool(Definition(ToolRisk.ReadOnly));
+    var replacement = new FakeTool(oldTool.Definition with { });
+    registry.RegisterRange([oldTool]);
+    registry.RemoveRange([oldTool]);
+    registry.RegisterRange([replacement]);
+    var gateway = new ExecutionGateway(registry, new DefaultPermissionPolicy(), new FakeApproval(approved: true));
+    var result = await gateway.ExecuteAsync(oldTool, new ToolCall(oldTool.Definition.Name, Arguments("{}")), CancellationToken.None);
+    Equal("tool_not_found", result.ErrorCode);
+    Equal(0, oldTool.InvocationCount);
+    Equal(0, replacement.InvocationCount);
+}
+
+static async Task GatewayBoundsSchemaRegex()
+{
+    var schema = JsonDocument.Parse("""{"type":"object","properties":{"value":{"type":"string","pattern":"^(a+)+$"}},"required":["value"]}""");
+    var tool = new FakeTool(new ToolDefinition("regex_guard", "Regex guard",
+        new ToolInputSchema(new Dictionary<string, ToolValueType>(), new HashSet<string>(), JsonSchema: schema.RootElement.Clone()), ToolRisk.ReadOnly));
+    var input = JsonSerializer.Serialize(new { value = new string('a', 100_000) + "!" });
+    using var arguments = JsonDocument.Parse(input);
+    var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+    var result = await Gateway(tool, new FakeApproval(approved: true)).ExecuteAsync(
+        new ToolCall("regex_guard", arguments.RootElement), CancellationToken.None);
+    stopwatch.Stop();
+    Equal("invalid_arguments", result.ErrorCode);
+    True(stopwatch.Elapsed < TimeSpan.FromSeconds(5));
+}
+
 static async Task MutablePluginToolsUseGateway()
 {
     var tools = new MutableToolSet();
@@ -2501,7 +2544,7 @@ static async Task PluginStartRequiresGatewayApproval()
         "Denied Plugin",
         "1.0",
         "Test plugin",
-        new PluginProcessLaunchSpec("C:\\plugins\\denied.exe", []),
+        new PluginProcessLaunchSpec("C:\\plugins\\denied.exe", [], WorkingDirectory: "C:\\plugins\\working", EnvironmentVariables: new Dictionary<string, string> { ["NODE_OPTIONS"] = "--trace-warnings" }),
         new Dictionary<string, PluginToolPolicy>(StringComparer.Ordinal));
 
     try
@@ -2513,6 +2556,11 @@ static async Task PluginStartRequiresGatewayApproval()
     {
     }
     Equal(1, approval.RequestCount);
+    True(approval.LastArguments is { } approvalArguments &&
+         approvalArguments.TryGetProperty("working_directory", out var approvedWorkingDirectory) &&
+         approvedWorkingDirectory.GetString() == "C:\\plugins\\working" &&
+         approvalArguments.TryGetProperty("environment_variables", out var approvedEnvironment) &&
+         approvedEnvironment.GetProperty("NODE_OPTIONS").GetString() == "--trace-warnings");
     Equal(0, factory.ConnectCount);
 
     tools.TryGet("start_plugin", out var startTool);
@@ -2598,16 +2646,118 @@ static async Task PluginHostStartsRealMcpServer()
         }
         finally { Directory.Delete(scriptDirectory, recursive: true); }
 
-        // The real npx server is tested over stdio in NpxMcpServerUsesRealStdio.
-        // Do not launch Node inside AppContainer here: Node's main-module resolution
-        // stats the volume root (for example C:\), which would require granting the
-        // sandbox access broader than the specific runtime and cache directories.
+        var npx = (Environment.GetEnvironmentVariable("PATH") ?? string.Empty)
+            .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+            .Select(directory => Path.Combine(directory.Trim('"'), "npx.cmd"))
+            .FirstOrDefault(File.Exists);
+        var npmCache = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "npm-cache");
+        var serverPackageDirectory = Directory.Exists(Path.Combine(npmCache, "_npx"))
+            ? Directory.EnumerateDirectories(Path.Combine(npmCache, "_npx"))
+                .Select(directory => Path.Combine(directory, "node_modules", "@modelcontextprotocol", "server-everything"))
+                .FirstOrDefault(Directory.Exists)
+            : null;
+        if (npx is not null && serverPackageDirectory is not null)
+        {
+            var sourceNodeDirectory = Path.GetDirectoryName(npx)!;
+            var npxTestRoot = Path.Combine(Environment.CurrentDirectory, ".tools", $"axis-npx-fixture-{Guid.NewGuid():N}");
+            var npxRuntimeDirectory = Path.Combine(npxTestRoot, "runtime");
+            var npxPackageNodeModules = Path.Combine(npxTestRoot, "packages");
+            var sandboxNpmCache = Path.Combine(npxTestRoot, "cache");
+            var npxWorkingDirectory = Path.Combine(npxTestRoot, "working");
+            var npxTempDirectory = Path.Combine(npxTestRoot, "temp");
+            Directory.CreateDirectory(npxRuntimeDirectory);
+            Directory.CreateDirectory(sandboxNpmCache);
+            Directory.CreateDirectory(npxWorkingDirectory);
+            Directory.CreateDirectory(npxTempDirectory);
+            CopyDirectoryContents(
+                Path.GetDirectoryName(Path.GetDirectoryName(serverPackageDirectory)!)!,
+                npxPackageNodeModules);
+            var sandboxServerPackageDirectory = Path.Combine(npxPackageNodeModules, "@modelcontextprotocol", "server-everything");
+            File.Copy(Path.Combine(sourceNodeDirectory, "node.exe"), Path.Combine(npxRuntimeDirectory, "node.exe"));
+            File.Copy(npx, Path.Combine(npxRuntimeDirectory, "npx.cmd"));
+            var npmUserConfig = Path.Combine(npxRuntimeDirectory, "user.npmrc");
+            var npmGlobalConfig = Path.Combine(npxRuntimeDirectory, "global.npmrc");
+            await File.WriteAllTextAsync(npmUserConfig, string.Empty);
+            await File.WriteAllTextAsync(npmGlobalConfig, string.Empty);
+            CopyDirectoryContents(
+                Path.Combine(sourceNodeDirectory, "node_modules", "npm"),
+                Path.Combine(npxRuntimeDirectory, "node_modules", "npm"));
+            var systemDirectory = Environment.GetFolderPath(Environment.SpecialFolder.System);
+            try
+            {
+                await VerifyBrokeredMcpStageAsync(
+                    "npx command",
+                    executable,
+                    "axis.plugin.real-mcp-npx-fixture",
+                    new PluginProcessLaunchSpec(
+                        Path.Combine(npxRuntimeDirectory, "npx.cmd"),
+                        ["--offline", "--yes", "--package", sandboxServerPackageDirectory, "mcp-server-everything", "stdio"],
+                        WorkingDirectory: npxWorkingDirectory,
+                        EnvironmentVariables: new Dictionary<string, string>
+                        {
+                            ["NPM_CONFIG_CACHE"] = sandboxNpmCache,
+                            ["NPM_CONFIG_USERCONFIG"] = npmUserConfig,
+                            ["NPM_CONFIG_GLOBALCONFIG"] = npmGlobalConfig,
+                            ["NPM_CONFIG_PREFIX"] = npxRuntimeDirectory,
+                            ["USERPROFILE"] = npxTestRoot,
+                            ["HOME"] = npxTestRoot,
+                            ["APPDATA"] = npxTestRoot,
+                            ["LOCALAPPDATA"] = npxTestRoot,
+                            ["HOMEDRIVE"] = Path.GetPathRoot(npxTestRoot)!,
+                            ["HOMEPATH"] = npxTestRoot[Path.GetPathRoot(npxTestRoot)!.Length..],
+                            ["PATH"] = string.Join(Path.PathSeparator, npxRuntimeDirectory, systemDirectory),
+                            ["ComSpec"] = Path.Combine(systemDirectory, "cmd.exe"),
+                            ["TEMP"] = npxTempDirectory,
+                            ["TMP"] = npxTempDirectory
+                        }),
+                    [
+                        new PluginResourceGrant(PluginResourceKind.DirectoryRead, npxRuntimeDirectory),
+                        new PluginResourceGrant(PluginResourceKind.DirectoryRead, npxPackageNodeModules),
+                        new PluginResourceGrant(PluginResourceKind.DirectoryWrite, sandboxNpmCache),
+                        new PluginResourceGrant(PluginResourceKind.DirectoryWrite, npxWorkingDirectory),
+                        new PluginResourceGrant(PluginResourceKind.DirectoryWrite, npxTempDirectory)
+                    ], requireFixtureTools: false);
+            }
+            catch (Exception exception)
+            {
+                var logDirectory = Path.Combine(sandboxNpmCache, "_logs");
+                var newestLog = Directory.Exists(logDirectory)
+                    ? Directory.EnumerateFiles(logDirectory, "*.log").OrderByDescending(File.GetLastWriteTimeUtc).FirstOrDefault()
+                    : null;
+                var logTail = newestLog is null ? string.Empty : string.Join(Environment.NewLine, File.ReadLines(newestLog).TakeLast(40));
+                throw new InvalidOperationException($"{exception}{Environment.NewLine}{logTail}", exception);
+            }
+            finally
+            {
+                if (Directory.Exists(npxTestRoot))
+                    Directory.Delete(npxTestRoot, recursive: true);
+            }
+        }
     }
-    finally { if (Directory.Exists(fixtureDirectory)) Directory.Delete(fixtureDirectory, recursive: true); }
+    finally
+    {
+        if (Directory.Exists(fixtureDirectory))
+        {
+            try { Directory.Delete(fixtureDirectory, recursive: true); }
+            catch (Exception exception) { throw new IOException($"Could not remove MCP fixture '{fixtureDirectory}': {exception}", exception); }
+        }
+    }
 #else
     // The process broker is intentionally unavailable off Windows until a supported macOS sandbox is selected.
-    True(true);
+    throw new TestSkippedException("The AppContainer process broker is Windows-only.");
 #endif
+}
+
+static void CopyDirectoryContents(string sourceDirectory, string destinationDirectory)
+{
+    Directory.CreateDirectory(destinationDirectory);
+    foreach (var source in Directory.EnumerateFiles(sourceDirectory, "*", SearchOption.AllDirectories))
+    {
+        var relative = Path.GetRelativePath(sourceDirectory, source);
+        var destination = Path.Combine(destinationDirectory, relative);
+        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+        File.Copy(source, destination, overwrite: true);
+    }
 }
 
 static async Task VerifyBrokeredMcpStageAsync(
@@ -2632,6 +2782,10 @@ static async Task VerifyBrokeredMcpStageAsync(
         exception.ToString().Contains("Attempted to perform an unauthorized operation", StringComparison.Ordinal))
     {
         throw new TestSkippedException($"Windows denied an AppContainer ACL update during the {stage} check. {exception.Message}");
+    }
+    catch (Exception exception)
+    {
+        throw new InvalidOperationException($"The brokered {stage} check failed: {exception}", exception);
     }
 }
 
@@ -2683,7 +2837,11 @@ static async Task NpxMcpServerUsesRealStdio()
 
     var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
     var npmCache = Path.Combine(localAppData, "npm-cache");
-    if (!Directory.Exists(Path.Combine(npmCache, "_npx")))
+    var npxCache = Path.Combine(npmCache, "_npx");
+    var cachedServerPackage = Directory.Exists(npxCache) && Directory.EnumerateDirectories(npxCache)
+        .Select(directory => Path.Combine(directory, "node_modules", "@modelcontextprotocol", "server-everything", "package.json"))
+        .Any(File.Exists);
+    if (!cachedServerPackage)
         throw new TestSkippedException("The official MCP server package is not cached; the test does not download packages automatically.");
     var environment = new Dictionary<string, string?>
     {
@@ -2883,10 +3041,12 @@ static void Throws<TException>(Action action) where TException : Exception
 sealed class FakeApproval(bool approved) : IUserApproval
 {
     public int RequestCount { get; private set; }
+    public JsonElement? LastArguments { get; private set; }
 
     public Task<bool> RequestAsync(ToolDefinition tool, JsonElement arguments, string reason, CancellationToken cancellationToken)
     {
         RequestCount++;
+        LastArguments = arguments.Clone();
         return Task.FromResult(approved);
     }
 }

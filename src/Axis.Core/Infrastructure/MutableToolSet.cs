@@ -59,6 +59,25 @@ public sealed class MutableToolSet : IToolRegistry, IReadOnlyList<ITool>
         return removed;
     }
 
+    public int RemoveRange(IEnumerable<ITool> expectedTools)
+    {
+        ArgumentNullException.ThrowIfNull(expectedTools);
+        var removed = 0;
+        lock (_gate)
+        {
+            foreach (var expected in expectedTools.Distinct<ITool>(ReferenceEqualityComparer.Instance))
+            {
+                if (_tools.TryGetValue(expected.Definition.Name, out var current) && ReferenceEquals(current, expected))
+                {
+                    _tools.Remove(expected.Definition.Name);
+                    _ordered.Remove(expected);
+                    removed++;
+                }
+            }
+        }
+        return removed;
+    }
+
     public bool TryGet(string name, out ITool? tool)
     {
         lock (_gate)

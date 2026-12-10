@@ -26,7 +26,13 @@ internal static partial class PluginManifestValidator
         if (manifest.Launch.EnvironmentVariables?.Count > 32 ||
             manifest.Launch.EnvironmentVariables?.Any(entry => string.IsNullOrWhiteSpace(entry.Key) ||
                 !Regex.IsMatch(entry.Key, "^[A-Za-z_][A-Za-z0-9_]{0,127}$", RegexOptions.CultureInvariant) ||
-                entry.Value is null || entry.Value.Length > 8192 || entry.Value.Any(char.IsControl)) == true)
+                entry.Value is null || entry.Value.Length > 8192 || entry.Value.Any(char.IsControl) ||
+                entry.Key.Contains("TOKEN", StringComparison.OrdinalIgnoreCase) ||
+                entry.Key.Contains("KEY", StringComparison.OrdinalIgnoreCase) ||
+                entry.Key.Contains("SECRET", StringComparison.OrdinalIgnoreCase) ||
+                entry.Key.Contains("PASSWORD", StringComparison.OrdinalIgnoreCase) ||
+                entry.Key.Contains("CREDENTIAL", StringComparison.OrdinalIgnoreCase) ||
+                entry.Key.Contains("AUTH", StringComparison.OrdinalIgnoreCase)) == true)
             throw new ArgumentException("Plugin environment variables are invalid or exceed the configured limits.", nameof(manifest));
         if (!Enum.IsDefined(manifest.Launch.Transport) || manifest.Launch.Transport != PluginTransportKind.Stdio)
             throw new NotSupportedException("Only MCP stdio plugin transport is supported.");

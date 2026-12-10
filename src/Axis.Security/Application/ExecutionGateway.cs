@@ -10,6 +10,8 @@ public sealed class ExecutionGateway(
     IPermissionPolicy policy,
     IUserApproval approval) : IExecutionGateway
 {
+    static ExecutionGateway() => AppContext.SetData("REGEX_DEFAULT_MATCH_TIMEOUT", TimeSpan.FromSeconds(1));
+
     public async Task<ToolResult> ExecuteAsync(ToolCall call, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -29,6 +31,29 @@ public sealed class ExecutionGateway(
 
         cancellationToken.ThrowIfCancellationRequested();
         return await tool.InvokeAsync(call.Arguments, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<ToolResult> ExecuteAsync(ITool expectedTool, ToolCall call, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(expectedTool);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!string.Equals(expectedTool.Definition.Name, call.Name, StringComparison.OrdinalIgnoreCase) ||
+            !registry.TryGet(call.Name, out var registered) || !ReferenceEquals(registered, expectedTool))
+            return ToolResult.Failure("tool_not_found", $"The expected tool '{call.Name}' is no longer registered.");
+
+        var validationError = Validate(expectedTool.Definition.InputSchema, call.Arguments);
+        if (validationError is not null)
+            return ToolResult.Failure("invalid_arguments", validationError);
+        var decision = policy.Evaluate(expectedTool.Definition, call.Arguments);
+        if (decision.Outcome == PolicyOutcome.Deny)
+            return ToolResult.Failure("policy_denied", decision.Reason);
+        if (decision.Outcome == PolicyOutcome.RequireConfirmation &&
+            !await approval.RequestAsync(expectedTool.Definition, call.Arguments, decision.Reason, cancellationToken).ConfigureAwait(false))
+            return ToolResult.Failure("approval_denied", "The user did not approve this action.");
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!registry.TryGet(call.Name, out registered) || !ReferenceEquals(registered, expectedTool))
+            return ToolResult.Failure("tool_not_found", $"The expected tool '{call.Name}' is no longer registered.");
+        return await expectedTool.InvokeAsync(call.Arguments, cancellationToken).ConfigureAwait(false);
     }
 
     private static string? Validate(ToolInputSchema schema, JsonElement arguments)
@@ -101,19 +126,46 @@ public sealed class ExecutionGateway(
                 return true;
             if (current.ValueKind == JsonValueKind.Object)
             {
+                var schemaChildren = new List<JsonElement>();
                 foreach (var property in current.EnumerateObject())
                 {
                     if ((property.Name is "$ref" or "$dynamicRef") &&
                         (property.Value.ValueKind != JsonValueKind.String ||
                          property.Value.GetString() is not { } reference || !reference.StartsWith('#')))
                         return true;
-                    pending.Push((property.Value, depth + 1));
+                    switch (property.Name)
+                    {
+                        case "$defs":
+                        case "definitions":
+                        case "properties":
+                        case "patternProperties":
+                        case "dependentSchemas":
+                            if (property.Value.ValueKind == JsonValueKind.Object)
+                                schemaChildren.AddRange(property.Value.EnumerateObject().Select(child => child.Value));
+                            break;
+                        case "items":
+                        case "additionalProperties":
+                        case "unevaluatedProperties":
+                        case "propertyNames":
+                        case "contains":
+                        case "not":
+                        case "if":
+                        case "then":
+                        case "else":
+                        case "contentSchema":
+                            if (property.Value.ValueKind == JsonValueKind.Object)
+                                schemaChildren.Add(property.Value);
+                            break;
+                        case "allOf":
+                        case "anyOf":
+                        case "oneOf":
+                            if (property.Value.ValueKind == JsonValueKind.Array)
+                                schemaChildren.AddRange(property.Value.EnumerateArray());
+                            break;
+                    }
                 }
-            }
-            else if (current.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var item in current.EnumerateArray())
-                    pending.Push((item, depth + 1));
+                foreach (var child in schemaChildren)
+                    pending.Push((child, depth + 1));
             }
         }
         return false;

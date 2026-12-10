@@ -117,8 +117,10 @@ public sealed class PluginCommandHandler : ITool
             };
             if (installDocument is not null)
             {
+                confirmation["working_directory"] = installDocument.Manifest.Launch.WorkingDirectory;
                 confirmation["command"] = installDocument.Manifest.Launch.Command;
                 confirmation["arguments"] = installDocument.Manifest.Launch.Arguments;
+                confirmation["environment_variables"] = installDocument.Manifest.Launch.EnvironmentVariables ?? new Dictionary<string, string>();
                 confirmation["resource_grants"] = installDocument.ResourceGrants;
                 confirmation["tool_policies"] = installDocument.Manifest.ToolPolicies;
             }
@@ -138,8 +140,14 @@ public sealed class PluginCommandHandler : ITool
         {
             if (!_pending.TryGetValue(requestId, out var document) || document.Manifest.Id != pluginId)
                 return ToolResult.Failure("plugin_install_not_authorized", "No matching user-requested installation is pending.");
-            await ((IPluginRegistry)_registry).RegisterAsync(document.Manifest, document.ResourceGrants, cancellationToken).ConfigureAwait(false);
-            return ToolResult.Success($"Installed plugin '{document.Manifest.Name}'. Its process will still require confirmation each time it starts.");
+            try
+            {
+                await ((IPluginRegistry)_registry).RegisterAsync(document.Manifest, document.ResourceGrants, cancellationToken).ConfigureAwait(false);
+                return ToolResult.Success($"Installed plugin '{document.Manifest.Name}'. Its process will still require confirmation each time it starts.");
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+            catch (Exception exception) when (exception is ArgumentException or InvalidOperationException or IOException or UnauthorizedAccessException or Microsoft.Data.Sqlite.SqliteException)
+            { return ToolResult.Failure("plugin_install_failed", $"Plugin installation failed: {exception.Message}"); }
         }
         if (action == "remove")
         {
@@ -165,6 +173,9 @@ public sealed class PluginCommandHandler : ITool
             throw new ArgumentException("Manifest exceeds the 256 KB limit.");
         var document = await JsonSerializer.DeserializeAsync<PluginInstallDocument>(stream, new JsonSerializerOptions(JsonOptions) { PropertyNameCaseInsensitive = true }, cancellationToken)
             .ConfigureAwait(false) ?? throw new JsonException("Manifest is empty.");
+        ArgumentNullException.ThrowIfNull(document.Manifest);
+        ArgumentNullException.ThrowIfNull(document.ResourceGrants);
+        PluginManifestValidator.Validate(document.Manifest);
         PluginResourceGrantEvaluator.Validate(document.ResourceGrants);
         if (document.Manifest.Launch.EnvironmentVariables?.Any(entry => entry.Key.Contains("TOKEN", StringComparison.OrdinalIgnoreCase) || entry.Key.Contains("KEY", StringComparison.OrdinalIgnoreCase) || entry.Key.Contains("SECRET", StringComparison.OrdinalIgnoreCase)) == true)
             throw new ArgumentException("Secrets must not be stored in plugin manifests or environment variables.");

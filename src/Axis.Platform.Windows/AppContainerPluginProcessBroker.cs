@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Diagnostics;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
@@ -26,6 +27,14 @@ public static class AppContainerPluginProcessBroker
     private const uint StdOutputHandle = unchecked((uint)-11);
     private const uint StdErrorHandle = unchecked((uint)-12);
     private const uint InternetClientCapability = 1;
+    private const uint PluginExitGracePeriodMilliseconds = 20_000;
+    private const uint ReadControl = 0x00020000;
+    private const uint WriteDac = 0x00040000;
+    private const uint OpenExisting = 3;
+    private const uint FileFlagBackupSemantics = 0x02000000;
+    private const uint FileFlagOpenReparsePoint = 0x00200000;
+    private const int SeFileObject = 1;
+    private const uint DaclSecurityInformation = 0x00000004;
 
     /// <summary>Entry point used by the Axis CLI broker mode. The parent has already confirmed startup.</summary>
     public static async Task<int> RunFromEnvironmentAsync(CancellationToken cancellationToken = default)
@@ -66,6 +75,7 @@ public static class AppContainerPluginProcessBroker
     private static Task<int> RunAsync(PluginBrokerRequest request, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        RecoverAbandonedSandboxes();
         var command = Path.GetFullPath(request.Launch.Command);
         if (!Path.IsPathFullyQualified(request.Launch.Command) || !File.Exists(command))
             throw new InvalidOperationException("The plugin command must be an existing absolute file path.");
@@ -80,7 +90,8 @@ public static class AppContainerPluginProcessBroker
 
         var profileName = $"Axis.Plugin.{Guid.NewGuid():N}";
         var appContainerSid = CreateProfile(profileName);
-        var temporaryAccess = new List<(string Path, FileSystemAccessRule Rule)>();
+        string? recoveryJournal = null;
+        var temporaryAccess = new List<TemporaryDirectoryAccess>();
         IntPtr capabilitySid = IntPtr.Zero;
         IntPtr capabilityArray = IntPtr.Zero;
         IntPtr attributeList = IntPtr.Zero;
@@ -96,9 +107,10 @@ public static class AppContainerPluginProcessBroker
 
         try
         {
+            recoveryJournal = WriteRecoveryJournal(profileName, appContainerSid, request.ResourceGrants);
             var hasNetwork = request.ResourceGrants.Any(grant => grant.Kind == PluginResourceKind.InternetClient);
             foreach (var grant in request.ResourceGrants.Where(grant => grant.Kind is PluginResourceKind.DirectoryRead or PluginResourceKind.DirectoryWrite))
-                temporaryAccess.Add(GrantDirectoryAccess(appContainerSid, grant));
+                temporaryAccess.AddRange(GrantDirectoryAccess(appContainerSid, grant));
 
             var capabilities = IntPtr.Zero;
             uint capabilityCount = 0;
@@ -174,6 +186,8 @@ public static class AppContainerPluginProcessBroker
                         throw new InvalidOperationException("Plugin environment cannot override Axis broker configuration.");
                     environmentValues[entry.Key] = entry.Value;
                 }
+            ConfigureAppContainerProfileDirectories(appContainerSid, command, environmentValues);
+            ConfigureNodeAppContainerPathResolution(command, environmentValues);
             environment = BuildEnvironmentBlock(environmentValues);
 
             job = CreateJobObject(IntPtr.Zero, null);
@@ -211,7 +225,17 @@ public static class AppContainerPluginProcessBroker
             foreach (var handle in handles)
                 _ = CloseHandle(handle);
             stdHandlesClosed = true;
-            _ = WaitForSingleObject(processInfo.Process, uint.MaxValue);
+            var waitResult = WaitForSingleObject(processInfo.Process, PluginExitGracePeriodMilliseconds);
+            if (waitResult == 0x00000102) // WAIT_TIMEOUT
+            {
+                // The MCP server may ignore stdin EOF. Kill its job before the SDK's longer
+                // shutdown timeout expires so this broker always reaches ACL/profile cleanup.
+                if (!TerminateJobObject(job, 124))
+                    _ = TerminateProcess(processInfo.Process, 124);
+                _ = WaitForSingleObject(processInfo.Process, 5_000);
+            }
+            else if (waitResult != 0)
+                throw new InvalidOperationException($"Waiting for the sandboxed plugin failed (Windows error {Marshal.GetLastWin32Error()}).");
             if (!GetExitCodeProcess(processInfo.Process, out var exitCode))
                 return Task.FromResult(126);
             return Task.FromResult(unchecked((int)exitCode));
@@ -231,10 +255,11 @@ public static class AppContainerPluginProcessBroker
             {
                 // Keep parent std handles open only if process creation failed before ownership transfer.
             }
-            foreach (var (path, rule) in temporaryAccess.AsEnumerable().Reverse())
+            foreach (var access in temporaryAccess.AsEnumerable().Reverse())
             {
-                try { RevokeDirectoryAccess(path, rule); }
+                try { RevokeDirectoryAccess(access); }
                 catch (Exception exception) { cleanupFailure ??= exception; }
+                finally { access.Handle.Dispose(); }
             }
             if (environment != IntPtr.Zero)
                 Marshal.FreeHGlobal(environment);
@@ -257,6 +282,11 @@ public static class AppContainerPluginProcessBroker
             var deleteProfileResult = DeleteAppContainerProfile(profileName);
             if (deleteProfileResult < 0)
                 cleanupFailure ??= new InvalidOperationException($"Could not remove the temporary AppContainer profile (HRESULT 0x{deleteProfileResult:X8}).");
+            if (cleanupFailure is null && recoveryJournal is not null)
+            {
+                try { File.Delete(recoveryJournal); }
+                catch (Exception exception) { cleanupFailure = exception; }
+            }
             if (cleanupFailure is not null)
                 throw new InvalidOperationException("Plugin sandbox cleanup was incomplete.", cleanupFailure);
         }
@@ -269,6 +299,191 @@ public static class AppContainerPluginProcessBroker
         if (result < 0)
             throw new InvalidOperationException($"Could not create the AppContainer profile (HRESULT 0x{result:X8}).");
         return sid;
+    }
+
+    private sealed record RecoveryDirectory(string Path, string VolumeRoot, uint VolumeSerial, uint FileIndexHigh, uint FileIndexLow);
+    private sealed record SandboxRecoveryJournal(string ProfileName, string Sid, int BrokerProcessId, long BrokerStartUtcTicks,
+        IReadOnlyList<RecoveryDirectory> Directories, IReadOnlyList<string>? LegacyDirectoryPaths = null);
+
+    private static string WriteRecoveryJournal(string profileName, IntPtr sid, IReadOnlyList<PluginResourceGrant> grants)
+    {
+        var directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Axis", "PluginBrokerRecovery");
+        Directory.CreateDirectory(directory);
+        var directories = grants.Where(grant => grant.Kind is PluginResourceKind.DirectoryRead or PluginResourceKind.DirectoryWrite)
+            .SelectMany(grant => GetGrantPathChain(grant.Target!)).Distinct(StringComparer.OrdinalIgnoreCase)
+            .Select(path => GetRecoveryDirectoryIdentity(path)).ToArray();
+        using var current = Process.GetCurrentProcess();
+        var journal = new SandboxRecoveryJournal(profileName, new SecurityIdentifier(sid).Value, current.Id,
+            current.StartTime.ToUniversalTime().Ticks, directories);
+        var path = Path.Combine(directory, $"{profileName}.json");
+        File.WriteAllText(path, JsonSerializer.Serialize(journal));
+        return path;
+    }
+
+    private static IEnumerable<string> GetGrantPathChain(string path)
+    {
+        var current = Path.GetFullPath(path);
+        while (true)
+        {
+            var root = Path.GetPathRoot(current)!;
+            if (!current.Equals(root, StringComparison.OrdinalIgnoreCase) &&
+                !current.Equals(Path.Combine(root, "Users"), StringComparison.OrdinalIgnoreCase))
+                yield return current;
+            if (Directory.GetParent(current) is not { } parent) yield break;
+            current = parent.FullName;
+        }
+    }
+
+    private static void RecoverAbandonedSandboxes()
+    {
+        var directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Axis", "PluginBrokerRecovery");
+        if (!Directory.Exists(directory)) return;
+        foreach (var path in Directory.EnumerateFiles(directory, "Axis.Plugin.*.json"))
+        {
+            try
+            {
+                var journal = ReadRecoveryJournal(path);
+                if (journal is null || !journal.ProfileName.StartsWith("Axis.Plugin.", StringComparison.Ordinal) ||
+                    !journal.Sid.StartsWith("S-1-15-2-", StringComparison.Ordinal) || IsBrokerStillRunning(journal))
+                    continue;
+                var identity = new SecurityIdentifier(journal.Sid);
+                foreach (var recoveredDirectory in journal.Directories.DistinctBy(item => item.VolumeSerial + ":" + item.FileIndexHigh + ":" + item.FileIndexLow, StringComparer.OrdinalIgnoreCase))
+                {
+                    using var handle = OpenRecoveryDirectory(recoveredDirectory);
+                    if (handle is null) continue;
+                    var security = ReadDirectorySecurity(handle);
+                    security.PurgeAccessRules(identity);
+                    WriteDirectorySecurity(handle, security);
+                }
+                foreach (var legacyPath in journal.LegacyDirectoryPaths ?? [])
+                {
+                    if (!Path.IsPathFullyQualified(legacyPath) || !Directory.Exists(legacyPath)) continue;
+                    var root = Path.GetPathRoot(legacyPath)!;
+                    if (legacyPath.Equals(root, StringComparison.OrdinalIgnoreCase) ||
+                        legacyPath.Equals(Path.Combine(root, "Users"), StringComparison.OrdinalIgnoreCase)) continue;
+                    EnsureNoReparsePoints(legacyPath);
+                    using var handle = OpenDirectoryIdentityHandle(legacyPath);
+                    var security = ReadDirectorySecurity(handle);
+                    security.PurgeAccessRules(identity);
+                    WriteDirectorySecurity(handle, security);
+                }
+                var result = DeleteAppContainerProfile(journal.ProfileName);
+                if (result >= 0 || result == unchecked((int)0x80070002)) File.Delete(path);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException or ArgumentException or InvalidOperationException)
+            {
+                // Keep the journal so the next trusted broker launch can retry cleanup.
+            }
+        }
+    }
+
+    private static SandboxRecoveryJournal? ReadRecoveryJournal(string path)
+    {
+        using var document = JsonDocument.Parse(File.ReadAllText(path));
+        var root = document.RootElement;
+        var profileName = root.GetProperty("ProfileName").GetString() ?? string.Empty;
+        var sid = root.GetProperty("Sid").GetString() ?? string.Empty;
+        var processId = root.GetProperty("BrokerProcessId").GetInt32();
+        var startTicks = root.GetProperty("BrokerStartUtcTicks").GetInt64();
+        var entries = root.GetProperty("Directories").EnumerateArray().ToArray();
+        if (entries.Length == 0 || entries[0].ValueKind == JsonValueKind.String)
+            return new SandboxRecoveryJournal(profileName, sid, processId, startTicks, [], entries
+                .Where(entry => entry.ValueKind == JsonValueKind.String)
+                .Select(entry => entry.GetString()!)
+                .ToArray());
+        var directories = entries.Select(entry => JsonSerializer.Deserialize<RecoveryDirectory>(entry.GetRawText())
+            ?? throw new JsonException("Recovery journal directory identity is invalid.")).ToArray();
+        return new SandboxRecoveryJournal(profileName, sid, processId, startTicks, directories);
+    }
+
+    private static RecoveryDirectory GetRecoveryDirectoryIdentity(string path)
+    {
+        using var handle = OpenDirectoryIdentityHandle(path);
+        if (!GetFileInformationByHandle(handle, out var info))
+            throw new InvalidOperationException($"Could not identify granted directory '{path}' (Windows error {Marshal.GetLastWin32Error()}).");
+        EnsureDirectoryHandle(info, path);
+        return new RecoveryDirectory(path, Path.GetPathRoot(path)!, info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow);
+    }
+
+    private static SafeFileHandle? OpenRecoveryDirectory(RecoveryDirectory expected)
+    {
+        if (expected.VolumeRoot.StartsWith("\\\\", StringComparison.Ordinal))
+        {
+            if (!Directory.Exists(expected.Path)) return null;
+            var byPath = OpenDirectoryIdentityHandle(expected.Path);
+            if (GetFileInformationByHandle(byPath, out var pathInfo) &&
+                pathInfo.VolumeSerialNumber == expected.VolumeSerial &&
+                pathInfo.FileIndexHigh == expected.FileIndexHigh && pathInfo.FileIndexLow == expected.FileIndexLow)
+                return byPath;
+            byPath.Dispose();
+            throw new InvalidOperationException("A recovery path now identifies a different directory; preserving its journal.");
+        }
+
+        var volumePath = "\\\\.\\" + expected.VolumeRoot.TrimEnd('\\');
+        using var volume = CreateFileW(volumePath, 0x00000080, 0x00000001 | 0x00000002 | 0x00000004,
+            IntPtr.Zero, OpenExisting, 0, IntPtr.Zero);
+        if (volume.IsInvalid)
+            throw new IOException($"Could not open recovery volume '{volumePath}' (Windows error {Marshal.GetLastWin32Error()}).");
+        var fileId = new FILE_ID_DESCRIPTOR
+        {
+            Size = (uint)Marshal.SizeOf<FILE_ID_DESCRIPTOR>(),
+            Type = 0,
+            FileIdLow = ((ulong)expected.FileIndexHigh << 32) | expected.FileIndexLow,
+            FileIdHigh = 0
+        };
+        var handle = OpenFileById(volume, ref fileId, ReadControl | WriteDac, 0x00000001 | 0x00000002 | 0x00000004,
+            IntPtr.Zero, FileFlagBackupSemantics);
+        if (handle.IsInvalid)
+        {
+            var error = Marshal.GetLastWin32Error();
+            handle.Dispose();
+            if (error is 2 or 3) return null;
+            throw new IOException($"Could not reopen a granted directory by file identity (Windows error {error}).");
+        }
+        if (!GetFileInformationByHandle(handle, out var actual) || actual.VolumeSerialNumber != expected.VolumeSerial ||
+            actual.FileIndexHigh != expected.FileIndexHigh || actual.FileIndexLow != expected.FileIndexLow)
+        {
+            handle.Dispose();
+            return null;
+        }
+        return handle;
+    }
+
+    private static SafeFileHandle OpenDirectoryIdentityHandle(string path)
+    {
+        var handle = CreateFileW(path, ReadControl | WriteDac | 0x00000080, 0x00000001 | 0x00000002 | 0x00000004,
+            IntPtr.Zero, OpenExisting, FileFlagBackupSemantics | FileFlagOpenReparsePoint, IntPtr.Zero);
+        if (handle.IsInvalid)
+        {
+            var error = Marshal.GetLastWin32Error();
+            handle.Dispose();
+            throw new IOException($"Could not open directory identity for '{path}' (Windows error {error}).", new System.ComponentModel.Win32Exception(error));
+        }
+        try
+        {
+            if (GetFileInformationByHandle(handle, out var info)) EnsureDirectoryHandle(info, path);
+            else throw new IOException($"Could not inspect directory identity for '{path}'.");
+        }
+        catch { handle.Dispose(); throw; }
+        return handle;
+    }
+
+    private static void EnsureDirectoryHandle(BY_HANDLE_FILE_INFORMATION information, string path)
+    {
+        if ((information.FileAttributes & (uint)FileAttributes.Directory) == 0 ||
+            (information.FileAttributes & (uint)FileAttributes.ReparsePoint) != 0)
+            throw new InvalidOperationException($"Granted path is not a regular directory: {path}");
+    }
+
+    private static bool IsBrokerStillRunning(SandboxRecoveryJournal journal)
+    {
+        try
+        {
+            using var process = Process.GetProcessById(journal.BrokerProcessId);
+            return process.StartTime.ToUniversalTime().Ticks == journal.BrokerStartUtcTicks;
+        }
+        catch (ArgumentException) { return false; }
+        catch (InvalidOperationException) { return false; }
     }
 
     private static (string Application, string CommandLine) BuildCommandLine(string command, IReadOnlyList<string> arguments)
@@ -334,7 +549,9 @@ public static class AppContainerPluginProcessBroker
         }
     }
 
-    private static (string Path, FileSystemAccessRule Rule) GrantDirectoryAccess(IntPtr sid, PluginResourceGrant grant)
+    private sealed record TemporaryDirectoryAccess(string Path, SafeFileHandle Handle, FileSystemAccessRule Rule);
+
+    private static IReadOnlyList<TemporaryDirectoryAccess> GrantDirectoryAccess(IntPtr sid, PluginResourceGrant grant)
     {
         if (string.IsNullOrWhiteSpace(grant.Target) || !Path.IsPathFullyQualified(grant.Target))
             throw new InvalidOperationException("Granted plugin directories must be absolute paths.");
@@ -342,35 +559,179 @@ public static class AppContainerPluginProcessBroker
         if (!Directory.Exists(path))
             throw new InvalidOperationException($"Granted plugin directory does not exist: {path}");
         EnsureNoReparsePoints(path);
-        var rights = grant.Kind == PluginResourceKind.DirectoryRead
-            ? FileSystemRights.ReadAndExecute
-            : FileSystemRights.ReadAndExecute | FileSystemRights.Write;
-        var rule = new FileSystemAccessRule(new SecurityIdentifier(sid), rights,
-            InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
-            PropagationFlags.None, AccessControlType.Allow);
-        var directoryInfo = new DirectoryInfo(path);
-        var security = directoryInfo.GetAccessControl();
-        security.AddAccessRule(rule);
-        try { directoryInfo.SetAccessControl(security); }
-        catch (UnauthorizedAccessException exception)
+        var rules = new List<TemporaryDirectoryAccess>();
+        var identity = new SecurityIdentifier(sid);
+        var root = Path.GetPathRoot(path)!;
+        var parent = Directory.GetParent(path)?.FullName;
+        var parents = new Stack<string>();
+        while (parent is not null && !parent.Equals(root, StringComparison.OrdinalIgnoreCase) &&
+               !parent.Equals(Path.Combine(root, "Users"), StringComparison.OrdinalIgnoreCase))
         {
-            throw new UnauthorizedAccessException(
-                $"Windows denied adding an AppContainer grant to directory '{path}': {exception.Message}", exception);
+            parents.Push(parent);
+            parent = Directory.GetParent(parent)?.FullName;
         }
-        return (path, rule);
+        try
+        {
+            while (parents.TryPop(out var parentPath))
+            {
+                var traversalRule = new FileSystemAccessRule(identity,
+                    FileSystemRights.Traverse | FileSystemRights.ReadAttributes,
+                    InheritanceFlags.None, PropagationFlags.None, AccessControlType.Allow);
+                AddTemporaryDirectoryRule(parentPath, traversalRule, rules);
+            }
+
+            var rights = grant.Kind == PluginResourceKind.DirectoryRead
+                ? FileSystemRights.ReadAndExecute
+                : FileSystemRights.Modify;
+            var rule = new FileSystemAccessRule(identity, rights,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None, AccessControlType.Allow);
+            AddTemporaryDirectoryRule(path, rule, rules);
+        }
+        catch
+        {
+            foreach (var access in rules.AsEnumerable().Reverse())
+            {
+                try { RevokeDirectoryAccess(access); }
+                finally { access.Handle.Dispose(); }
+            }
+            throw;
+        }
+        return rules;
     }
 
-    private static void RevokeDirectoryAccess(string path, FileSystemAccessRule rule)
+    private static void AddTemporaryDirectoryRule(string path, FileSystemAccessRule rule,
+        List<TemporaryDirectoryAccess> rules)
     {
         EnsureNoReparsePoints(path);
-        var directoryInfo = new DirectoryInfo(path);
-        var security = directoryInfo.GetAccessControl();
-        security.RemoveAccessRuleSpecific(rule);
-        try { directoryInfo.SetAccessControl(security); }
-        catch (UnauthorizedAccessException exception)
+        var handle = CreateDirectorySecurityHandle(path);
+        try
+        {
+            UpdateDirectoryAccess(handle, rule, add: true);
+            rules.Add(new TemporaryDirectoryAccess(path, handle, rule));
+        }
+        catch
+        {
+            handle.Dispose();
+            throw;
+        }
+    }
+
+    private static void RevokeDirectoryAccess(TemporaryDirectoryAccess access)
+    {
+        try { UpdateDirectoryAccess(access.Handle, access.Rule, add: false); }
+        catch (Exception exception) when (exception is UnauthorizedAccessException or System.Security.SecurityException)
         {
             throw new UnauthorizedAccessException(
-                $"Windows denied removing an AppContainer grant from directory '{path}': {exception.Message}", exception);
+                $"Windows denied removing an AppContainer grant from directory '{access.Path}': {exception.Message}", exception);
+        }
+    }
+
+    private static SafeFileHandle CreateDirectorySecurityHandle(string path)
+    {
+        var handle = CreateFileW(path, ReadControl | WriteDac, 0x00000001 | 0x00000002 | 0x00000004,
+            IntPtr.Zero, OpenExisting, FileFlagBackupSemantics | FileFlagOpenReparsePoint, IntPtr.Zero);
+        if (handle.IsInvalid)
+        {
+            var error = Marshal.GetLastWin32Error();
+            handle.Dispose();
+            throw new UnauthorizedAccessException($"Windows denied opening a directory ACL handle for '{path}' (error {error}).");
+        }
+        try
+        {
+            if (!GetFileInformationByHandle(handle, out var info))
+                throw new IOException($"Could not inspect directory ACL handle for '{path}' (error {Marshal.GetLastWin32Error()}).");
+            EnsureDirectoryHandle(info, path);
+        }
+        catch { handle.Dispose(); throw; }
+        return handle;
+    }
+
+    private static void UpdateDirectoryAccess(SafeFileHandle handle, FileSystemAccessRule rule, bool add)
+    {
+        var security = ReadDirectorySecurity(handle);
+        if (add) security.AddAccessRule(rule);
+        else security.RemoveAccessRuleSpecific(rule);
+        WriteDirectorySecurity(handle, security);
+    }
+
+    private static DirectorySecurity ReadDirectorySecurity(SafeFileHandle handle)
+    {
+        var result = GetSecurityInfo(handle.DangerousGetHandle(), SeFileObject, DaclSecurityInformation,
+            IntPtr.Zero, IntPtr.Zero, out _, IntPtr.Zero, out var descriptor);
+        if (result != 0)
+            throw new UnauthorizedAccessException($"Could not read a granted directory ACL (Windows error {result}).");
+        try
+        {
+            var descriptorBytes = new byte[GetSecurityDescriptorLength(descriptor)];
+            Marshal.Copy(descriptor, descriptorBytes, 0, descriptorBytes.Length);
+            var security = new DirectorySecurity();
+            security.SetSecurityDescriptorBinaryForm(descriptorBytes);
+            return security;
+        }
+        finally { _ = LocalFree(descriptor); }
+    }
+
+    private static void WriteDirectorySecurity(SafeFileHandle handle, DirectorySecurity security)
+    {
+        var updated = new RawSecurityDescriptor(security.GetSecurityDescriptorBinaryForm(), 0);
+        if (updated.DiscretionaryAcl is null)
+            throw new UnauthorizedAccessException("The directory has no DACL to update.");
+        var aclBytes = new byte[updated.DiscretionaryAcl.BinaryLength];
+        updated.DiscretionaryAcl.GetBinaryForm(aclBytes, 0);
+        var acl = Marshal.AllocHGlobal(aclBytes.Length);
+        try
+        {
+            Marshal.Copy(aclBytes, 0, acl, aclBytes.Length);
+            var result = SetSecurityInfo(handle.DangerousGetHandle(), SeFileObject, DaclSecurityInformation,
+                IntPtr.Zero, IntPtr.Zero, acl, IntPtr.Zero);
+            if (result != 0)
+                throw new UnauthorizedAccessException($"Could not update a granted directory ACL (Windows error {result}).");
+        }
+        finally { Marshal.FreeHGlobal(acl); }
+    }
+
+    private static void ConfigureNodeAppContainerPathResolution(string command, IDictionary<string, string> environment)
+    {
+        var executableName = Path.GetFileName(command);
+        if (!executableName.Equals("node.exe", StringComparison.OrdinalIgnoreCase) &&
+            !executableName.Equals("npx.cmd", StringComparison.OrdinalIgnoreCase) &&
+            !executableName.Equals("npm.cmd", StringComparison.OrdinalIgnoreCase))
+            return;
+
+        const string pathResolutionOptions = "--preserve-symlinks --preserve-symlinks-main";
+        environment.TryGetValue("NODE_OPTIONS", out var existingOptions);
+        environment["NODE_OPTIONS"] = string.IsNullOrWhiteSpace(existingOptions)
+            ? pathResolutionOptions
+            : $"{existingOptions} {pathResolutionOptions}";
+    }
+
+    private static void ConfigureAppContainerProfileDirectories(IntPtr appContainerSid, string command, IDictionary<string, string> environment)
+    {
+        if (GetAppContainerFolderPath(new SecurityIdentifier(appContainerSid).Value, out var profilePathPointer) < 0 || profilePathPointer == IntPtr.Zero)
+            throw new InvalidOperationException("Windows could not resolve the private AppContainer data directory.");
+        string profilePath;
+        try { profilePath = Marshal.PtrToStringUni(profilePathPointer) ?? throw new InvalidOperationException("Windows returned an invalid AppContainer data directory."); }
+        finally { _ = CoTaskMemFree(profilePathPointer); }
+
+        var temporaryDirectory = Path.Combine(profilePath, "Temp");
+        Directory.CreateDirectory(temporaryDirectory);
+        environment["LOCALAPPDATA"] = profilePath;
+        environment["APPDATA"] = profilePath;
+        environment["USERPROFILE"] = profilePath;
+        environment["HOME"] = profilePath;
+        environment["TEMP"] = temporaryDirectory;
+        environment["TMP"] = temporaryDirectory;
+
+        var executableName = Path.GetFileName(command);
+        if (executableName.Equals("npx.cmd", StringComparison.OrdinalIgnoreCase) ||
+            executableName.Equals("npm.cmd", StringComparison.OrdinalIgnoreCase))
+        {
+            environment["NPM_CONFIG_CACHE"] = Path.Combine(profilePath, "npm-cache");
+            environment["NPM_CONFIG_PREFIX"] = Path.Combine(profilePath, "npm-prefix");
+            environment["NPM_CONFIG_LOCAL_PREFIX"] = Path.Combine(profilePath, "npm-prefix");
+            Directory.CreateDirectory(environment["NPM_CONFIG_CACHE"]);
+            Directory.CreateDirectory(environment["NPM_CONFIG_PREFIX"]);
         }
     }
 
@@ -391,6 +752,28 @@ public static class AppContainerPluginProcessBroker
     [StructLayout(LayoutKind.Sequential)]
     private struct PROCESS_INFORMATION { public IntPtr Process; public IntPtr Thread; public uint ProcessId; public uint ThreadId; }
     [StructLayout(LayoutKind.Sequential)]
+    private struct BY_HANDLE_FILE_INFORMATION
+    {
+        public uint FileAttributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME CreationTime;
+        public System.Runtime.InteropServices.ComTypes.FILETIME LastAccessTime;
+        public System.Runtime.InteropServices.ComTypes.FILETIME LastWriteTime;
+        public uint VolumeSerialNumber;
+        public uint FileSizeHigh;
+        public uint FileSizeLow;
+        public uint NumberOfLinks;
+        public uint FileIndexHigh;
+        public uint FileIndexLow;
+    }
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    private struct FILE_ID_DESCRIPTOR
+    {
+        public uint Size;
+        public int Type;
+        public ulong FileIdLow;
+        public ulong FileIdHigh;
+    }
+    [StructLayout(LayoutKind.Sequential)]
     private struct JOBOBJECT_BASIC_LIMIT_INFORMATION
     {
         public long PerProcessUserTimeLimit; public long PerJobUserTimeLimit; public uint LimitFlags;
@@ -407,21 +790,30 @@ public static class AppContainerPluginProcessBroker
     }
 
     [DllImport("userenv.dll", CharSet = CharSet.Unicode)] private static extern int CreateAppContainerProfile(string appContainerName, string displayName, string description, IntPtr capabilities, uint capabilityCount, out IntPtr appContainerSid);
+    [DllImport("userenv.dll", CharSet = CharSet.Unicode)] private static extern int GetAppContainerFolderPath(string appContainerSid, out IntPtr path);
+    [DllImport("ole32.dll")] private static extern int CoTaskMemFree(IntPtr memory);
     [DllImport("userenv.dll", CharSet = CharSet.Unicode)] private static extern int DeleteAppContainerProfile(string appContainerName);
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool ConvertStringSidToSid(string stringSid, out IntPtr sid);
     [DllImport("advapi32.dll")] private static extern IntPtr FreeSid(IntPtr sid);
+    [DllImport("advapi32.dll")] private static extern uint GetSecurityInfo(IntPtr handle, int objectType, uint securityInfo, IntPtr owner, IntPtr group, out IntPtr dacl, IntPtr sacl, out IntPtr securityDescriptor);
+    [DllImport("advapi32.dll")] private static extern uint SetSecurityInfo(IntPtr handle, int objectType, uint securityInfo, IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl);
+    [DllImport("advapi32.dll")] private static extern uint GetSecurityDescriptorLength(IntPtr securityDescriptor);
     [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr LocalFree(IntPtr memory);
     [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr GetStdHandle(uint handle);
     [DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool InitializeProcThreadAttributeList(IntPtr list, int attributeCount, uint flags, ref IntPtr size);
     [DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool UpdateProcThreadAttribute(IntPtr list, uint flags, uint attribute, IntPtr value, int size, IntPtr previousValue, IntPtr returnSize);
     [DllImport("kernel32.dll")] private static extern void DeleteProcThreadAttributeList(IntPtr list);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool CreateProcessW(string applicationName, StringBuilder commandLine, IntPtr processAttributes, IntPtr threadAttributes, [MarshalAs(UnmanagedType.Bool)] bool inheritHandles, uint creationFlags, IntPtr environment, string currentDirectory, ref STARTUPINFOEX startupInfo, out PROCESS_INFORMATION processInformation);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern SafeFileHandle CreateFileW(string fileName, uint desiredAccess, uint shareMode, IntPtr securityAttributes, uint creationDisposition, uint flagsAndAttributes, IntPtr templateFile);
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern SafeFileHandle OpenFileById(SafeFileHandle volume, ref FILE_ID_DESCRIPTOR fileId, uint desiredAccess, uint shareMode, IntPtr securityAttributes, uint flagsAndAttributes);
     [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr CreateJobObject(IntPtr jobAttributes, string? name);
     [DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool SetInformationJobObject(IntPtr job, uint informationClass, IntPtr information, uint informationLength);
+    [DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool TerminateJobObject(IntPtr job, uint exitCode);
     [DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
     [DllImport("kernel32.dll", SetLastError = true)] private static extern uint ResumeThread(IntPtr thread);
     [DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool TerminateProcess(IntPtr process, uint exitCode);
     [DllImport("kernel32.dll", SetLastError = true)] private static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
     [DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool GetExitCodeProcess(IntPtr process, out uint exitCode);
+    [DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out BY_HANDLE_FILE_INFORMATION information);
     [DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool CloseHandle(IntPtr handle);
 }

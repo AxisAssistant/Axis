@@ -43,7 +43,7 @@ The launcher verifies Ollama and the selected model, builds Axis, then starts th
 The manual configuration below is also available if you prefer to launch Axis directly.
 ### MCP plugins (Windows preview)
 
-The CLI supports `/plugin install <manifest.json>`, `/plugin list`, `/plugin start <id>`, `/plugin stop <id>` and `/plugin remove <id>`. Installation and removal go through the permission gateway. Every start requires a fresh confirmation. Plugin definitions and user-selected tool risk policies are stored in `plugins.db` under the private Axis data directory. Tools and their JSON Schemas are discovered from the running MCP server; names and schemas are not copied into the manifest. Unknown tools require confirmation on every call.
+The CLI supports `/plugin install <manifest.json>`, `/plugin list`, `/plugin start <id>`, `/plugin stop <id>` and `/plugin remove <id>`. Installation and removal go through the permission gateway. Every start requires a fresh confirmation. Plugin definitions and user-selected tool risk policies are stored in `plugins.db` under the private Axis data directory. Tool definitions and JSON Schemas are discovered from the running MCP server and are not copied into the manifest. `toolPolicies` keys must use the tool names returned by that server to select their user-defined risk policies. A tool without a matching policy defaults to `Unknown` and requires confirmation on every call.
 
 The install file is a user-authored JSON document. Example:
 

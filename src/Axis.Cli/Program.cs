@@ -176,7 +176,7 @@ var brokerExecutable = Environment.ProcessPath ?? throw new InvalidOperationExce
 var brokerArguments = Path.GetFileNameWithoutExtension(brokerExecutable).Equals("dotnet", StringComparison.OrdinalIgnoreCase)
     ? new[] { System.Reflection.Assembly.GetEntryAssembly()!.Location, "--axis-plugin-broker" }
     : ["--axis-plugin-broker"];
-var pluginHost = new McpPluginHost(new BrokeredMcpClientFactory(brokerExecutable, brokerArguments), interactiveTools, gateway);
+await using var pluginHost = new McpPluginHost(new BrokeredMcpClientFactory(brokerExecutable, brokerArguments), interactiveTools, gateway);
 var pluginCommands = new PluginCommandHandler(pluginRegistry, pluginHost, gateway, fileSystem);
 interactiveTools.RegisterRange([pluginCommands]);
 var orchestrator = new AssistantOrchestrator(modelScheduler.InteractiveModel, interactiveTools, gateway, onToolCall: call =>
@@ -249,7 +249,10 @@ while (true)
     }
     if (text.Equals("/plugin", StringComparison.OrdinalIgnoreCase) || text.StartsWith("/plugin ", StringComparison.OrdinalIgnoreCase))
     {
-        var pluginOutput = await pluginCommands.HandleAsync(text);
+        string pluginOutput;
+        try { pluginOutput = await pluginCommands.HandleAsync(text); }
+        catch (Exception exception) when (exception is ArgumentException or InvalidOperationException or IOException or UnauthorizedAccessException or System.Text.Json.JsonException or Microsoft.Data.Sqlite.SqliteException)
+        { pluginOutput = $"Plugin command failed: {exception.Message}"; }
         WriteConsoleLine(consoleOutputLock, pluginOutput);
         continue;
     }
