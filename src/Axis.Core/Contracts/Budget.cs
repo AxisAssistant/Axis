@@ -159,7 +159,13 @@ public interface IBudgetStore
         DateTimeOffset createdUtc);
 
     BudgetUsageRecord? GetUsage(long id);
-    bool UpdateUsage(long id, long? inputTokens, long? outputTokens, decimal? costYen);
+
+    /// <summary>
+    /// Saves the token counts reported after a call (null keeps the recorded count) and settles the cost in the same
+    /// transaction as the price lookup: unchanged counts keep their recorded cost, zero tokens cost zero yen, known
+    /// counts use the current price, and anything else is unknown. Returns null when the record does not exist.
+    /// </summary>
+    BudgetUsageRecord? RecordActualUsage(long id, long? inputTokens, long? outputTokens);
 
     /// <summary>Totals of the calls that match every filter given; a null filter matches everything.</summary>
     BudgetUsageTotals GetTotals(DateTimeOffset? sinceUtc, long? taskId, string? provider);

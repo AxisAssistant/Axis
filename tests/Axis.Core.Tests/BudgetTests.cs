@@ -26,6 +26,9 @@ internal static class BudgetTests
         ("budget: actual usage reported after the call updates the recorded tokens and cost", ActualUsageUpdatesRecord),
         ("budget: earlier calls with unknown cost keep a yen limit asking until their cost is known", UnknownCostInWindowKeepsYenLimitAsking),
         ("budget: setting a price fills in unknown costs, and new token counts never keep a stale cost", PriceFillsUnknownCostsAndStaleCostIsDropped),
+        ("budget: reporting the same usage again never re-prices a recorded cost", RepeatedUsageReportKeepsRecordedCost),
+        ("budget: a call that reports zero tokens costs zero yen even without a price", ZeroTokenReportCostsNothing),
+        ("budget: token counts reported while the first price is being set always end with a cost", ActualUsageAndFirstPriceCannotMissEachOther),
         ("budget: token counts over the allowed range are rejected before the user is asked", OversizedTokenCountsAreRejectedBeforeAsking),
         ("budget: periods start at the first local midnight when a clock change repeats or skips it", WindowStartHandlesClockChanges),
         ("budget: a database error during /budget is reported instead of ending the session", CommandHandlerReportsDatabaseErrors),
@@ -206,6 +209,75 @@ internal static class BudgetTests
         store.RemovePrice("codex", "gpt-x");
         gate.RecordActualUsage(kept.UsageId.Value, new BudgetActualUsage(2_000_000, 0));
         Equal(100m, store.GetUsage(kept.UsageId.Value)!.CostYen);
+    });
+
+    private static Task RepeatedUsageReportKeepsRecordedCost() => WithBudget(async (store, gate, _) =>
+    {
+        store.SetPrice(new BudgetPrice("openai", "gpt-x", 100m, 100m));
+        var call = await gate.AuthorizeAsync(new BudgetRequest("openai", "gpt-x"), new RecordingBudgetApproval(false), CancellationToken.None);
+        gate.RecordActualUsage(call.UsageId!.Value, new BudgetActualUsage(1_000_000, 0));
+        Equal(100m, store.GetUsage(call.UsageId.Value)!.CostYen);
+
+        // The price changes later. The same report again (for example a retry) must not rewrite what was recorded.
+        store.SetPrice(new BudgetPrice("openai", "gpt-x", 200m, 200m));
+        gate.RecordActualUsage(call.UsageId.Value, new BudgetActualUsage(1_000_000, 0));
+        Equal(100m, store.GetUsage(call.UsageId.Value)!.CostYen);
+        gate.RecordActualUsage(call.UsageId.Value, new BudgetActualUsage(null, null));
+        Equal(100m, store.GetUsage(call.UsageId.Value)!.CostYen);
+
+        // Different counts are new information and use the current price.
+        gate.RecordActualUsage(call.UsageId.Value, new BudgetActualUsage(2_000_000, 0));
+        Equal(400m, store.GetUsage(call.UsageId.Value)!.CostYen);
+        Throws<ArgumentException>(() => gate.RecordActualUsage(call.UsageId.Value + 100, new BudgetActualUsage(1, 1)));
+    });
+
+    private static Task ZeroTokenReportCostsNothing() => WithBudget(async (store, gate, _) =>
+    {
+        store.SetPrice(new BudgetPrice("openai", "gpt-x", 1m, 1m));
+        store.SetLimit(BudgetLimit.ForYen(BudgetPeriod.Month, 1_000m));
+        var priced = new BudgetRequest("openai", "gpt-x", EstimatedInputTokens: 10, EstimatedOutputTokens: 10);
+
+        // An unpriced call is approved, then fails before reaching the provider: the adapter reports (0, 0).
+        var failed = await gate.AuthorizeAsync(new BudgetRequest("codex", "gpt-y"), new RecordingBudgetApproval(true), CancellationToken.None);
+        gate.RecordActualUsage(failed.UsageId!.Value, new BudgetActualUsage(0, 0));
+
+        Equal(0m, store.GetUsage(failed.UsageId.Value)!.CostYen);
+        var totals = store.GetTotals(null, null, null);
+        Equal(1L, totals.Calls);
+        Equal(0L, totals.UnknownCostCalls);
+        // It used one call but no yen, so it does not make later priced calls ask.
+        Equal(BudgetAuthorizationOutcome.Allowed, (await gate.AuthorizeAsync(priced, new RecordingBudgetApproval(false), CancellationToken.None)).Outcome);
+
+        // Nonzero usage without a price is still unknown, not zero.
+        var unknown = await gate.AuthorizeAsync(new BudgetRequest("codex", "gpt-y"), new RecordingBudgetApproval(true), CancellationToken.None);
+        gate.RecordActualUsage(unknown.UsageId!.Value, new BudgetActualUsage(5, 0));
+        Assert(store.GetUsage(unknown.UsageId.Value)!.CostYen is null, "Nonzero usage without a price has unknown cost.");
+    });
+
+    private static Task ActualUsageAndFirstPriceCannotMissEachOther() => WithBudget(async (store, gate, _) =>
+    {
+        // The adapter reports tokens (through the gate) while the user sets the model's first price (straight on the
+        // store, as /budget price does). Whichever runs first, the record must end with both tokens and a cost.
+        for (var round = 0; round < 40; round++)
+        {
+            var model = $"model-{round}";
+            var call = await gate.AuthorizeAsync(new BudgetRequest("codex", model), new RecordingBudgetApproval(false), CancellationToken.None);
+            using var start = new ManualResetEventSlim();
+            var report = Task.Run(() =>
+            {
+                start.Wait();
+                gate.RecordActualUsage(call.UsageId!.Value, new BudgetActualUsage(1_000_000, 0));
+            });
+            var price = Task.Run(() =>
+            {
+                start.Wait();
+                store.SetPrice(new BudgetPrice("codex", model, 7m, 7m));
+            });
+            start.Set();
+            await Task.WhenAll(report, price);
+            Equal(7m, store.GetUsage(call.UsageId!.Value)!.CostYen);
+        }
+        Equal(0L, store.GetTotals(null, null, null).UnknownCostCalls);
     });
 
     private static Task OversizedTokenCountsAreRejectedBeforeAsking() => WithBudget(async (store, gate, _) =>

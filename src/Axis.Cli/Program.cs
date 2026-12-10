@@ -80,9 +80,23 @@ var memory = new SqliteMemoryStore(Path.Combine(dataDirectory, "memory.db"));
 var taskStore = new SqliteTaskStore(Path.Combine(dataDirectory, "tasks.db"));
 // External AI adapters (Issue #3) will be given budgetGate as IBudgetGate, which cannot change limits.
 // Limits change only through the /budget commands the user types below.
-var budgetStore = new SqliteBudgetStore(Path.Combine(dataDirectory, "budget.db"));
-var budgetGate = new BudgetGate(budgetStore);
-var budgetCommandHandler = new BudgetCommandHandler(budgetStore, budgetGate);
+// If budget.db cannot be opened, chat and background tasks still start; only budget tracking is off. In that state
+// budgetGate is null and no external AI adapter may be registered: a call that cannot be checked must not be made.
+BudgetGate? budgetGate = null;
+BudgetCommandHandler? budgetCommandHandler = null;
+string? budgetUnavailableReason = null;
+try
+{
+    var budgetStore = new SqliteBudgetStore(Path.Combine(dataDirectory, "budget.db"));
+    budgetGate = new BudgetGate(budgetStore);
+    budgetCommandHandler = new BudgetCommandHandler(budgetStore, budgetGate);
+}
+catch (Exception exception) when (exception is System.Data.Common.DbException or InvalidOperationException or IOException or UnauthorizedAccessException)
+{
+    budgetUnavailableReason = TaskNotificationFormatter.SanitizeSingleLine(exception.Message, "unknown error");
+    budgetGate = null;
+    budgetCommandHandler = null;
+}
 var searchEnabled = SearchToolRegistration.IsEnabled(
     Environment.GetEnvironmentVariable("AXIS_SEARCH_ENABLED"),
     Environment.GetEnvironmentVariable("AXIS_SEARXNG_ENDPOINT"));
@@ -187,6 +201,8 @@ Console.WriteLine($"Axis text session — local model '{modelName}', platform '{
 Console.WriteLine(searchEnabled
     ? "Local SearXNG search is enabled. Queries may be forwarded to its configured upstream search engines."
     : "Web search is disabled. Set AXIS_SEARCH_ENABLED=true to enable the configured local search provider.");
+if (budgetUnavailableReason is not null)
+    Console.WriteLine($"[Notice] Budget tracking is unavailable (budget.db could not be opened): {budgetUnavailableReason}");
 if (recoveredTasks > 0)
 {
     var totalNote = pausedTasks > recoveredTasks ? $" ({pausedTasks} paused in total)" : string.Empty;
@@ -235,7 +251,9 @@ while (true)
     }
     if (BudgetCommandHandler.CanHandle(text))
     {
-        WriteConsoleLine(consoleOutputLock, budgetCommandHandler.Handle(text));
+        WriteConsoleLine(consoleOutputLock, budgetCommandHandler is not null
+            ? budgetCommandHandler.Handle(text)
+            : $"Budget tracking is unavailable: {budgetUnavailableReason}");
         continue;
     }
     if (text.Equals("/clear", StringComparison.OrdinalIgnoreCase))

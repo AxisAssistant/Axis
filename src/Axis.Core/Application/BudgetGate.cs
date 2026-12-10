@@ -80,20 +80,12 @@ public sealed class BudgetGate(IBudgetStore store, TimeProvider? timeProvider = 
         ArgumentNullException.ThrowIfNull(actual);
         ValidateTokens(actual.InputTokens, actual.OutputTokens);
 
+        // The store settles the cost together with the price lookup in one transaction, so a price the user enters
+        // at the same moment (which does not go through this lock) cannot be missed by both sides.
         lock (_sync)
         {
-            var usage = _store.GetUsage(usageId) ?? throw new ArgumentException($"Usage record #{usageId} was not found.");
-            var input = actual.InputTokens ?? usage.InputTokens;
-            var output = actual.OutputTokens ?? usage.OutputTokens;
-            // The cost uses the price at the time it becomes known and is then kept, so later price edits do not rewrite history.
-            // Without a price, a cost worked out from other token counts no longer describes this call: it becomes
-            // unknown, and SqliteBudgetStore.SetPrice fills it in when the user enters a price.
-            decimal? cost;
-            if (input.HasValue && output.HasValue && FindPrice(usage.Provider, usage.Model) is { } price)
-                cost = price.CostYen(input.Value, output.Value);
-            else
-                cost = input == usage.InputTokens && output == usage.OutputTokens ? usage.CostYen : null;
-            _store.UpdateUsage(usageId, input, output, cost);
+            if (_store.RecordActualUsage(usageId, actual.InputTokens, actual.OutputTokens) is null)
+                throw new ArgumentException($"Usage record #{usageId} was not found.");
         }
     }
 

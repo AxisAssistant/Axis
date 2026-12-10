@@ -256,7 +256,13 @@ public sealed class SqliteBudgetStore : IBudgetStore
     public BudgetUsageRecord? GetUsage(long id)
     {
         using var connection = Open();
+        return ReadUsage(connection, null, id);
+    }
+
+    private static BudgetUsageRecord? ReadUsage(SqliteConnection connection, SqliteTransaction? transaction, long id)
+    {
         using var command = connection.CreateCommand();
+        command.Transaction = transaction;
         command.CommandText = """
             SELECT id, provider, model, task_id, input_tokens, output_tokens, cost_yen, created_utc
             FROM budget_usage WHERE id = $id;
@@ -276,22 +282,57 @@ public sealed class SqliteBudgetStore : IBudgetStore
             ParseTimestamp(reader.GetString(7)));
     }
 
-    public bool UpdateUsage(long id, long? inputTokens, long? outputTokens, decimal? costYen)
+    public BudgetUsageRecord? RecordActualUsage(long id, long? inputTokens, long? outputTokens)
     {
-        ValidateUsageNumbers(inputTokens, outputTokens, costYen);
+        ValidateUsageNumbers(inputTokens, outputTokens, null);
         using var connection = Open();
+        // One write transaction reads the record and the price and saves the result. SetPrice is a write transaction
+        // too, so the two cannot interleave: either the price is seen here, or SetPrice sees these token counts.
+        using var transaction = connection.BeginTransaction();
+        if (ReadUsage(connection, transaction, id) is not { } usage)
+            return null;
+
+        var input = inputTokens ?? usage.InputTokens;
+        var output = outputTokens ?? usage.OutputTokens;
+        var unchanged = input == usage.InputTokens && output == usage.OutputTokens;
+        decimal? cost;
+        if (unchanged && usage.CostYen.HasValue)
+            cost = usage.CostYen; // Already recorded for these counts: a later price change does not rewrite it.
+        else if (input == 0 && output == 0)
+            cost = 0m; // Nothing was used (for example the call never reached the provider), whatever the price.
+        else if (input.HasValue && output.HasValue && ReadPrice(connection, transaction, usage.Provider, usage.Model) is { } price)
+            cost = price.CostYen(input.Value, output.Value);
+        else
+            cost = null; // Unknown until the counts and a price are both known; SetPrice fills it in then.
+
         using var command = connection.CreateCommand();
+        command.Transaction = transaction;
         command.CommandText = """
             UPDATE budget_usage
             SET input_tokens = $input, output_tokens = $output, cost_yen = $cost, updated_utc = $now
             WHERE id = $id;
             """;
         command.Parameters.AddWithValue("$id", id);
-        command.Parameters.AddWithValue("$input", inputTokens.HasValue ? inputTokens.Value : DBNull.Value);
-        command.Parameters.AddWithValue("$output", outputTokens.HasValue ? outputTokens.Value : DBNull.Value);
-        command.Parameters.AddWithValue("$cost", costYen.HasValue ? FormatDecimal(costYen.Value) : DBNull.Value);
+        command.Parameters.AddWithValue("$input", input.HasValue ? input.Value : DBNull.Value);
+        command.Parameters.AddWithValue("$output", output.HasValue ? output.Value : DBNull.Value);
+        command.Parameters.AddWithValue("$cost", cost.HasValue ? FormatDecimal(cost.Value) : DBNull.Value);
         command.Parameters.AddWithValue("$now", FormatTimestamp(DateTimeOffset.UtcNow));
-        return command.ExecuteNonQuery() > 0;
+        command.ExecuteNonQuery();
+        transaction.Commit();
+        return usage with { InputTokens = input, OutputTokens = output, CostYen = cost };
+    }
+
+    private static BudgetPrice? ReadPrice(SqliteConnection connection, SqliteTransaction transaction, string provider, string model)
+    {
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = "SELECT input_yen_per_mtok, output_yen_per_mtok FROM budget_prices WHERE provider = $provider AND model = $model;";
+        command.Parameters.AddWithValue("$provider", provider);
+        command.Parameters.AddWithValue("$model", model);
+        using var reader = command.ExecuteReader();
+        return reader.Read()
+            ? new BudgetPrice(provider, model, ParseDecimal(reader.GetString(0)), ParseDecimal(reader.GetString(1)))
+            : null;
     }
 
     public BudgetUsageTotals GetTotals(DateTimeOffset? sinceUtc, long? taskId, string? provider)
