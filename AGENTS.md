@@ -124,6 +124,7 @@ dotnet run --project tests/Axis.Core.Tests
 - アプリの導入と起動は `README.md` の手順を参照（初回は `install-windows.ps1` / `install-macos.sh`、以降は `run-axis.ps1` / `run-axis.sh`）。Ollama が必要。Docker Desktop は検索（SearXNG）を使うときだけ必要（`-WithSearch` / `--with-search`）。
 - ローカルモデルの設定は環境変数で行う（`AXIS_MODEL_ENDPOINT`、`AXIS_MODEL_NAME`、`AXIS_MODEL_REASONING_EFFORT`（既定 `none`。思考を止めておかないと日本語の応答が遅くなる）、`AXIS_MODEL_MAX_OUTPUT_TOKENS` など。詳細は `README.md`）。
 - CI（`.github/workflows/ci.yml`）は Windows と macOS でビルドとテストを実行する。PR は CI が両方とも通ってからマージする。
+- 依存パッケージを追加・削除したとき、または更新でライセンスが変わったときは、`THIRD_PARTY_NOTICES.md` も合わせて更新する。
 - 依存関係の更新は Dependabot が PR を出す。**.NET 10 LTS に留まる**ため、.NET SDK や `Microsoft.*` パッケージの 11 系など、メジャーバージョンを上げる更新は人の判断なしに取り込まない。
 
 ## 作業の順番

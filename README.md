@@ -62,6 +62,8 @@ Axis is licensed under the Apache License, Version 2.0.
 
 See [LICENSE](LICENSE) for the full license text and [NOTICE](NOTICE) for copyright and attribution information.
 
+Axis uses third-party libraries under their own licenses. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the list.
+
 ## Contributing
 
 Contributions are welcome!
