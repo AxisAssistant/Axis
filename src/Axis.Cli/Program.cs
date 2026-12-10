@@ -14,6 +14,8 @@ using Axis.Core.Infrastructure.Weather;
 using Axis.Core.Infrastructure.Plugins;
 using Axis.Core.Models;
 
+AppContext.SetData("REGEX_DEFAULT_MATCH_TIMEOUT", TimeSpan.FromSeconds(1));
+
 if (args.Length == 1 && args[0] == "--axis-plugin-broker")
 {
 #if WINDOWS

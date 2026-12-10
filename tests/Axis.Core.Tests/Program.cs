@@ -17,6 +17,8 @@ using Axis.Core.Tests;
 using ModelContextProtocol.Server;
 using ModelContextProtocol.Client;
 
+AppContext.SetData("REGEX_DEFAULT_MATCH_TIMEOUT", TimeSpan.FromSeconds(1));
+
 if (args.Length == 1 && args[0] == "--mcp-fixture")
     return await RunMcpFixtureAsync();
 if (args.Length == 1 && args[0] == "--axis-plugin-broker")
