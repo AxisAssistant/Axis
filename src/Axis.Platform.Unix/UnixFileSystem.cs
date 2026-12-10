@@ -50,7 +50,8 @@ public sealed class UnixFileSystem : IPlatformFileSystem
     /// of the same name, and neither macOS nor this shared code has a supported way to open exactly the object that
     /// was checked. So the file is only opened when no other user can replace the entry between the two: the
     /// directory that holds it must be owned by the current user or root, must not be writable by its group or by
-    /// others, and on macOS must have no access-control entry that allows adding files to it. Otherwise the open is
+    /// others, and on macOS must have no access-control entry that lets anyone else add files to it or change its
+    /// permissions or owner. Otherwise the open is
     /// refused with <see cref="RegularFileOpenStatus.DirectoryWritableByOthers"/>. The directory is the one already
     /// opened by the walk, so it cannot itself be swapped, and only its owner or root can change its permissions. A
     /// process of the same user can still replace the entry, but it can open the replacement itself with the same
@@ -305,11 +306,12 @@ public sealed class UnixFileSystem : IPlatformFileSystem
         {
             if (Fstat(fd, statBuffer) != 0)
                 return RegularFileOpenStatus.Failed;
-            if (!IsWritableOnlyByOwner(ReadStatOwner(statBuffer, flags), ReadStatMode(statBuffer, flags), UnixGetEffectiveUserId()))
+            var effectiveUserId = UnixGetEffectiveUserId();
+            if (!IsWritableOnlyByOwner(ReadStatOwner(statBuffer, flags), ReadStatMode(statBuffer, flags), effectiveUserId))
                 return RegularFileOpenStatus.DirectoryWritableByOthers;
             // Linux reflects POSIX ACLs that grant write in the group write bit (the ACL mask), which the check above
             // already refuses. macOS keeps ACLs apart from the mode bits, so they are read separately.
-            if (OperatingSystem.IsMacOS() && MacOsAclAllowsAddingFiles(fd) != false)
+            if (OperatingSystem.IsMacOS() && MacOsAclLetsOthersChangeEntries(fd, effectiveUserId) != false)
                 return RegularFileOpenStatus.DirectoryWritableByOthers;
             return null;
         }
@@ -328,20 +330,27 @@ public sealed class UnixFileSystem : IPlatformFileSystem
         (owner == effectiveUserId || owner == 0) && (mode & GroupOrOtherWrite) == 0;
 
     /// <summary>
-    /// Whether the directory's extended ACL has an allow entry that grants adding files (ACL_ADD_FILE) to the
-    /// directory itself. Entries that only apply to children (ACL_ENTRY_ONLY_INHERIT) are skipped, and deny entries,
-    /// such as the "everyone deny delete" on a home folder's Documents, do not matter. Returns null when the ACL cannot
-    /// be read, which the caller treats as a refusal.
+    /// Whether the directory's extended ACL lets someone other than the current user put a new entry in the directory:
+    /// an allow entry that grants adding files (ACL_ADD_FILE), or changing the directory's permissions or owner
+    /// (ACL_WRITE_SECURITY, ACL_CHANGE_OWNER), with which they could grant themselves the first. Entries for the
+    /// current user are skipped, as are entries that only apply to children (ACL_ENTRY_ONLY_INHERIT); deny entries,
+    /// such as the "everyone deny delete" on a home folder's Documents, do not matter. An entry for a group counts
+    /// even when the current user is its only member. Returns null when the ACL cannot be read, which the caller
+    /// treats as a refusal.
     /// </summary>
-    private static bool? MacOsAclAllowsAddingFiles(int fd)
+    private static bool? MacOsAclLetsOthersChangeEntries(int fd, uint effectiveUserId)
     {
         var acl = MacOsAclGetFd(fd, MacOsAclTypeExtended);
         if (acl == 0)
             return Marshal.GetLastPInvokeError() == ENOENT ? false : null; // ENOENT: the directory has no ACL
         try
         {
+            Span<byte> currentUser = stackalloc byte[16];
+            if (MacOsUserIdToUuid(effectiveUserId, ref MemoryMarshal.GetReference(currentUser)) != 0)
+                return null;
             var entryId = MacOsAclFirstEntry;
-            // acl_get_entry fails once there are no more entries.
+            // acl_get_entry fails once there are no more entries; it reports nothing else for an ACL it was given
+            // by acl_get_fd_np, so the end of the list and a failure cannot be told apart here.
             while (MacOsAclGetEntry(acl, entryId, out var entry) == 0)
             {
                 entryId = MacOsAclNextEntry;
@@ -356,9 +365,16 @@ public sealed class UnixFileSystem : IPlatformFileSystem
                     continue;
                 if (onlyInherit != 0 || MacOsAclGetPermset(entry, out var permset) != 0)
                     return null;
-                // 1 when granted, 0 when not, -1 on error (treated as granted).
-                if (MacOsAclGetPerm(permset, MacOsAclAddFile) != 0)
-                    return true;
+                if (IsAclEntryFor(entry, currentUser) is not { } forCurrentUser)
+                    return null;
+                if (forCurrentUser)
+                    continue;
+                foreach (var permission in MacOsAclPermissionsThatChangeEntries)
+                {
+                    // 1 when granted, 0 when not, -1 on error (treated as granted).
+                    if (MacOsAclGetPerm(permset, permission) != 0)
+                        return true;
+                }
             }
             return false;
         }
@@ -368,14 +384,32 @@ public sealed class UnixFileSystem : IPlatformFileSystem
         }
     }
 
+    // The qualifier of an allow or deny entry is the 16-byte UUID of the user or group it applies to.
+    private static bool? IsAclEntryFor(nint entry, ReadOnlySpan<byte> userUuid)
+    {
+        var qualifier = MacOsAclGetQualifier(entry);
+        if (qualifier == 0)
+            return null;
+        try
+        {
+            var entryUuid = new byte[16];
+            Marshal.Copy(qualifier, entryUuid, 0, entryUuid.Length);
+            return userUuid.SequenceEqual(entryUuid);
+        }
+        finally
+        {
+            MacOsAclFree(qualifier);
+        }
+    }
+
     // macOS sys/acl.h: ACL_TYPE_EXTENDED=0x100, ACL_FIRST_ENTRY=0, ACL_NEXT_ENTRY=-1, ACL_EXTENDED_ALLOW=1,
-    // ACL_ENTRY_ONLY_INHERIT=1<<8, ACL_ADD_FILE (ACL_WRITE_DATA)=1<<2.
+    // ACL_ENTRY_ONLY_INHERIT=1<<8, ACL_ADD_FILE (ACL_WRITE_DATA)=1<<2, ACL_WRITE_SECURITY=1<<12, ACL_CHANGE_OWNER=1<<13.
     private const int MacOsAclTypeExtended = 0x100;
     private const int MacOsAclFirstEntry = 0;
     private const int MacOsAclNextEntry = -1;
     private const int MacOsAclExtendedAllow = 1;
     private const int MacOsAclEntryOnlyInherit = 1 << 8;
-    private const int MacOsAclAddFile = 1 << 2;
+    private static readonly int[] MacOsAclPermissionsThatChangeEntries = [1 << 2, 1 << 12, 1 << 13];
 
     [DllImport("libc", EntryPoint = "open", SetLastError = true)]
     private static extern int UnixOpen([MarshalAs(UnmanagedType.LPUTF8Str)] string pathname, int flags);
@@ -426,6 +460,12 @@ public sealed class UnixFileSystem : IPlatformFileSystem
 
     [DllImport("libc", EntryPoint = "acl_get_perm_np")]
     private static extern int MacOsAclGetPerm(nint permset, int perm);
+
+    [DllImport("libc", EntryPoint = "acl_get_qualifier")]
+    private static extern nint MacOsAclGetQualifier(nint entry);
+
+    [DllImport("libc", EntryPoint = "mbr_uid_to_uuid")]
+    private static extern int MacOsUserIdToUuid(uint uid, ref byte uuid);
 
     [DllImport("libc", EntryPoint = "acl_free")]
     private static extern int MacOsAclFree(nint obj);

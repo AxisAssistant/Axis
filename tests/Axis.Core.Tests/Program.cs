@@ -981,6 +981,19 @@ static async Task UnixFileSystemRefusesFilesOtherUsersCouldReplace()
             await ChmodAsync("+a", "everyone allow add_file", folder);
             Equal(RegularFileOpenStatus.DirectoryWritableByOthers, fileSystem.OpenRegularFileForRead(root, notes).Status);
             await ChmodAsync("-N", null, folder);
+            // So is one that lets anyone change the folder's permissions or owner: they could then allow themselves
+            // to add files.
+            foreach (var escalation in new[] { "everyone allow writesecurity", "everyone allow chown" })
+            {
+                await ChmodAsync("+a", escalation, folder);
+                Equal(RegularFileOpenStatus.DirectoryWritableByOthers, fileSystem.OpenRegularFileForRead(root, notes).Status);
+                await ChmodAsync("-N", null, folder);
+            }
+            // An entry for the current user grants nothing the owner does not already have.
+            await ChmodAsync("+a", $"user:{Environment.UserName} allow add_file,delete_child,writesecurity", folder);
+            await ChmodAsync("+a", "everyone allow list,search", folder);
+            Equal(RegularFileOpenStatus.Opened, OpenAndClose(fileSystem, root, notes));
+            await ChmodAsync("-N", null, folder);
             await ChmodAsync("+a", "group:everyone deny delete", folder);
             await ChmodAsync("+a", "everyone allow add_file,file_inherit,only_inherit", folder);
             Equal(RegularFileOpenStatus.Opened, OpenAndClose(fileSystem, root, notes));
@@ -989,8 +1002,15 @@ static async Task UnixFileSystemRefusesFilesOtherUsersCouldReplace()
     }
     finally
     {
-        if (OperatingSystem.IsMacOS() && Directory.Exists(folder))
-            await ChmodAsync("-N", null, folder);
+        // Best effort: a cleanup problem must not replace the failure that led here.
+        try
+        {
+            if (OperatingSystem.IsMacOS() && Directory.Exists(folder))
+                await ChmodAsync("-N", null, folder);
+        }
+        catch (Exception)
+        {
+        }
         Directory.Delete(root, recursive: true);
     }
 }
