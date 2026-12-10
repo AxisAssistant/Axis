@@ -17,7 +17,7 @@ public interface IPluginSession : IAsyncDisposable
 {
     PluginManifest Manifest { get; }
     PluginState State { get; }
-    IReadOnlyList<ToolDefinition> Tools { get; }
+    IReadOnlyList<ITool> Tools { get; }
     Task<ToolResult> InvokeToolAsync(string toolName, JsonElement arguments, CancellationToken cancellationToken);
 }
 
@@ -26,7 +26,7 @@ public interface IPluginHost
 {
     Task<IPluginSession> StartAsync(
         PluginManifest manifest,
-        IReadOnlyCollection<PluginPermission> grantedPermissions,
+        IReadOnlyCollection<PluginResourceGrant> resourceGrants,
         CancellationToken cancellationToken);
 
     Task StopAsync(string pluginId, CancellationToken cancellationToken);
@@ -37,7 +37,10 @@ public interface IPluginHost
 public interface IPluginRegistry
 {
     IReadOnlyList<PluginManifest> ListInstalled();
-    bool TryGet(string pluginId, out PluginManifest? manifest);
-    Task RegisterAsync(PluginManifest manifest, CancellationToken cancellationToken);
+    bool TryGet(string pluginId, out PluginManifest? manifest, out IReadOnlyList<PluginResourceGrant>? resourceGrants);
+    Task RegisterAsync(
+        PluginManifest manifest,
+        IReadOnlyCollection<PluginResourceGrant> resourceGrants,
+        CancellationToken cancellationToken);
     Task<bool> UnregisterAsync(string pluginId, CancellationToken cancellationToken);
 }

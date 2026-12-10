@@ -37,7 +37,8 @@ public enum PolicyOutcome
 public sealed record ToolInputSchema(
     IReadOnlyDictionary<string, ToolValueType> Properties,
     IReadOnlySet<string> Required,
-    bool AllowAdditionalProperties = false);
+    bool AllowAdditionalProperties = false,
+    JsonElement? JsonSchema = null);
 
 public sealed record ToolDefinition(
     string Name,

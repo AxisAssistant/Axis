@@ -11,7 +11,17 @@ using Axis.Core.Infrastructure.Tasks;
 using Axis.Core.Infrastructure.Files;
 using Axis.Core.Infrastructure.Web;
 using Axis.Core.Infrastructure.Weather;
+using Axis.Core.Infrastructure.Plugins;
 using Axis.Core.Models;
+
+if (args.Length == 1 && args[0] == "--axis-plugin-broker")
+{
+#if WINDOWS
+    return await Axis.Platform.Windows.AppContainerPluginProcessBroker.RunFromEnvironmentAsync();
+#else
+    return 126;
+#endif
+}
 
 var endpointText = Environment.GetEnvironmentVariable("AXIS_MODEL_ENDPOINT");
 var modelName = Environment.GetEnvironmentVariable("AXIS_MODEL_NAME");
@@ -156,9 +166,19 @@ var recoveredTasks = taskManager.RecoverInterruptedTasks();
 var pendingNotifications = taskManager.ConsumePendingNotifications();
 var pausedTasks = taskManager.ListTasks().Count(t => t.Status == BackgroundTaskStatus.Paused);
 
-var interactiveTools = new List<ITool>(interactiveBaseTools) { new StartBackgroundTaskTool(taskManager) };
+var interactiveTools = new MutableToolSet();
+interactiveTools.RegisterRange(interactiveBaseTools);
+interactiveTools.RegisterRange([new StartBackgroundTaskTool(taskManager)]);
 var gateway = new ExecutionGateway(
-    new ToolRegistry(interactiveTools), permissionPolicy, new ConsoleApproval(consoleOutputLock));
+    interactiveTools, permissionPolicy, new ConsoleApproval(consoleOutputLock));
+var pluginRegistry = new SqlitePluginRegistry(Path.Combine(dataDirectory, "plugins.db"));
+var brokerExecutable = Environment.ProcessPath ?? throw new InvalidOperationException("Could not determine the Axis executable path for the plugin broker.");
+var brokerArguments = Path.GetFileNameWithoutExtension(brokerExecutable).Equals("dotnet", StringComparison.OrdinalIgnoreCase)
+    ? new[] { System.Reflection.Assembly.GetEntryAssembly()!.Location, "--axis-plugin-broker" }
+    : ["--axis-plugin-broker"];
+var pluginHost = new McpPluginHost(new BrokeredMcpClientFactory(brokerExecutable, brokerArguments), interactiveTools, gateway);
+var pluginCommands = new PluginCommandHandler(pluginRegistry, pluginHost, gateway, fileSystem);
+interactiveTools.RegisterRange([pluginCommands]);
 var orchestrator = new AssistantOrchestrator(modelScheduler.InteractiveModel, interactiveTools, gateway, onToolCall: call =>
     WriteConsoleLine(consoleOutputLock, TaskNotificationFormatter.FormatToolCallLog(call.Name, call.Arguments.GetRawText())),
     modelReasoningEffort: modelReasoningEffort,
@@ -177,7 +197,7 @@ Console.CancelKeyPress += (_, eventArgs) =>
     activeTurn.Cancel();
 };
 
-Console.WriteLine($"Axis text session — local model '{modelName}', platform '{platform.PlatformName}'. Commands: /remember, /memories, /edit, /forget, /tasks, /task, /bg, /clear, /exit.");
+Console.WriteLine($"Axis text session — local model '{modelName}', platform '{platform.PlatformName}'. Commands: /remember, /memories, /edit, /forget, /tasks, /task, /bg, /plugin, /clear, /exit.");
 Console.WriteLine(searchEnabled
     ? "Local SearXNG search is enabled. Queries may be forwarded to its configured upstream search engines."
     : "Web search is disabled. Set AXIS_SEARCH_ENABLED=true to enable the configured local search provider.");
@@ -225,6 +245,12 @@ while (true)
     {
         var commandOutput = await taskCommandHandler.HandleAsync(text);
         WriteConsoleLine(consoleOutputLock, commandOutput);
+        continue;
+    }
+    if (text.Equals("/plugin", StringComparison.OrdinalIgnoreCase) || text.StartsWith("/plugin ", StringComparison.OrdinalIgnoreCase))
+    {
+        var pluginOutput = await pluginCommands.HandleAsync(text);
+        WriteConsoleLine(consoleOutputLock, pluginOutput);
         continue;
     }
     if (text.Equals("/clear", StringComparison.OrdinalIgnoreCase))

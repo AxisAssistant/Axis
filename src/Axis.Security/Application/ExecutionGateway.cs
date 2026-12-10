@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Axis.Core.Contracts;
+using Json.Schema;
 
 namespace Axis.Core.Application;
 
@@ -35,6 +36,9 @@ public sealed class ExecutionGateway(
         if (arguments.ValueKind != JsonValueKind.Object)
             return "Tool arguments must be a JSON object.";
 
+        if (schema.JsonSchema is { } jsonSchema)
+            return ValidateJsonSchema(jsonSchema, arguments);
+
         foreach (var required in schema.Required)
             if (!arguments.TryGetProperty(required, out _))
                 return $"Required argument '{required}' is missing.";
@@ -53,6 +57,66 @@ public sealed class ExecutionGateway(
         }
 
         return null;
+    }
+
+    private static string? ValidateJsonSchema(JsonElement schemaElement, JsonElement arguments)
+    {
+        const int maxSchemaBytes = 64 * 1024;
+        if (schemaElement.ValueKind != JsonValueKind.Object ||
+            System.Text.Encoding.UTF8.GetByteCount(schemaElement.GetRawText()) > maxSchemaBytes)
+            return "The tool provided an invalid or oversized JSON Schema.";
+
+        // Schemas originate from an untrusted plugin. Allow in-document references only; schema
+        // validation must never fetch a URL or read another file on the plugin's behalf.
+        if (ContainsExternalReference(schemaElement))
+            return "The tool JSON Schema contains an external reference, which is not allowed.";
+
+        try
+        {
+            var buildOptions = new BuildOptions
+            {
+                Dialect = Dialect.Draft202012,
+                SchemaRegistry = new SchemaRegistry()
+            };
+            var parsed = JsonSchema.FromText(schemaElement.GetRawText(), buildOptions);
+            return parsed.Evaluate(arguments).IsValid
+                ? null
+                : "Tool arguments do not match the tool's JSON Schema.";
+        }
+        catch (Exception)
+        {
+            return "The tool provided an invalid JSON Schema.";
+        }
+    }
+
+    private static bool ContainsExternalReference(JsonElement element)
+    {
+        var pending = new Stack<(JsonElement Element, int Depth)>();
+        pending.Push((element, 0));
+        var visited = 0;
+        while (pending.Count > 0)
+        {
+            var (current, depth) = pending.Pop();
+            if (++visited > 10_000 || depth > 64)
+                return true;
+            if (current.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var property in current.EnumerateObject())
+                {
+                    if ((property.Name is "$ref" or "$dynamicRef") &&
+                        (property.Value.ValueKind != JsonValueKind.String ||
+                         property.Value.GetString() is not { } reference || !reference.StartsWith('#')))
+                        return true;
+                    pending.Push((property.Value, depth + 1));
+                }
+            }
+            else if (current.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in current.EnumerateArray())
+                    pending.Push((item, depth + 1));
+            }
+        }
+        return false;
     }
 
     private static bool Matches(JsonElement value, ToolValueType expected) => expected switch

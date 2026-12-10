@@ -9,10 +9,24 @@ using Axis.Core.Infrastructure.Models;
 using Axis.Core.Infrastructure.Memory;
 using Axis.Core.Infrastructure.Files;
 using Axis.Core.Infrastructure.Platform;
+using Axis.Core.Infrastructure.Plugins;
 using Axis.Core.Infrastructure.Web;
 using Axis.Core.Infrastructure.Weather;
 using Axis.Core.Models;
 using Axis.Core.Tests;
+using ModelContextProtocol.Server;
+using ModelContextProtocol.Client;
+
+if (args.Length == 1 && args[0] == "--mcp-fixture")
+    return await RunMcpFixtureAsync();
+if (args.Length == 1 && args[0] == "--axis-plugin-broker")
+{
+#if WINDOWS
+    return await Axis.Platform.Windows.AppContainerPluginProcessBroker.RunFromEnvironmentAsync();
+#else
+    return 126;
+#endif
+}
 
 var tests = new (string Name, Func<Task> Run)[]
 {
@@ -24,6 +38,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("orchestrator routes tool calls through execution gateway", OrchestratorUsesGateway),
     ("terminal tool failures return without model-generated fallback", TerminalToolFailureStopsTurn),
     ("local HTTP adapter parses calls and preserves protocol IDs", LocalModelAdapterRoundTripsToolCalls),
+    ("local model adapter sends MCP JSON Schemas without flattening", LocalModelAdapterPreservesToolJsonSchema),
     ("local model adapter bounds output and omits reasoning effort unless configured", LocalModelAdapterBoundsGeneration),
     ("local model adapter reports truncated or empty replies", LocalModelAdapterRejectsIncompleteReplies),
     ("local model adapter retries without an unsupported reasoning hint", LocalModelAdapterRetriesUnsupportedReasoning),
@@ -84,17 +99,32 @@ var tests = new (string Name, Func<Task> Run)[]
     ("plugins requesting prohibited risks are rejected even if granted", PluginInstallRejectsProhibitedRisks),
     ("plugin grantable risks are an explicit allowlist", PluginGrantableRisksAreExplicitAllowlist),
     ("plugin permission evaluator rejects invalid arguments", PluginPermissionEvaluatorRejectsInvalidArguments),
+    ("plugin resource grants accept only explicit supported scopes", PluginResourceGrantsValidateClosedSet),
+    ("plugin registry persists manifests and explicit resource grants", PluginRegistryPersistsEntries),
+    ("execution gateway validates full JSON Schema arguments", GatewayValidatesFullJsonSchema),
+    ("execution gateway rejects external JSON Schema references", GatewayRejectsExternalJsonSchemaReferences),
+    ("execution gateway rejects malformed JSON Schemas", GatewayRejectsMalformedJsonSchema),
+    ("mutable plugin tools remain behind the execution gateway", MutablePluginToolsUseGateway),
+    ("plugin starts require gateway approval every time", PluginStartRequiresGatewayApproval),
+    ("Windows plugin host starts an official MCP SDK server over sandboxed stdio", PluginHostStartsRealMcpServer),
+    ("official MCP SDK connects to the published npx server over real stdio", NpxMcpServerUsesRealStdio),
     ("permission gateway and policy are isolated in Axis.Security", PermissionSystemIsIsolatedInSecurityAssembly),
     ("null platform adapter reports capabilities as not implemented", NullPlatformAdapterReportsNotImplemented)
 }.Concat(BackgroundTaskAndWalTests.All).ToArray();
 
 var failures = 0;
+var skips = 0;
 foreach (var (name, run) in tests)
 {
     try
     {
         await run();
         Console.WriteLine($"PASS {name}");
+    }
+    catch (TestSkippedException exception)
+    {
+        skips++;
+        Console.WriteLine($"SKIP {name}: {exception.Message}");
     }
     catch (Exception exception)
     {
@@ -103,7 +133,7 @@ foreach (var (name, run) in tests)
     }
 }
 
-Console.WriteLine($"{tests.Length - failures}/{tests.Length} checks passed.");
+Console.WriteLine($"{tests.Length - failures - skips}/{tests.Length - skips} checks passed ({skips} skipped).");
 return failures == 0 ? 0 : 1;
 
 static Task ReadOnlyAllowed()
@@ -210,6 +240,24 @@ static async Task LocalModelAdapterRoundTripsToolCalls()
     using var request = JsonDocument.Parse(handler.RequestBody!);
     Equal("call-1", request.RootElement.GetProperty("messages")[1].GetProperty("tool_calls")[0].GetProperty("id").GetString());
     Equal("call-1", request.RootElement.GetProperty("messages")[2].GetProperty("tool_call_id").GetString());
+}
+
+static async Task LocalModelAdapterPreservesToolJsonSchema()
+{
+    var handler = new StubHttpHandler("""{"choices":[{"message":{"content":"ready","tool_calls":[]}}]}""");
+    using var client = new HttpClient(handler);
+    var model = new OpenAiCompatibleLocalModel(client, new Uri("http://127.0.0.1:11434/v1/chat/completions"), "local-test");
+    using var schemaDocument = JsonDocument.Parse("""{"type":"object","properties":{"payload":{"type":"object","properties":{"count":{"type":"integer","minimum":2}},"required":["count"],"additionalProperties":false}},"required":["payload"],"additionalProperties":false}""");
+    var tool = new ToolDefinition(
+        "mcp_nested",
+        "Nested MCP tool.",
+        new ToolInputSchema(new Dictionary<string, ToolValueType>(), new HashSet<string>(), JsonSchema: schemaDocument.RootElement.Clone()),
+        ToolRisk.ReadOnly);
+
+    await model.GenerateAsync(new([new("user", "Use the tool")], [tool]), default);
+    using var request = JsonDocument.Parse(handler.RequestBody!);
+    var sentSchema = request.RootElement.GetProperty("tools")[0].GetProperty("function").GetProperty("parameters");
+    Equal(schemaDocument.RootElement.GetRawText(), sentSchema.GetRawText());
 }
 
 static async Task LocalModelAdapterBoundsGeneration()
@@ -1917,17 +1965,18 @@ static Task PlatformCapabilityAvailabilityReportsStatus()
 
 static Task PluginInstallAutonomousWhenCovered()
 {
-    var manifest = SamplePluginManifest([
+    var required = new[]
+    {
         new PluginPermission("files:read", ToolRisk.ReadOnly, Target: "notes"),
         new PluginPermission("web:search", ToolRisk.ReadOnly)
-    ]);
+    };
     var grants = new[]
     {
         new PluginPermissionGrant("files:read", ToolRisk.ReadOnly, Target: "notes"),
         new PluginPermissionGrant("web:search", ToolRisk.ReadOnly)
     };
 
-    var decision = PluginPermissionEvaluator.EvaluateInstallation(manifest.Id, manifest.RequiredPermissions, grants);
+    var decision = PluginPermissionEvaluator.EvaluateInstallation("axis.plugin.sample", required, grants);
     True(!decision.IsProhibited);
     True(!decision.RequiresUserApproval);
     Equal(0, decision.UncoveredPermissions.Count);
@@ -1936,15 +1985,16 @@ static Task PluginInstallAutonomousWhenCovered()
 
 static Task PluginGrantDoesNotCoverDifferentRiskCategory()
 {
-    var manifest = SamplePluginManifest([
+    var required = new[]
+    {
         new PluginPermission("account:manage", ToolRisk.PermanentDeletion)
-    ]);
+    };
     var grants = new[]
     {
         new PluginPermissionGrant("account:manage", ToolRisk.FinancialTransaction)
     };
 
-    var decision = PluginPermissionEvaluator.EvaluateInstallation(manifest.Id, manifest.RequiredPermissions, grants);
+    var decision = PluginPermissionEvaluator.EvaluateInstallation("axis.plugin.sample", required, grants);
     True(!decision.IsProhibited);
     True(decision.RequiresUserApproval);
     Equal(1, decision.UncoveredPermissions.Count);
@@ -1954,17 +2004,18 @@ static Task PluginGrantDoesNotCoverDifferentRiskCategory()
 
 static Task PluginInstallRequiresApprovalForNewPermissions()
 {
-    var manifest = SamplePluginManifest([
+    var required = new[]
+    {
         new PluginPermission("files:read", ToolRisk.ReadOnly, Target: "notes"),
         new PluginPermission("email:send", ToolRisk.SensitiveCommunication, Target: "gmail"),
         new PluginPermission("files:read", ToolRisk.ReadOnly, Target: null)
-    ]);
+    };
     var grants = new[]
     {
         new PluginPermissionGrant("files:read", ToolRisk.ReadOnly, Target: "notes")
     };
 
-    var decision = PluginPermissionEvaluator.EvaluateInstallation(manifest.Id, manifest.RequiredPermissions, grants);
+    var decision = PluginPermissionEvaluator.EvaluateInstallation("axis.plugin.sample", required, grants);
     True(!decision.IsProhibited);
     True(decision.RequiresUserApproval);
     Equal(2, decision.UncoveredPermissions.Count);
@@ -1975,9 +2026,9 @@ static Task PluginInstallRejectsProhibitedRisks()
 {
     foreach (var prohibitedRisk in new[] { ToolRisk.SelfPermissionEscalation, ToolRisk.PermissionSystemChange, ToolRisk.Unknown, (ToolRisk)999 })
     {
-        var manifest = SamplePluginManifest([new PluginPermission("core:policy", prohibitedRisk)]);
+        var required = new[] { new PluginPermission("core:policy", prohibitedRisk) };
         var grants = new[] { new PluginPermissionGrant("core:policy", prohibitedRisk) };
-        var decision = PluginPermissionEvaluator.EvaluateInstallation(manifest.Id, manifest.RequiredPermissions, grants);
+        var decision = PluginPermissionEvaluator.EvaluateInstallation("axis.plugin.sample", required, grants);
         True(decision.IsProhibited);
         True(!decision.RequiresUserApproval);
         Equal(1, decision.UncoveredPermissions.Count);
@@ -2024,6 +2075,340 @@ static Task PluginPermissionEvaluatorRejectsInvalidArguments()
     return Task.CompletedTask;
 }
 
+static Task PluginResourceGrantsValidateClosedSet()
+{
+    PluginResourceGrantEvaluator.Validate([
+        new PluginResourceGrant(PluginResourceKind.DirectoryRead, Path.GetFullPath(Path.GetTempPath())),
+        new PluginResourceGrant(PluginResourceKind.DirectoryWrite, Path.GetFullPath(Path.GetTempPath())),
+        new PluginResourceGrant(PluginResourceKind.InternetClient)
+    ]);
+    Throws<ArgumentException>(() => PluginResourceGrantEvaluator.Validate([new PluginResourceGrant(PluginResourceKind.DirectoryRead)]));
+    Throws<ArgumentException>(() => PluginResourceGrantEvaluator.Validate([new PluginResourceGrant(PluginResourceKind.InternetClient, "https://example.com")]));
+    Throws<ArgumentException>(() => PluginResourceGrantEvaluator.Validate([(PluginResourceGrant)null!]));
+    Throws<ArgumentException>(() => PluginResourceGrantEvaluator.Validate([new PluginResourceGrant((PluginResourceKind)999)]));
+    return Task.CompletedTask;
+}
+
+static async Task GatewayValidatesFullJsonSchema()
+{
+    var schema = JsonDocument.Parse("""{"type":"object","properties":{"payload":{"type":"object","properties":{"count":{"type":"integer","minimum":2}},"required":["count"],"additionalProperties":false}},"required":["payload"],"additionalProperties":false}""").RootElement.Clone();
+    var tool = new FakeTool(new ToolDefinition(
+        "nested_schema",
+        "Checks a nested object.",
+        new ToolInputSchema(new Dictionary<string, ToolValueType>(), new HashSet<string>(), JsonSchema: schema),
+        ToolRisk.ReadOnly));
+    var gateway = Gateway(tool, new FakeApproval(approved: false));
+
+    using var valid = JsonDocument.Parse("""{"payload":{"count":3}}""");
+    True((await gateway.ExecuteAsync(new ToolCall(tool.Definition.Name, valid.RootElement), CancellationToken.None)).Succeeded);
+    using var invalid = JsonDocument.Parse("""{"payload":{"count":1}}""");
+    var rejected = await gateway.ExecuteAsync(new ToolCall(tool.Definition.Name, invalid.RootElement), CancellationToken.None);
+    True(!rejected.Succeeded);
+    Equal("invalid_arguments", rejected.ErrorCode);
+    Equal(1, tool.InvocationCount);
+}
+
+static async Task GatewayRejectsExternalJsonSchemaReferences()
+{
+    var schema = JsonDocument.Parse("""{"type":"object","$ref":"https://example.invalid/schema.json"}""").RootElement.Clone();
+    var tool = new FakeTool(new ToolDefinition(
+        "external_schema",
+        "Has an external schema reference.",
+        new ToolInputSchema(new Dictionary<string, ToolValueType>(), new HashSet<string>(), JsonSchema: schema),
+        ToolRisk.ReadOnly));
+    var gateway = Gateway(tool, new FakeApproval(approved: false));
+    using var arguments = JsonDocument.Parse("{}");
+
+    var result = await gateway.ExecuteAsync(new ToolCall(tool.Definition.Name, arguments.RootElement), CancellationToken.None);
+    True(!result.Succeeded);
+    Equal("invalid_arguments", result.ErrorCode);
+    Equal(0, tool.InvocationCount);
+}
+
+static async Task GatewayRejectsMalformedJsonSchema()
+{
+    var schema = JsonDocument.Parse("""{"type":"object","minimum":"not-a-number"}""").RootElement.Clone();
+    var tool = new FakeTool(new ToolDefinition(
+        "malformed_schema",
+        "Has an invalid schema.",
+        new ToolInputSchema(new Dictionary<string, ToolValueType>(), new HashSet<string>(), JsonSchema: schema),
+        ToolRisk.ReadOnly));
+    var gateway = Gateway(tool, new FakeApproval(approved: false));
+    using var arguments = JsonDocument.Parse("{}");
+
+    var result = await gateway.ExecuteAsync(new ToolCall(tool.Definition.Name, arguments.RootElement), CancellationToken.None);
+    True(!result.Succeeded);
+    Equal("invalid_arguments", result.ErrorCode);
+    Equal(0, tool.InvocationCount);
+}
+
+static async Task MutablePluginToolsUseGateway()
+{
+    var tools = new MutableToolSet();
+    var tool = new FakeTool(Definition(ToolRisk.ReadOnly));
+    tools.RegisterRange([tool]);
+    var gateway = new ExecutionGateway(tools, new DefaultPermissionPolicy(), new FakeApproval(approved: false));
+    using var arguments = JsonDocument.Parse("{\"text\":\"ok\"}");
+    True((await gateway.ExecuteAsync(new ToolCall("sample", arguments.RootElement), CancellationToken.None)).Succeeded);
+    Equal(1, tool.InvocationCount);
+
+    var pluginTool = new FakeTool(new ToolDefinition(
+        "remote_mcp_tool", "Remote tool", new ToolInputSchema(new Dictionary<string, ToolValueType>(), new HashSet<string>(), JsonSchema: JsonDocument.Parse("{\"type\":\"object\"}").RootElement.Clone()), ToolRisk.ReadOnly));
+    tools.RegisterRange([pluginTool]);
+    using var pluginArguments = JsonDocument.Parse("{}");
+    True((await gateway.ExecuteAsync(new ToolCall("remote_mcp_tool", pluginArguments.RootElement), CancellationToken.None)).Succeeded);
+    Equal(1, pluginTool.InvocationCount);
+    Equal(2, tools.Count);
+    Equal(1, tools.RemoveRange(["remote_mcp_tool"]));
+    True(!tools.TryGet("remote_mcp_tool", out _));
+    Equal(1, tools.Count);
+}
+
+static async Task PluginStartRequiresGatewayApproval()
+{
+    var tools = new MutableToolSet();
+    var approval = new FakeApproval(approved: false);
+    var gateway = new ExecutionGateway(tools, new DefaultPermissionPolicy(), approval);
+    var factory = new NeverConnectMcpClientFactory();
+    var host = new McpPluginHost(factory, tools, gateway);
+    var manifest = new PluginManifest(
+        "axis.plugin.denied",
+        "Denied Plugin",
+        "1.0",
+        "Test plugin",
+        new PluginProcessLaunchSpec("C:\\plugins\\denied.exe", []),
+        new Dictionary<string, PluginToolPolicy>(StringComparer.Ordinal));
+
+    try
+    {
+        _ = await host.StartAsync(manifest, [], CancellationToken.None);
+        throw new InvalidOperationException("Expected an unapproved plugin start to fail.");
+    }
+    catch (InvalidOperationException exception) when (exception.Message.Contains("not completed", StringComparison.Ordinal))
+    {
+    }
+    Equal(1, approval.RequestCount);
+    Equal(0, factory.ConnectCount);
+
+    tools.TryGet("start_plugin", out var startTool);
+    using var forgedArguments = JsonDocument.Parse("""{"request_id":"guess","plugin_id":"axis.plugin.denied","command":"C:\\plugins\\denied.exe","arguments":[],"resource_grants":[]}""");
+    var forged = await startTool!.InvokeAsync(forgedArguments.RootElement, CancellationToken.None);
+    True(!forged.Succeeded);
+    Equal(0, factory.ConnectCount);
+}
+
+static Task PluginRegistryPersistsEntries()
+{
+    var directory = Path.Combine(Path.GetTempPath(), $"axis-plugin-registry-{Guid.NewGuid():N}");
+    Directory.CreateDirectory(directory);
+    try
+    {
+        var database = Path.Combine(directory, "plugins.db");
+        var registry = new SqlitePluginRegistry(database);
+        var manifest = new PluginManifest(
+            "axis.plugin.registry-test", "Registry test", "1.0", "test",
+            new PluginProcessLaunchSpec("C:\\plugins\\test.exe", ["--serve"]),
+            new Dictionary<string, PluginToolPolicy> { ["get_data"] = new(ToolRisk.ReadOnly) });
+        var grants = new PluginResourceGrant[] { new(PluginResourceKind.DirectoryRead, directory) };
+        registry.Register(manifest, grants);
+        var reopened = new SqlitePluginRegistry(database);
+        Equal(1, reopened.ListInstalled().Count);
+        True(reopened.TryGet(manifest.Id, out var stored, out var storedGrants));
+        Equal(manifest.Launch.Command, stored!.Launch.Command);
+        Equal(ToolRisk.ReadOnly, stored.ToolPolicies["get_data"].Risk);
+        Equal(grants[0], storedGrants![0]);
+        True(reopened.Unregister(manifest.Id));
+        Equal(0, reopened.ListInstalled().Count);
+        var prohibited = manifest with
+        {
+            Id = "axis.plugin.prohibited-policy",
+            ToolPolicies = new Dictionary<string, PluginToolPolicy> { ["escalate"] = new(ToolRisk.PermissionSystemChange) }
+        };
+        Throws<ArgumentException>(() => reopened.Register(prohibited, grants));
+    }
+    finally { Directory.Delete(directory, recursive: true); }
+    return Task.CompletedTask;
+}
+
+static async Task PluginHostStartsRealMcpServer()
+{
+#if WINDOWS
+    var fixtureDirectory = Path.Combine(Path.GetTempPath(), $"axis-mcp-fixture-{Guid.NewGuid():N}");
+    Directory.CreateDirectory(fixtureDirectory);
+    foreach (var source in Directory.EnumerateFiles(AppContext.BaseDirectory, "*", SearchOption.AllDirectories))
+    {
+        var relative = Path.GetRelativePath(AppContext.BaseDirectory, source);
+        var destination = Path.Combine(fixtureDirectory, relative);
+        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+        File.Copy(source, destination, overwrite: true);
+    }
+    var executable = Path.Combine(fixtureDirectory, Path.GetFileName(Path.ChangeExtension(typeof(Program).Assembly.Location, ".exe")));
+    if (!File.Exists(executable))
+        throw new FileNotFoundException("The test apphost is required for the brokered stdio integration test.", executable);
+
+    try
+    {
+        try
+        {
+            await VerifyRealMcpProcessAsync(
+                executable,
+                "axis.plugin.real-mcp-fixture",
+                new PluginProcessLaunchSpec(executable, ["--mcp-fixture"]),
+                [new PluginResourceGrant(PluginResourceKind.DirectoryRead, fixtureDirectory)]);
+        }
+        catch (Exception exception) when (exception.ToString().Contains("Could not create the AppContainer profile (HRESULT 0x80070057)", StringComparison.Ordinal))
+        {
+            throw new TestSkippedException("This Windows host does not permit creation of temporary AppContainer profiles; brokered process checks could not run.");
+        }
+        catch (Exception exception) when (exception.ToString().Contains("Attempted to perform an unauthorized operation", StringComparison.Ordinal))
+        {
+            throw new TestSkippedException("This host blocks changing temporary directory ACLs for AppContainer grants; brokered process checks could not run.");
+        }
+
+        var scriptDirectory = Path.Combine(fixtureDirectory, "cmd");
+        Directory.CreateDirectory(scriptDirectory);
+        try
+        {
+            var commandScript = Path.Combine(scriptDirectory, "run-fixture.cmd");
+            await File.WriteAllTextAsync(commandScript, $"@echo off\r\n\"{executable}\" --mcp-fixture\r\n");
+            await VerifyRealMcpProcessAsync(
+                executable,
+                "axis.plugin.real-mcp-cmd-fixture",
+                new PluginProcessLaunchSpec(commandScript, [], WorkingDirectory: scriptDirectory),
+                [
+                    new PluginResourceGrant(PluginResourceKind.DirectoryRead, scriptDirectory),
+                    new PluginResourceGrant(PluginResourceKind.DirectoryRead, fixtureDirectory)
+                ]);
+        }
+        finally { Directory.Delete(scriptDirectory, recursive: true); }
+
+    var npx = (Environment.GetEnvironmentVariable("PATH") ?? string.Empty)
+        .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+        .Select(directory => Path.Combine(directory.Trim('"'), "npx.cmd"))
+        .FirstOrDefault(File.Exists);
+    var npmCache = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "npm-cache");
+        if (npx is not null && Directory.Exists(Path.Combine(npmCache, "_npx")))
+        {
+            await VerifyRealMcpProcessAsync(
+                executable,
+                "axis.plugin.real-mcp-npx-fixture",
+                new PluginProcessLaunchSpec(
+                    npx,
+                    ["--offline", "--yes", "--package", "@modelcontextprotocol/server-everything", "mcp-server-everything", "stdio"],
+                    WorkingDirectory: Path.GetTempPath(),
+                    EnvironmentVariables: new Dictionary<string, string> { ["NPM_CONFIG_CACHE"] = npmCache }),
+                [
+                    new PluginResourceGrant(PluginResourceKind.DirectoryRead, Path.GetDirectoryName(npx)!),
+                    new PluginResourceGrant(PluginResourceKind.DirectoryWrite, npmCache),
+                    new PluginResourceGrant(PluginResourceKind.DirectoryWrite, Path.GetTempPath())
+                ], requireFixtureTools: false);
+        }
+    }
+    catch (Exception exception) when (exception.ToString().Contains("Attempted to perform an unauthorized operation", StringComparison.Ordinal))
+    {
+        throw new TestSkippedException("This host blocks changing temporary directory ACLs for AppContainer grants; brokered process checks could not run.");
+    }
+    finally { if (Directory.Exists(fixtureDirectory)) Directory.Delete(fixtureDirectory, recursive: true); }
+#else
+    // The process broker is intentionally unavailable off Windows until a supported macOS sandbox is selected.
+    True(true);
+#endif
+}
+
+static async Task VerifyRealMcpProcessAsync(
+    string brokerExecutable,
+    string pluginId,
+    PluginProcessLaunchSpec launch,
+    IReadOnlyCollection<PluginResourceGrant> grants,
+    bool requireFixtureTools = true)
+{
+    var tools = new MutableToolSet();
+    var gateway = new ExecutionGateway(tools, new DefaultPermissionPolicy(), new FakeApproval(approved: true));
+    var host = new McpPluginHost(new BrokeredMcpClientFactory(brokerExecutable, ["--axis-plugin-broker"]), tools, gateway);
+    var manifest = new PluginManifest(
+        pluginId, "Real MCP fixture", "1.0", "Official SDK stdio fixture", launch,
+        new Dictionary<string, PluginToolPolicy>
+        {
+            ["fixture_no_args"] = new(ToolRisk.ReadOnly),
+            ["fixture_echo"] = new(ToolRisk.ReadOnly)
+        });
+    var session = await host.StartAsync(manifest, grants, CancellationToken.None);
+    try
+    {
+        if (requireFixtureTools)
+        {
+            True(session.Tools.Any(tool => tool.Definition.Name == "fixture_no_args"));
+            var echoTool = session.Tools.Single(tool => tool.Definition.Name == "fixture_echo");
+            True(echoTool.Definition.InputSchema.JsonSchema.HasValue);
+            using var callArgs = JsonDocument.Parse("{\"query\":\"pipe works\"}");
+            var result = await session.InvokeToolAsync("fixture_echo", callArgs.RootElement, CancellationToken.None);
+            True(result.Succeeded);
+            True(result.Content.Contains("pipe works", StringComparison.Ordinal));
+        }
+        else
+            True(session.Tools.Count > 0 && session.Tools.All(tool => tool.Definition.InputSchema.JsonSchema.HasValue));
+    }
+    finally { await host.StopAsync(manifest.Id, CancellationToken.None); }
+}
+
+static async Task NpxMcpServerUsesRealStdio()
+{
+#if WINDOWS
+    var npx = (Environment.GetEnvironmentVariable("PATH") ?? string.Empty)
+        .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+        .Select(directory => Path.Combine(directory.Trim('"'), "npx.cmd"))
+        .FirstOrDefault(File.Exists);
+    if (npx is null)
+        throw new TestSkippedException("npx.cmd is not installed on this machine.");
+
+    var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+    var npmCache = Path.Combine(localAppData, "npm-cache");
+    if (!Directory.Exists(Path.Combine(npmCache, "_npx")))
+        throw new TestSkippedException("The official MCP server package is not cached; the test does not download packages automatically.");
+    var environment = new Dictionary<string, string?>
+    {
+        ["PATH"] = Environment.GetEnvironmentVariable("PATH"),
+        ["SystemRoot"] = Environment.GetEnvironmentVariable("SystemRoot"),
+        ["APPDATA"] = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+        ["LOCALAPPDATA"] = localAppData,
+        ["TEMP"] = Path.GetTempPath(),
+        ["TMP"] = Path.GetTempPath(),
+        ["NPM_CONFIG_CACHE"] = npmCache
+    };
+    var transport = new StdioClientTransport(new StdioClientTransportOptions
+    {
+        Name = "Axis published MCP server integration",
+        Command = npx,
+        Arguments = ["--offline", "--yes", "--package", "@modelcontextprotocol/server-everything", "mcp-server-everything", "stdio"],
+        WorkingDirectory = Path.GetTempPath(),
+        InheritEnvironmentVariables = false,
+        EnvironmentVariables = environment,
+        ShutdownTimeout = TimeSpan.FromSeconds(10)
+    });
+    await using var client = await McpClient.CreateAsync(transport, cancellationToken: new CancellationTokenSource(TimeSpan.FromSeconds(45)).Token);
+    var discovered = await client.ListToolsAsync(cancellationToken: new CancellationTokenSource(TimeSpan.FromSeconds(30)).Token);
+    True(discovered.Count > 0);
+    True(discovered.All(tool => tool.ProtocolTool.InputSchema.ValueKind == JsonValueKind.Object));
+#else
+    throw new TestSkippedException("The npx Windows command test is platform-specific.");
+#endif
+}
+
+static async Task<int> RunMcpFixtureAsync()
+{
+    var options = new McpServerOptions
+    {
+        ToolCollection =
+        [
+            McpServerTool.Create(() => "ready", new() { Name = "fixture_no_args", ReadOnly = true, Destructive = false, OpenWorld = false }),
+            McpServerTool.Create((string query) => $"echo:{query}", new() { Name = "fixture_echo", ReadOnly = true, Destructive = false, OpenWorld = false })
+        ]
+    };
+    await using var server = McpServer.Create(new StdioServerTransport("Axis integration fixture"), options);
+    await server.RunAsync();
+    return 0;
+}
+
 static Task PermissionSystemIsIsolatedInSecurityAssembly()
 {
     var securityTypes = new[]
@@ -2039,7 +2424,10 @@ static Task PermissionSystemIsIsolatedInSecurityAssembly()
         typeof(PluginPermission),
         typeof(PluginPermissionGrant),
         typeof(PluginInstallDecision),
-        typeof(PluginPermissionEvaluator)
+        typeof(PluginPermissionEvaluator),
+        typeof(PluginResourceGrant),
+        typeof(PluginResourceGrantEvaluator),
+        typeof(PluginResourceKind)
     };
     foreach (var type in securityTypes)
         Equal("Axis.Security", type.Assembly.GetName().Name);
@@ -2049,6 +2437,7 @@ static Task PermissionSystemIsIsolatedInSecurityAssembly()
         typeof(AssistantOrchestrator),
         typeof(PluginManifest),
         typeof(PluginProcessLaunchSpec),
+        typeof(PluginToolPolicy),
         typeof(PluginTransportKind)
     };
     foreach (var type in coreTypes)
@@ -2095,16 +2484,6 @@ static Task NullPlatformAdapterReportsNotImplemented()
     }
     return Task.CompletedTask;
 }
-
-static PluginManifest SamplePluginManifest(IReadOnlyList<PluginPermission> permissions) => new(
-    Id: "axis.plugin.sample",
-    Name: "Sample Plugin",
-    Version: "0.1.0",
-    Description: "Test out-of-process plugin.",
-    Launch: new PluginProcessLaunchSpec("sample-plugin", ["--stdio"]),
-    RequiredPermissions: permissions,
-    Tools: [Definition(ToolRisk.ReadOnly)],
-    Protocol: "mcp");
 
 static string NewDatabasePath()
 {
@@ -2191,6 +2570,17 @@ sealed class FakeTool(ToolDefinition definition, ToolResult? response = null) : 
     {
         InvocationCount++;
         return Task.FromResult(response ?? ToolResult.Success("Tool completed."));
+    }
+}
+
+sealed class NeverConnectMcpClientFactory : IPluginMcpClientFactory
+{
+    public int ConnectCount { get; private set; }
+
+    public Task<ModelContextProtocol.Client.McpClient> ConnectAsync(PluginBrokerRequest request, CancellationToken cancellationToken)
+    {
+        ConnectCount++;
+        throw new InvalidOperationException("The rejected start must not connect to a process.");
     }
 }
 
@@ -2348,3 +2738,5 @@ sealed class ComparisonOnlyFileSystem(StringComparison comparison) : IPlatformFi
     public RegularFileOpenResult OpenRegularFileForRead(string root, string relativePath) =>
         RegularFileOpenResult.Rejected(RegularFileOpenStatus.NotFound);
 }
+
+sealed class TestSkippedException(string message) : Exception(message);

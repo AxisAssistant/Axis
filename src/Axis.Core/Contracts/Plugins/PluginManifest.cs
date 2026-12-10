@@ -2,8 +2,7 @@ namespace Axis.Core.Contracts.Plugins;
 
 public enum PluginTransportKind
 {
-    Stdio,
-    LocalSocket
+    Stdio
 }
 
 /// <summary>Describes how an out-of-process plugin is launched and reached by the host.</summary>
@@ -14,13 +13,16 @@ public sealed record PluginProcessLaunchSpec(
     string? WorkingDirectory = null,
     IReadOnlyDictionary<string, string>? EnvironmentVariables = null);
 
-/// <summary>Declarative metadata, tools, and required permissions for an out-of-process plugin.</summary>
+/// <summary>Axis/user-selected handling for one tool discovered from the MCP server.</summary>
+public sealed record PluginToolPolicy(
+    ToolRisk Risk,
+    IReadOnlySet<string>? ExternalDataArguments = null);
+
+/// <summary>Launch configuration and user-selected per-tool handling; tool names and schemas come from MCP.</summary>
 public sealed record PluginManifest(
     string Id,
     string Name,
     string Version,
     string Description,
     PluginProcessLaunchSpec Launch,
-    IReadOnlyList<PluginPermission> RequiredPermissions,
-    IReadOnlyList<ToolDefinition> Tools,
-    string? Protocol = null);
+    IReadOnlyDictionary<string, PluginToolPolicy> ToolPolicies);

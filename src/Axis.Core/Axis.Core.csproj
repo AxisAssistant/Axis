@@ -10,6 +10,7 @@
     <InternalsVisibleTo Include="Axis.Core.Tests" />
     <ProjectReference Include="..\Axis.Security\Axis.Security.csproj" />
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.15" />
+    <PackageReference Include="ModelContextProtocol" Version="2.4.1" />
   </ItemGroup>
 
 </Project>
