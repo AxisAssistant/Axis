@@ -85,6 +85,17 @@ public sealed class PluginCommandHandler : ITool
                 return $"Plugin manifest was rejected: {exception.Message}";
             }
         }
+        else if (action == "stop")
+        {
+            // Stop goes to the host, which owns the live session. It must not depend on the registry:
+            // a missing or unreadable installation record must never keep a running plugin from being stopped.
+            var running = _host.GetRunningSessions()
+                .FirstOrDefault(session => session.Manifest.Id.Equals(target, StringComparison.OrdinalIgnoreCase));
+            if (running is null)
+                return $"Plugin '{TaskNotificationFormatter.SanitizeSingleLine(target, "unknown plugin")}' is not running.";
+            try { return await _host.StopAsync(running.Manifest.Id, cancellationToken).ConfigureAwait(false); }
+            catch (InvalidOperationException exception) { return exception.Message; }
+        }
         else
         {
             pluginId = target;
@@ -102,11 +113,6 @@ public sealed class PluginCommandHandler : ITool
                     var safeId = TaskNotificationFormatter.SanitizeSingleLine(pluginId, "unknown plugin");
                     return $"Could not start plugin '{safeId}'. Axis reported this untrusted detail: {detail}";
                 }
-            }
-            if (action == "stop")
-            {
-                try { return await _host.StopAsync(pluginId, cancellationToken).ConfigureAwait(false); }
-                catch (InvalidOperationException exception) { return exception.Message; }
             }
             if (action is not "remove")
                 return "Usage: /plugin list | install <manifest.json> | start <id> | stop <id> | remove <id>";

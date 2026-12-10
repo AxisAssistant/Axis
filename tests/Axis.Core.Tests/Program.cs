@@ -2812,6 +2812,28 @@ static async Task PluginStopReportsServerExitCodeAndCleanup()
         var stopped = await commands.HandleAsync("/plugin stop axis.plugin.stop-clean");
         True(stopped.Contains("stopped", StringComparison.Ordinal) && stopped.Contains("exited with code 7", StringComparison.Ordinal));
         Equal(0, host.GetRunningSessions().Count);
+
+        // A running plugin can still be stopped when its installation record is gone or the registry is unreadable.
+        Equal("Started plugin 'axis.plugin.stop-clean'.", await commands.HandleAsync("/plugin start axis.plugin.stop-clean"));
+        True(registry.Unregister(manifest.Id));
+        True((await commands.HandleAsync("/plugin stop AXIS.plugin.stop-clean")).Contains("stopped", StringComparison.Ordinal));
+        Equal(0, host.GetRunningSessions().Count);
+
+        registry.Register(manifest, []);
+        Equal("Started plugin 'axis.plugin.stop-clean'.", await commands.HandleAsync("/plugin start axis.plugin.stop-clean"));
+        using (var connection = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={Path.Combine(directory, "plugins.db")};Pooling=False"))
+        {
+            connection.Open();
+            using var drop = connection.CreateCommand();
+            drop.CommandText = "DROP TABLE plugins;";
+            drop.ExecuteNonQuery();
+        }
+        Throws<Microsoft.Data.Sqlite.SqliteException>(() => registry.TryGet(manifest.Id, out _, out _));
+        True((await commands.HandleAsync("/plugin stop axis.plugin.stop-clean")).Contains("stopped", StringComparison.Ordinal));
+        Equal(0, host.GetRunningSessions().Count);
+
+        // Nothing is running under that ID: the answer comes without asking for confirmation.
+        Equal("Plugin 'axis.plugin.stop-clean' is not running.", await commands.HandleAsync("/plugin stop axis.plugin.stop-clean"));
     }
     finally { Directory.Delete(directory, recursive: true); }
 
