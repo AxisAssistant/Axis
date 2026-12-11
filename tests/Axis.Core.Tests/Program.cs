@@ -123,6 +123,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("plugin directory grants reject null DACLs and accept ordinary DACLs", PluginDirectoryGrantDaclPreflight),
     ("Windows credential store persists, replaces, and deletes Axis secrets", WindowsCredentialStoreRoundTripsSecrets),
     ("Windows credential store validates inputs and honors cancellation", WindowsCredentialStoreValidatesInputsAndCancellation),
+    ("Windows credential store reports malformed stored UTF-16 as invalid data", WindowsCredentialStoreRejectsMalformedUtf16),
 #endif
     ("plugin registry persists manifests and explicit resource grants", PluginRegistryPersistsEntries),
     ("execution gateway validates full JSON Schema arguments", GatewayValidatesFullJsonSchema),
@@ -2342,6 +2343,7 @@ static async Task WindowsCredentialStoreRoundTripsSecrets()
 
         await store.SetSecretAsync(mixedCaseKey, "mixed-case", CancellationToken.None);
         await store.SetSecretAsync(lowerCaseKey, "lower-case", CancellationToken.None);
+        True(WindowsCredentialStoreTestData.ExistsUsingLowercaseTarget(mixedCaseKey));
         Equal("mixed-case", await store.GetSecretAsync(mixedCaseKey, CancellationToken.None));
         Equal("lower-case", await store.GetSecretAsync(lowerCaseKey, CancellationToken.None));
         True(await store.DeleteSecretAsync(mixedCaseKey, CancellationToken.None));
@@ -2371,6 +2373,22 @@ static Task WindowsCredentialStoreValidatesInputsAndCancellation()
     Throws<OperationCanceledException>(() => store.GetSecretAsync("test", canceled.Token));
     Throws<OperationCanceledException>(() => store.SetSecretAsync("test", "secret", canceled.Token));
     Throws<OperationCanceledException>(() => store.DeleteSecretAsync("test", canceled.Token));
+    return Task.CompletedTask;
+}
+
+static Task WindowsCredentialStoreRejectsMalformedUtf16()
+{
+    var store = new Axis.Platform.Windows.WindowsCredentialStore();
+    var key = $"tests/{Guid.NewGuid():N}/malformed";
+    try
+    {
+        WindowsCredentialStoreTestData.WriteRaw(key, [0x00, 0xD8]);
+        Throws<InvalidDataException>(() => store.GetSecretAsync(key, CancellationToken.None));
+    }
+    finally
+    {
+        WindowsCredentialStoreTestData.DeleteRaw(key);
+    }
     return Task.CompletedTask;
 }
 #endif
