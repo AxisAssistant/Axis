@@ -36,7 +36,7 @@ The direct dependencies are `Microsoft.Data.Sqlite` and `ModelContextProtocol` (
 
 ### Note on JsonSchema.Net, JsonPointer.Net and Json.More.Net
 
-The source code of these packages is licensed under the MIT license. The NuGet packages instead name `OSMFEULA.txt` as their license file. It is the "Open Source Maintenance Fee" agreement of the json-everything project. Under it, users who use the published binaries in revenue-generating activities and have an annual gross revenue of US$10,000 or more are expected to pay a maintenance fee. Smaller users, and anyone who compiles the libraries from source, are exempt. The agreement states that it is not a license fee and that the MIT license governs if the two conflict. Check the agreement shipped in each package if this applies to you.
+The source code of these packages is licensed under the MIT license. The NuGet packages instead name `OSMFEULA.txt` as their license file. It is the "Open Source Maintenance Fee" agreement of the json-everything project. Under it, users who use the published binaries in revenue-generating activities and have an annual gross revenue of US$10,000 or more are expected to pay a maintenance fee. Smaller users, users who already pay separate support or maintenance fees to the maintainers, and anyone who compiles the libraries from source are exempt. The agreement states that it is not a license fee and that the MIT license governs if the two conflict. Check the agreement shipped in each package if this applies to you.
 
 ## Software used but not included
 
