@@ -2,7 +2,7 @@ using Axis.Core.Contracts.Platform;
 
 namespace Axis.Platform.Windows;
 
-/// <summary>Windows platform adapter scaffold. Capabilities report NotImplemented until Win32 backends are implemented.</summary>
+/// <summary>Windows platform adapter. Capabilities without an OS implementation remain unavailable.</summary>
 public sealed class WindowsPlatformAdapter : IPlatformAdapter
 {
     public string PlatformName => "Windows";
@@ -41,15 +41,6 @@ public sealed class WindowsPlatformAdapter : IPlatformAdapter
         public PlatformCapabilityAvailability GetAvailability() => PendingAvailability(CapabilityName);
         public Task<IReadOnlyList<UiElementInfo>> GetFocusedWindowElementsAsync(CancellationToken cancellationToken) => throw new PlatformNotSupportedException(GetAvailability().Reason);
         public Task<bool> InvokeElementAsync(string elementId, CancellationToken cancellationToken) => throw new PlatformNotSupportedException(GetAvailability().Reason);
-    }
-
-    private sealed class WindowsCredentialStore : ICredentialStore
-    {
-        public string CapabilityName => "credential_store";
-        public PlatformCapabilityAvailability GetAvailability() => PendingAvailability(CapabilityName);
-        public Task SetSecretAsync(string key, string value, CancellationToken cancellationToken) => throw new PlatformNotSupportedException(GetAvailability().Reason);
-        public Task<string?> GetSecretAsync(string key, CancellationToken cancellationToken) => throw new PlatformNotSupportedException(GetAvailability().Reason);
-        public Task<bool> DeleteSecretAsync(string key, CancellationToken cancellationToken) => throw new PlatformNotSupportedException(GetAvailability().Reason);
     }
 
     private sealed class WindowsAutostart : IAutostart

@@ -121,6 +121,9 @@ var tests = new (string Name, Func<Task> Run)[]
 #if WINDOWS
     ("plugin write grants allow safe sibling folders under LocalAppData", PluginWriteGrantAllowsSiblingFolder),
     ("plugin directory grants reject null DACLs and accept ordinary DACLs", PluginDirectoryGrantDaclPreflight),
+    ("Windows credential store persists, replaces, and deletes Axis secrets", WindowsCredentialStoreRoundTripsSecrets),
+    ("Windows credential store validates inputs and honors cancellation", WindowsCredentialStoreValidatesInputsAndCancellation),
+    ("Windows credential store reports malformed stored UTF-16 as invalid data", WindowsCredentialStoreRejectsMalformedUtf16),
 #endif
     ("plugin registry persists manifests and explicit resource grants", PluginRegistryPersistsEntries),
     ("execution gateway validates full JSON Schema arguments", GatewayValidatesFullJsonSchema),
@@ -2315,6 +2318,80 @@ static Task PlatformCapabilityAvailabilityReportsStatus()
     Equal(PlatformCapabilityStatus.NotImplemented, notImplemented.Status);
     return Task.CompletedTask;
 }
+
+#if WINDOWS
+static async Task WindowsCredentialStoreRoundTripsSecrets()
+{
+    var store = new Axis.Platform.Windows.WindowsCredentialStore();
+    True(store.GetAvailability().IsAvailable);
+
+    var key = $"tests/{Guid.NewGuid():N}";
+    var mixedCaseKey = key + "/provider/OpenAI";
+    var lowerCaseKey = key + "/provider/openai";
+    try
+    {
+        Equal<string?>(null, await store.GetSecretAsync(key, CancellationToken.None));
+        True(!await store.DeleteSecretAsync(key, CancellationToken.None));
+
+        const string firstSecret = "first 日本語 🔐";
+        await store.SetSecretAsync(key, firstSecret, CancellationToken.None);
+        Equal(firstSecret, await store.GetSecretAsync(key, CancellationToken.None));
+
+        const string replacement = "";
+        await store.SetSecretAsync(key, replacement, CancellationToken.None);
+        Equal(replacement, await store.GetSecretAsync(key, CancellationToken.None));
+
+        await store.SetSecretAsync(mixedCaseKey, "mixed-case", CancellationToken.None);
+        await store.SetSecretAsync(lowerCaseKey, "lower-case", CancellationToken.None);
+        True(WindowsCredentialStoreTestData.ExistsUsingLowercaseTarget(mixedCaseKey));
+        Equal("mixed-case", await store.GetSecretAsync(mixedCaseKey, CancellationToken.None));
+        Equal("lower-case", await store.GetSecretAsync(lowerCaseKey, CancellationToken.None));
+        True(await store.DeleteSecretAsync(mixedCaseKey, CancellationToken.None));
+        Equal("lower-case", await store.GetSecretAsync(lowerCaseKey, CancellationToken.None));
+
+        True(await store.DeleteSecretAsync(key, CancellationToken.None));
+        Equal<string?>(null, await store.GetSecretAsync(key, CancellationToken.None));
+    }
+    finally
+    {
+        _ = await store.DeleteSecretAsync(key, CancellationToken.None);
+        _ = await store.DeleteSecretAsync(mixedCaseKey, CancellationToken.None);
+        _ = await store.DeleteSecretAsync(lowerCaseKey, CancellationToken.None);
+    }
+}
+
+static Task WindowsCredentialStoreValidatesInputsAndCancellation()
+{
+    var store = new Axis.Platform.Windows.WindowsCredentialStore();
+    Throws<ArgumentException>(() => store.GetSecretAsync(" ", CancellationToken.None));
+    Throws<ArgumentException>(() => store.GetSecretAsync("bad\0key", CancellationToken.None));
+    Throws<ArgumentException>(() => store.GetSecretAsync(new string('k', 32764), CancellationToken.None));
+    Throws<ArgumentException>(() => store.SetSecretAsync("test", new string('x', 1281), CancellationToken.None));
+
+    using var canceled = new CancellationTokenSource();
+    canceled.Cancel();
+    Throws<OperationCanceledException>(() => store.GetSecretAsync("test", canceled.Token));
+    Throws<OperationCanceledException>(() => store.SetSecretAsync("test", "secret", canceled.Token));
+    Throws<OperationCanceledException>(() => store.DeleteSecretAsync("test", canceled.Token));
+    return Task.CompletedTask;
+}
+
+static Task WindowsCredentialStoreRejectsMalformedUtf16()
+{
+    var store = new Axis.Platform.Windows.WindowsCredentialStore();
+    var key = $"tests/{Guid.NewGuid():N}/malformed";
+    try
+    {
+        WindowsCredentialStoreTestData.WriteRaw(key, [0x00, 0xD8]);
+        Throws<InvalidDataException>(() => store.GetSecretAsync(key, CancellationToken.None));
+    }
+    finally
+    {
+        WindowsCredentialStoreTestData.DeleteRaw(key);
+    }
+    return Task.CompletedTask;
+}
+#endif
 
 static Task PluginInstallAutonomousWhenCovered()
 {
