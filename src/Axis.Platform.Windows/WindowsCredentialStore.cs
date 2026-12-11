@@ -16,6 +16,7 @@ public sealed class WindowsCredentialStore : ICredentialStore
     private const int MaximumTargetNameLength = 32767;
     private const string TargetPrefix = "Axis:";
     private static readonly UnicodeEncoding StrictUnicode = new(false, false, true);
+    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
     public string CapabilityName => "credential_store";
 
@@ -109,7 +110,14 @@ public sealed class WindowsCredentialStore : ICredentialStore
                     Marshal.Copy(credential.CredentialBlob, secretBytes, 0, secretBytes.Length);
                 }
 
-                return Task.FromResult<string?>(StrictUnicode.GetString(secretBytes));
+                try
+                {
+                    return Task.FromResult<string?>(StrictUnicode.GetString(secretBytes));
+                }
+                catch (DecoderFallbackException exception)
+                {
+                    throw new InvalidDataException("The stored Axis credential is not valid UTF-16 data.", exception);
+                }
             }
             finally
             {
@@ -151,10 +159,12 @@ public sealed class WindowsCredentialStore : ICredentialStore
         if (key.Contains('\0'))
             throw new ArgumentException("Credential keys cannot contain a null character.", nameof(key));
 
-        var targetName = TargetPrefix + key;
-        if (targetName.Length > MaximumTargetNameLength)
+        var keyByteCount = StrictUtf8.GetByteCount(key);
+        if (keyByteCount > (MaximumTargetNameLength - TargetPrefix.Length) / 2)
             throw new ArgumentException("Credential key is too long for Windows Credential Manager.", nameof(key));
-        return targetName;
+
+        var keyBytes = StrictUtf8.GetBytes(key);
+        return TargetPrefix + Convert.ToHexString(keyBytes);
     }
 
     private static void EnsureWindows()

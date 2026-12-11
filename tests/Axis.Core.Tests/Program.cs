@@ -2325,6 +2325,8 @@ static async Task WindowsCredentialStoreRoundTripsSecrets()
     True(store.GetAvailability().IsAvailable);
 
     var key = $"tests/{Guid.NewGuid():N}";
+    var mixedCaseKey = key + "/provider/OpenAI";
+    var lowerCaseKey = key + "/provider/openai";
     try
     {
         Equal<string?>(null, await store.GetSecretAsync(key, CancellationToken.None));
@@ -2337,12 +2339,22 @@ static async Task WindowsCredentialStoreRoundTripsSecrets()
         const string replacement = "";
         await store.SetSecretAsync(key, replacement, CancellationToken.None);
         Equal(replacement, await store.GetSecretAsync(key, CancellationToken.None));
+
+        await store.SetSecretAsync(mixedCaseKey, "mixed-case", CancellationToken.None);
+        await store.SetSecretAsync(lowerCaseKey, "lower-case", CancellationToken.None);
+        Equal("mixed-case", await store.GetSecretAsync(mixedCaseKey, CancellationToken.None));
+        Equal("lower-case", await store.GetSecretAsync(lowerCaseKey, CancellationToken.None));
+        True(await store.DeleteSecretAsync(mixedCaseKey, CancellationToken.None));
+        Equal("lower-case", await store.GetSecretAsync(lowerCaseKey, CancellationToken.None));
+
         True(await store.DeleteSecretAsync(key, CancellationToken.None));
         Equal<string?>(null, await store.GetSecretAsync(key, CancellationToken.None));
     }
     finally
     {
         _ = await store.DeleteSecretAsync(key, CancellationToken.None);
+        _ = await store.DeleteSecretAsync(mixedCaseKey, CancellationToken.None);
+        _ = await store.DeleteSecretAsync(lowerCaseKey, CancellationToken.None);
     }
 }
 
