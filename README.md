@@ -10,7 +10,7 @@ This repository is starting from the requirements in [AI_ASSISTANT_SPEC.md](AI_A
 - Environment inspected: Windows host, Node.js 24, system .NET SDK 9.0.321. Python launcher is inaccessible; WMI/CIM hardware queries are denied. No local model runtime was found on PATH.
 - Architecture and staged plan: [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md); core invariants and limits: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 - Core contracts, orchestrator shell, deterministic execution gateway, OpenAI-compatible local HTTP adapter and text CLI are implemented. Explicitly saved memories persist in SQLite; the model can also call a read-only text-file tool and a locally hosted SearXNG search service. The automated checks cover these components.
-- Ollama and `qwen3.5:4b` have been confirmed by the user as working with Axis. Voice, desktop UI and computer control are not implemented yet. The MCP plugin host is under development and currently launches only on Windows through AppContainer.
+- Ollama and `qwen3.5:4b` have been confirmed by the user as working with Axis. Voice, desktop UI and computer control are not implemented yet. An MCP plugin host is available as a Windows preview (see below). Plugins run only on Windows, inside AppContainer; on macOS and Linux, starting a plugin fails closed. Starting an `npx`-based MCP server inside AppContainer has not been verified yet.
 
 ## Architecture direction
 
