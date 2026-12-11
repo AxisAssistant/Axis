@@ -11,8 +11,9 @@ Axis は、ユーザーの PC に常駐するローカルファーストのパ�
 - 実装計画と進捗：`docs/IMPLEMENTATION_PLAN.md`
 - 起動方法と現状：`README.md`
 - リポジトリ：`AxisAssistant/Axis`（GitHub の組織。**公開リポジトリ**なので、コミット・Issue・PR に書いた内容は誰でも読める）
+- ライセンス：Apache-2.0（`LICENSE`・`NOTICE`）。貢献の条件は `CONTRIBUTING.md`、使っているライブラリは `THIRD_PARTY_NOTICES.md`
 
-技術スタック：C# / .NET 10（SDK のバージョンは `global.json` で固定）、SQLite（`Microsoft.Data.Sqlite`、WAL モード）、ローカル LLM（Ollama 経由、OpenAI 互換 API。既定モデルは `qwen3.5:4b`）、ローカル SearXNG（Docker。検索は任意で、既定では無効）。
+技術スタック：C# / .NET 10（SDK のバージョンは `global.json` で固定）、SQLite（`Microsoft.Data.Sqlite`、WAL モード）、ローカル LLM（Ollama 経由、OpenAI 互換 API。既定モデルは `qwen3.5:4b`）、ローカル SearXNG（Docker。検索は任意で、既定では無効）、MCP（公式 C# SDK `ModelContextProtocol`、stdio）。
 
 ## 決定済みの方針
 
@@ -26,13 +27,13 @@ Axis は、ユーザーの PC に常駐するローカルファーストのパ�
 
 ```text
 src/
-  Axis.Security/             ← 権限ゲートウェイ・権限ポリシー・ツール契約・プラグイン権限判定。アシスタントから変更不可（ルール 2）
+  Axis.Security/             ← 権限ゲートウェイ・権限ポリシー・ツール契約・プラグイン権限判定・ツール入力の JSON Schema 検証。アシスタントから変更不可（ルール 2）
   Axis.Core/                 ← 共通（net10.0）。OS 依存コードを置かない。Axis.Security を参照する
     Application/             ← オーケストレーター、バックグラウンドタスク、ローカルモデルの順番待ち
-    Infrastructure/          ← ツール、SQLite（メモ・タスク）、ローカルモデル、検索
+    Infrastructure/          ← ツール、SQLite（メモ・タスク・予算・プラグイン）、ローカルモデル、検索、MCP プラグインホスト
     Contracts/Platform/      ← OS 機能のインターフェースだけを置く
     Contracts/Plugins/       ← プラグインのマニフェスト・ホスト契約（権限判定は Axis.Security）
-  Axis.Platform.Windows/     ← Windows 用の実装（現在は雛形と、ファイルシステム（IPlatformFileSystem）のみ）
+  Axis.Platform.Windows/     ← Windows 用の実装（現在はファイルシステム（IPlatformFileSystem）と、プラグインを AppContainer で起動する仲介役のみ）
   Axis.Platform.Unix/        ← macOS と Linux で共通の POSIX 実装（現在はファイルシステム（IPlatformFileSystem）のみ）。限定的な Linux 互換処理を含めても、Linux 全体の対応決定とはしない
   Axis.Platform.MacOS/       ← macOS 用の実装（未作成）
   Axis.Desktop/              ← UI（Avalonia、未作成）
@@ -69,16 +70,17 @@ OS 依存インターフェースの例：`IInputController`（マウスとキ�
 - `budget.db` を開けないときは、会話とバックグラウンドタスクは動かし、予算管理だけを止める（`Axis.Cli` の `budgetGate` が `null`）。**その状態では外部 AI のアダプターを登録しない**（確かめられない呼び出しは行わない）。
 - プラン使用量の割合は Axis の実行回数からの**推定**。表示では必ず推定と書き、プロバイダーの実際の残量として扱わない。単価表や為替レートを自動で取得しない。
 
-### プラグインホスト（Issue #34、作り直しの PR #50 をレビュー中）
-最初の実装（PR #39）は「動かない・当初の設計に沿っていない」としてクローズされた。Issue #34 は再オープンされ、作り直しの PR #50（ドラフト）をレビューしている。マージされるまで、プラグインホストは main に入っていない。作り直しでは次を守る。
+### プラグインホスト（Issue #34、PR #50 で実装済み。Windows のみのプレビュー）
+最初の実装（PR #39）は「動かない・当初の設計に沿っていない」としてクローズされ、PR #50 で作り直した。CLI の `/plugin install|list|start|stop|remove` で管理し、定義とユーザーが決めたツールごとの扱いは `plugins.db` に保存する。変更するときも次を守る。
 - **MCP の通信は公式 C# SDK（`ModelContextProtocol`）を使う。** 自前で実装しない。
 - **ツール名と入力形式は、MCP サーバーが返すものをそのまま使う。** マニフェストに手書きして完全一致を求めない（既存の MCP サーバーを使えなくなるため）。
 - **危険度（`ToolRisk`）は Axis とユーザーが決める。** プラグインやマニフェストの自己申告を信用しない。未分類のツールは呼ぶたびに確認する。MCP の注記（`readOnlyHint` など）は、確認を厳しくする方向にだけ使う。
 - マニフェストが持つのは、起動方法と、ユーザーが決めたツールごとの扱いだけ。
-- **プラグインの起動は毎回ユーザーに確認する。**
-- OS による隔離は、Windows は AppContainer が候補。macOS は公式にサポートされた方法が決まるまで起動を拒否する（`sandbox-exec` は使わない）。宣言した権限を OS の権限に対応させるには `Axis.Security` の権限の契約を変える必要があるため、人に相談してから進める。
-- 実際の MCP サーバー（引数なしのツールを持つもの、Windows の `.cmd` / `npx` 経由で起動するものを含む）を実際のパイプで起動するテストを入れる。偽物のサーバーだけで確かめない。
-- **着手前に、設計をオーナーと合意すること。**
+- **プラグインの起動は毎回ユーザーに確認する。** 確認には起動コマンド・引数・環境変数・許可する権限をすべて出す。マニフェストに秘密情報を書かせない。
+- MCP サーバーが返すツール名・説明・入力形式・結果・エラーは信頼できないデータとして扱い、大きさに上限を設ける。入力形式は `Axis.Security` で検証してから使う。
+- OS による隔離は、Windows は AppContainer（`Axis.Platform.Windows` の仲介役。許可はフォルダの読み取り・書き込みと、プロセス全体のインターネット接続だけ）。インターネット接続は接続先を絞れないことを前提に扱う。macOS と Linux は公式にサポートされた方法が決まるまで起動を拒否する（`sandbox-exec` は使わない。隔離なしで起動する代わりの経路を作らない）。許可の種類を増やすなど、宣言した権限と OS の権限の対応を変えるときは、人に相談してから進める。
+- 実際の MCP サーバー（引数なしのツールを持つもの、Windows の `.cmd` / `npx` 経由で起動するものを含む）を実際のパイプで起動するテストを入れる。偽物のサーバーだけで確かめない。AppContainer の中で `npx` 経由のサーバーを動かす確認はまだできていない（`npx` やパッケージが入っていない環境、一時的な AppContainer のプロファイルやフォルダの権限を作れない環境では、そのテストは確かめられない）。飛ばされたテストを確認済みとして数えない。
+- 設計を大きく変えるとき（通信方式、隔離の方法、危険度の決め方など）は、着手前にオーナーと合意すること。
 
 ### 外部 AI プラグイン（Issue #3）
 - 難しいタスクを外部の AI に任せる**共通の仕組み**を作る。Codex 専用にしない。Backlog。
@@ -88,7 +90,7 @@ OS 依存インターフェースの例：`IInputController`（マウスとキ�
 - 最初の対応先は、プランでログインした Codex CLI。
 - 予算は既定で上限なし。ユーザーが「円」「プランの使用量の割合」「回数」から上限を指定できるようにし、上限に達したらユーザーに確認する。
 - **メインのオーケストレーターは必ずローカルモデル。** 外部 AI はワーカーとしてのみ使い、メインに差し替えない。メインのモデルの接続先をループバックに限る制限も外さない。
-- プラグインホスト、バックグラウンドタスク、予算管理が終わるまで着手しない。
+- 前提だったプラグインホスト、バックグラウンドタスク、予算管理は揃った。ただし**着手前に、設計（最初のアダプター、作業用フォルダの隔離、確認の出し方）をオーナーと合意すること。** モデル API 型は API キーの保管に `ICredentialStore` が必要。
 
 ## 絶対に守るルール（セキュリティ不変条件）
 
@@ -127,6 +129,7 @@ dotnet run --project tests/Axis.Core.Tests
 - `main` はルールセットで保護されている。PR を通さない push、force push、ブランチの削除はできず、CI の `build-and-test (windows-latest)` と `build-and-test (macos-latest)` が通らないとマージできない。CI のジョブ名や OS の組み合わせを変えるときは、ルールセットの必須チェックも合わせて直す（直さないとマージできなくなる）。
 - Issue と PR のテンプレートは `.github/` にある。`src/Axis.Security/` と `.github/` の変更には、`CODEOWNERS` でメンテナーにレビュー依頼が付く。
 - 依存パッケージを追加・削除したとき、または更新でライセンスが変わったときは、`THIRD_PARTY_NOTICES.md` も合わせて更新する。
+- 依存を追加する前に、そのライセンスが Apache-2.0 と両立するかを確かめる（MIT・Apache-2.0・BSD は可）。GPL・AGPL のライブラリや、NuGet の配布物に別の利用規約が付いているもの（例：`JsonSchema.Net` の Open Source Maintenance Fee）は、取り込む前に人に相談する。別プロセスで動かすだけのもの（SearXNG など）は、組み込まないので対象外。
 - 依存関係の更新は Dependabot が PR を出す。**.NET 10 LTS に留まる**ため、.NET SDK や `Microsoft.*` パッケージの 11 系など、メジャーバージョンを上げる更新は人の判断なしに取り込まない。
 
 ## 作業の順番
@@ -147,17 +150,19 @@ dotnet run --project tests/Axis.Core.Tests
 - 読み取りルートの下を安全に開く修正：開く前に種類を確かめる、他のユーザーが差し替えられるフォルダのファイルは開かない（PR #51、Issue #47）
 - Linux の対応範囲の明確化（PR #46）
 - GitHub の組織 `AxisAssistant` への移行と公開（Issue #48）
-- 予算管理：外部 AI の利用の記録・上限の判定・CLI の `/budget`（Issue #53）。外部 AI のアダプターはまだない
+- 予算管理：外部 AI の利用の記録・上限の判定・CLI の `/budget`（PR #59、Issue #53）。外部 AI のアダプターはまだない
+- MCP プラグインホストの作り直し：公式 SDK、ツールと入力形式の取得・検証、ユーザーが決める危険度、`plugins.db`、`/plugin` コマンド、Windows の AppContainer（PR #50、Issue #34）。macOS と Linux は起動を拒否する
+- ライセンス（Apache-2.0）、`NOTICE`、`CONTRIBUTING.md`、`THIRD_PARTY_NOTICES.md`、Issue・PR のテンプレートと `CODEOWNERS`（PR #61〜#63）
 
 ### 次の段階
 1. **Windows 用の実装の中身**：`Axis.Platform.Windows` の各機能を実装する。
-   - 先に `ICredentialStore`（Windows の資格情報マネージャー）から。CI でテストできるため。
+   - 先に `ICredentialStore`（Windows の資格情報マネージャー）から。CI でテストできるうえ、外部 AI のモデル API 型（Issue #3）の前提にもなるため。
    - `IFocusMonitor`・`IAutostart`・`IInputController`・`IScreenCapture`・`IUiAutomation` は画面のない CI では確かめられない。実装したら、オーナーの Windows 環境での確認が必要であることを PR に明記する。
 2. **macOS 用の実装**：Windows 用が揃ってから `Axis.Platform.MacOS` を作る。
 
 ### 着手前に人への確認が必要なもの
-- **プラグインホスト（Issue #34）**：作り直しの PR #50 をレビュー中。マージされるまで、プラグインホストに依存する作業を始めない。別に手を入れるときは、上の「プラグインホスト」の条件を守り、オーナーと合意してから着手する。
-- **外部 AI への委譲（Issue #3）**：プラグインホスト・バックグラウンドタスク・予算管理が終わってから。上の「外部 AI プラグイン」の方針に従う。
+- **外部 AI への委譲（Issue #3）**：前提は揃ったので、次の大きな機能の候補。設計をオーナーと合意してから着手する。上の「外部 AI プラグイン」の方針に従う。
+- **プラグインの macOS 対応・自動導入（Issue #2）**：macOS で使う隔離の方法が決まるまで、起動を拒否したままにする。自動導入も、OS による隔離で許可した範囲を強制できると確かめるまで有効にしない。
 - **GUI（Issue #41）**：Avalonia で `Axis.Desktop` を作る。内容が未定のため、範囲（トレイ・会話画面・専用モードのダッシュボードのどれから作るか）を確認してから着手する。
 - **テストの見直し（Issue #40）**：実際の使い方で失敗する原因を集めてから進める。どの場面で失敗したかをオーナーに確認する。
 - **古い glibc の Linux でファイル読み取りが落ちる（Issue #49）**：Linux は保留の段階なので、Linux 固有の処理をどこまで入れるかを確認してから着手する。
