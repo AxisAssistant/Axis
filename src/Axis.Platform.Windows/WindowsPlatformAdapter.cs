@@ -51,10 +51,4 @@ public sealed class WindowsPlatformAdapter : IPlatformAdapter
         public Task SetEnabledAsync(bool enabled, CancellationToken cancellationToken) => throw new PlatformNotSupportedException(GetAvailability().Reason);
     }
 
-    private sealed class WindowsFocusMonitor : IFocusMonitor
-    {
-        public string CapabilityName => "focus_monitor";
-        public PlatformCapabilityAvailability GetAvailability() => PendingAvailability(CapabilityName);
-        public Task<FocusedWindowInfo?> GetActiveWindowAsync(CancellationToken cancellationToken) => throw new PlatformNotSupportedException(GetAvailability().Reason);
-    }
 }
