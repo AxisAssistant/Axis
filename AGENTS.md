@@ -21,7 +21,9 @@ Axis は、ユーザーの PC に常駐するローカルファーストのパ�
 - **Core は全 OS 共通にし、OS に触れる部分だけを OS ごとの実装に分ける。**
 - 対象 OS は **Windows を先に実装し、その後 macOS**。オーナーのメイン環境は Windows。
 - Linux 全体への対応は後続段階まで保留する。Windows/macOS の作業に必要な共有 POSIX 実装や限定的な Linux 互換処理は追加してよいが、Linux 全体のサポートを確約するものではない。Linux 固有機能の開発、十分な Linux 検証、CI・リリース対応は Linux 段階まで進めない。現段階で有効にする Linux の動作も安全かつ正しくなければならず、確かめられない場合は安全側に倒して無効にする。
+- Issue #49 の旧 glibc 問題は、Linux 対応段階で互換処理を追加し、対象環境で検証する方針。Linux 段階までは着手しない。
 - UI は **Avalonia** を使う。WPF / WinUI / MAUI は使わない。
+- GUI（Issue #41）の最初の範囲はトレイから始める（オーナー確認済み）。
 
 プロジェクト構成（「未作成」と書いたものはまだ存在しない）：
 
@@ -33,7 +35,7 @@ src/
     Infrastructure/          ← ツール、SQLite（メモ・タスク・予算・プラグイン）、ローカルモデル、検索、MCP プラグインホスト
     Contracts/Platform/      ← OS 機能のインターフェースだけを置く
     Contracts/Plugins/       ← プラグインのマニフェスト・ホスト契約（権限判定は Axis.Security）
-  Axis.Platform.Windows/     ← Windows 用の実装（現在はファイルシステム（IPlatformFileSystem）と、プラグインを AppContainer で起動する仲介役のみ）
+  Axis.Platform.Windows/     ← Windows 用の実装（ファイルシステム（IPlatformFileSystem）、資格情報マネージャー（ICredentialStore）、プラグインを AppContainer で起動する仲介役）
   Axis.Platform.Unix/        ← macOS と Linux で共通の POSIX 実装（現在はファイルシステム（IPlatformFileSystem）のみ）。限定的な Linux 互換処理を含めても、Linux 全体の対応決定とはしない
   Axis.Platform.MacOS/       ← macOS 用の実装（未作成）
   Axis.Desktop/              ← UI（Avalonia、未作成）
@@ -78,8 +80,9 @@ OS 依存インターフェースの例：`IInputController`（マウスとキ�
 - マニフェストが持つのは、起動方法と、ユーザーが決めたツールごとの扱いだけ。
 - **プラグインの起動は毎回ユーザーに確認する。** 確認には起動コマンド・引数・環境変数・許可する権限をすべて出す。マニフェストに秘密情報を書かせない。ただし今の確認に出る環境変数はマニフェストに書かれたものだけで、仲介役が確認の後に設定するもの（`LOCALAPPDATA`・`APPDATA`・`USERPROFILE`・`HOME`・`TEMP`・`TMP` を隔離用のフォルダに向けるもの、`npx.cmd` のときの `NPM_CONFIG_PREFIX`）は出ていない。実際に渡す環境変数を確認に出せるようになるまで、この制限を残しておく。
 - MCP サーバーが返すツール名・説明・入力形式・結果・エラーは信頼できないデータとして扱い、大きさに上限を設ける。入力形式は `Axis.Security` で検証してから使う。
+- `JsonSchema.Net` とその依存の追加 NuGet 規約については、Issue #67 の決定に従い、現行依存を当面維持する。並行して、必要な JSON Schema 対応範囲とライセンス条件に合う代替候補を調査し、再検討する。
 - OS による隔離は、Windows は AppContainer（`Axis.Platform.Windows` の仲介役。許可はフォルダの読み取り・書き込みと、プロセス全体のインターネット接続だけ）。インターネット接続は接続先を絞れないことを前提に扱う。macOS と Linux は公式にサポートされた方法が決まるまで起動を拒否する（`sandbox-exec` は使わない。隔離なしで起動する代わりの経路を作らない）。許可の種類を増やすなど、宣言した権限と OS の権限の対応を変えるときは、人に相談してから進める。
-- 実際の MCP サーバー（引数なしのツールを持つもの、Windows の `.cmd` / `npx` 経由で起動するものを含む）を実際のパイプで起動するテストを入れる。偽物のサーバーだけで確かめない。AppContainer の中で `npx` 経由のサーバーを動かす確認はまだできていない（`npx` やパッケージが入っていない環境、一時的な AppContainer のプロファイルやフォルダの権限を作れない環境では、そのテストは確かめられない）。飛ばされたテストを確認済みとして数えない。
+- 実際の MCP サーバー（引数なしのツールを持つもの、Windows の `.cmd` / `npx` 経由で起動するものを含む）を実際のパイプで起動するテストを入れる。偽物のサーバーだけで確かめない。Issue #68 の Windows 実機確認では Release ビルドは成功したが、テストは 157/158 で AppContainer の実プロセス起動が `Access is denied` となり、公式 `server-everything` の brokered 起動と CLI からのツール呼び出しは完了しなかった。一時 ACL の作成が拒否されたため、AppContainer 内の `npx` 起動は未確認のまま。飛ばされたテストを確認済みとして数えない。
 - 設計を大きく変えるとき（通信方式、隔離の方法、危険度の決め方など）は、着手前にオーナーと合意すること。
 
 ### 外部 AI プラグイン（Issue #3）
@@ -90,7 +93,7 @@ OS 依存インターフェースの例：`IInputController`（マウスとキ�
 - 最初の対応先は、プランでログインした Codex CLI。
 - 予算は既定で上限なし。ユーザーが「円」「プランの使用量の割合」「回数」から上限を指定できるようにし、上限に達したらユーザーに確認する。
 - **メインのオーケストレーターは必ずローカルモデル。** 外部 AI はワーカーとしてのみ使い、メインに差し替えない。メインのモデルの接続先をループバックに限る制限も外さない。
-- 前提だったプラグインホスト、バックグラウンドタスク、予算管理は揃った。ただし**着手前に、設計（最初のアダプター、作業用フォルダの隔離、確認の出し方）をオーナーと合意すること。** モデル API 型は API キーの保管に `ICredentialStore` が必要。
+- 前提だったプラグインホスト、バックグラウンドタスク、予算管理、Windows の `ICredentialStore` は揃った。Issue #69 で Codex CLI の初期設計は承認済み。Windows では AppContainer の仲介役で起動し、作業用コピーの差分を提示するだけでファイルへは反映せず、委譲ごとに確認する。確認には送信する指示全文、コピーするファイル一覧、委譲先、予算判定を表示し、既存の `ExternalSensitiveDisclosure` を使う（新しい `ToolRisk` や `Axis.Security` の変更はしない）。実装前に Windows 上で Codex CLI と AppContainer の動作を確かめる。モデル API 型は API キーの保管に `ICredentialStore` を使う。
 
 ## 絶対に守るルール（セキュリティ不変条件）
 
@@ -140,7 +143,8 @@ dotnet run --project tests/Axis.Core.Tests
 - ドキュメントの方針更新、既存コードの Mac/Linux 向け修正（PR #4・#5）
 - Platform インターフェース（`Axis.Core/Contracts/Platform/`）とプラグインの契約（`Axis.Core/Contracts/Plugins/`）の定義（PR #5）
 - 権限まわりを `Axis.Security` に分離し、プラグインの権限判定も移行（PR #5・#16、Issue #15）
-- `Axis.Platform.Windows` の雛形と、`Axis.Cli` での OS 判定・登録（各機能はまだ「未実装」を返す）（PR #5）
+- `Axis.Platform.Windows` の雛形と、`Axis.Cli` での OS 判定・登録（PR #5）
+- Windows の `ICredentialStore` を資格情報マネージャーで実装（PR #66、Issue #65）。他の Windows 機能は引き続き実装が必要
 - CI（Windows と macOS）、Mac 用起動スクリプト、Dependabot（PR #5・#9）
 - 簡単インストール：Windows/macOS の導入スクリプト。導入・ダウンロードの前に確認し、検索は任意（PR #21・#25、Issue #8・#24）
 - ローカル CLI の日英の品質と応答速度の改善：思考の既定オフ、出力の上限、再試行など（PR #18・#27・#32、Issue #17・#26・#28〜#31）
@@ -156,16 +160,14 @@ dotnet run --project tests/Axis.Core.Tests
 
 ### 次の段階
 1. **Windows 用の実装の中身**：`Axis.Platform.Windows` の各機能を実装する。
-   - 先に `ICredentialStore`（Windows の資格情報マネージャー）から。CI でテストできるうえ、外部 AI のモデル API 型（Issue #3）の前提にもなるため。
+   - `ICredentialStore`（Windows の資格情報マネージャー）は PR #66 で実装済み。残る `IFocusMonitor`・`IAutostart`・`IInputController`・`IScreenCapture`・`IUiAutomation` を順に実装する。
    - `IFocusMonitor`・`IAutostart`・`IInputController`・`IScreenCapture`・`IUiAutomation` は画面のない CI では確かめられない。実装したら、オーナーの Windows 環境での確認が必要であることを PR に明記する。
 2. **macOS 用の実装**：Windows 用が揃ってから `Axis.Platform.MacOS` を作る。
 
 ### 着手前に人への確認が必要なもの
-- **外部 AI への委譲（Issue #3）**：前提は揃ったので、次の大きな機能の候補。設計をオーナーと合意してから着手する。上の「外部 AI プラグイン」の方針に従う。
+- **外部 AI への委譲（Issue #3・#69）**：初期設計は承認済み。実装前に Windows 上で Codex CLI が直接起動できるか（WSL が必要か）と AppContainer 内で動作するかを確認する。隔離を確かめられない場合は起動しない。
 - **プラグインの macOS 対応・自動導入（Issue #2）**：macOS で使う隔離の方法が決まるまで、起動を拒否したままにする。自動導入も、OS による隔離で許可した範囲を強制できると確かめるまで有効にしない。
-- **GUI（Issue #41）**：Avalonia で `Axis.Desktop` を作る。内容が未定のため、範囲（トレイ・会話画面・専用モードのダッシュボードのどれから作るか）を確認してから着手する。
 - **テストの見直し（Issue #40）**：実際の使い方で失敗する原因を集めてから進める。どの場面で失敗したかをオーナーに確認する。
-- **古い glibc の Linux でファイル読み取りが落ちる（Issue #49）**：Linux は保留の段階なので、Linux 固有の処理をどこまで入れるかを確認してから着手する。
 
 ## 迷ったとき
 
