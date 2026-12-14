@@ -142,11 +142,18 @@ Dependency rule: Layer 1 depends on public application contracts; Layer 2 depend
 
 **Current Windows platform work:** `ICredentialStore` is complete. The remaining adapter implementations are `IFocusMonitor`, `IAutostart`, `IInputController`, `IScreenCapture`, and `IUiAutomation`; screen-dependent behavior needs confirmation on the owner's Windows environment. GitHub Issue #70 still describes `ICredentialStore` as unimplemented, but that conflicts with merged PR #66 and the current `main` code, so reconcile the issue before using it as an open implementation task.
 
-**Other open decision/follow-up issues:** Issue #69 requests owner agreement on external AI delegation design before implementation. Issue #68 requests a real Windows AppContainer test of an npx MCP server. Issue #67 asks for a decision about the JsonSchema.Net package's additional NuGet terms. GUI scope remains open under Issue #41; the old-glibc Linux report remains deferred under Issue #49.
+**Current decisions and follow-ups from open issues:**
+
+- **External AI delegation (Issues #3 and #69):** The owner approved the initial design in the Issue #69 comment. On Windows, launch Codex CLI through the AppContainer broker; work in a new scratch copy under the Axis data directory and copy in only selected files; present the resulting diff without applying it. Require confirmation for every delegation and show the full prompt, copied-file list, provider, and budget decision. Use the existing `ExternalSensitiveDisclosure` risk; add no `ToolRisk` and do not change `Axis.Security`. Before implementation, verify that Codex CLI can run on Windows without WSL if possible and inside the AppContainer; keep the capability unavailable if isolation cannot be demonstrated.
+- **JsonSchema.Net terms (Issue #67):** The owner chose to keep the current dependency for now. Research alternatives that meet the required schema coverage and license conditions, then revisit the choice.
+- **GUI (Issue #41):** The owner decided to start the Avalonia UI with the system tray. Conversation and dashboard surfaces remain later work.
+- **Old glibc file-reading issue (Issue #49):** Add compatibility for older glibc and validate on the affected environment during the Linux support stage. Defer the fix until that stage.
+- **AppContainer npx verification (Issue #68):** The owner attempted verification on Windows. Release build succeeded, but tests were 157/158 because AppContainer process launch failed with `Access is denied`; temporary ACL creation was refused. The official `server-everything` launch through the broker and CLI tool invocation remain unverified.
+- **Credential-store duplicate (Issue #70):** This open issue still says `ICredentialStore` is unimplemented, conflicting with merged PR #66 and current `main`; reconcile the issue before treating it as implementation work.
 
 ### Stage 4 — Desktop and voice
 
-- Prototype coexistence without focus/cursor theft and dedicated dashboard with explicit control reclaim.
+- Start the Avalonia desktop surface with the system tray, as decided in Issue #41; then prototype coexistence without focus/cursor theft and the dedicated dashboard with explicit control reclaim.
 - Integrate English/Japanese ASR/TTS; evaluate latency, turn-taking, interruption and resource contention.
 - Add ambient listening only after controls, indication, retention rules and false activation evaluation are settled.
 
