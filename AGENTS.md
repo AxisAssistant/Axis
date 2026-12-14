@@ -33,7 +33,7 @@ src/
     Infrastructure/          ← ツール、SQLite（メモ・タスク・予算・プラグイン）、ローカルモデル、検索、MCP プラグインホスト
     Contracts/Platform/      ← OS 機能のインターフェースだけを置く
     Contracts/Plugins/       ← プラグインのマニフェスト・ホスト契約（権限判定は Axis.Security）
-  Axis.Platform.Windows/     ← Windows 用の実装（現在はファイルシステム（IPlatformFileSystem）と、プラグインを AppContainer で起動する仲介役のみ）
+  Axis.Platform.Windows/     ← Windows 用の実装（ファイルシステム（IPlatformFileSystem）、資格情報マネージャー（ICredentialStore）、プラグインを AppContainer で起動する仲介役）
   Axis.Platform.Unix/        ← macOS と Linux で共通の POSIX 実装（現在はファイルシステム（IPlatformFileSystem）のみ）。限定的な Linux 互換処理を含めても、Linux 全体の対応決定とはしない
   Axis.Platform.MacOS/       ← macOS 用の実装（未作成）
   Axis.Desktop/              ← UI（Avalonia、未作成）
@@ -140,7 +140,8 @@ dotnet run --project tests/Axis.Core.Tests
 - ドキュメントの方針更新、既存コードの Mac/Linux 向け修正（PR #4・#5）
 - Platform インターフェース（`Axis.Core/Contracts/Platform/`）とプラグインの契約（`Axis.Core/Contracts/Plugins/`）の定義（PR #5）
 - 権限まわりを `Axis.Security` に分離し、プラグインの権限判定も移行（PR #5・#16、Issue #15）
-- `Axis.Platform.Windows` の雛形と、`Axis.Cli` での OS 判定・登録（各機能はまだ「未実装」を返す）（PR #5）
+- `Axis.Platform.Windows` の雛形と、`Axis.Cli` での OS 判定・登録（PR #5）
+- Windows の `ICredentialStore` を資格情報マネージャーで実装（PR #66、Issue #65）。他の Windows 機能は引き続き実装が必要
 - CI（Windows と macOS）、Mac 用起動スクリプト、Dependabot（PR #5・#9）
 - 簡単インストール：Windows/macOS の導入スクリプト。導入・ダウンロードの前に確認し、検索は任意（PR #21・#25、Issue #8・#24）
 - ローカル CLI の日英の品質と応答速度の改善：思考の既定オフ、出力の上限、再試行など（PR #18・#27・#32、Issue #17・#26・#28〜#31）
@@ -156,7 +157,7 @@ dotnet run --project tests/Axis.Core.Tests
 
 ### 次の段階
 1. **Windows 用の実装の中身**：`Axis.Platform.Windows` の各機能を実装する。
-   - 先に `ICredentialStore`（Windows の資格情報マネージャー）から。CI でテストできるうえ、外部 AI のモデル API 型（Issue #3）の前提にもなるため。
+   - `ICredentialStore`（Windows の資格情報マネージャー）は PR #66 で実装済み。残る `IFocusMonitor`・`IAutostart`・`IInputController`・`IScreenCapture`・`IUiAutomation` を順に実装する。
    - `IFocusMonitor`・`IAutostart`・`IInputController`・`IScreenCapture`・`IUiAutomation` は画面のない CI では確かめられない。実装したら、オーナーの Windows 環境での確認が必要であることを PR に明記する。
 2. **macOS 用の実装**：Windows 用が揃ってから `Axis.Platform.MacOS` を作る。
 
