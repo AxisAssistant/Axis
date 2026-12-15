@@ -35,7 +35,7 @@ src/
     Infrastructure/          ← ツール、SQLite（メモ・タスク・予算・プラグイン）、ローカルモデル、検索、MCP プラグインホスト
     Contracts/Platform/      ← OS 機能のインターフェースだけを置く
     Contracts/Plugins/       ← プラグインのマニフェスト・ホスト契約（権限判定は Axis.Security）
-  Axis.Platform.Windows/     ← Windows 用の実装（ファイルシステム（IPlatformFileSystem）、資格情報マネージャー（ICredentialStore）、プラグインを AppContainer で起動する仲介役）
+  Axis.Platform.Windows/     ← Windows 用の実装（ファイルシステム（IPlatformFileSystem）、資格情報マネージャー（ICredentialStore）、前景ウィンドウ情報（IFocusMonitor）、プラグインを AppContainer で起動する仲介役）
   Axis.Platform.Unix/        ← macOS と Linux で共通の POSIX 実装（現在はファイルシステム（IPlatformFileSystem）のみ）。限定的な Linux 互換処理を含めても、Linux 全体の対応決定とはしない
   Axis.Platform.MacOS/       ← macOS 用の実装（未作成）
   Axis.Desktop/              ← UI（Avalonia、未作成）
@@ -145,6 +145,7 @@ dotnet run --project tests/Axis.Core.Tests
 - 権限まわりを `Axis.Security` に分離し、プラグインの権限判定も移行（PR #5・#16、Issue #15）
 - `Axis.Platform.Windows` の雛形と、`Axis.Cli` での OS 判定・登録（PR #5）
 - Windows の `ICredentialStore` を資格情報マネージャーで実装（PR #66、Issue #65）。他の Windows 機能は引き続き実装が必要
+- Windows の `IFocusMonitor` に、呼び出し時だけ前景ウィンドウを読む実装を追加。オーナーの対話デスクトップでの確認は未完了
 - CI（Windows と macOS）、Mac 用起動スクリプト、Dependabot（PR #5・#9）
 - 簡単インストール：Windows/macOS の導入スクリプト。導入・ダウンロードの前に確認し、検索は任意（PR #21・#25、Issue #8・#24）
 - ローカル CLI の日英の品質と応答速度の改善：思考の既定オフ、出力の上限、再試行など（PR #18・#27・#32、Issue #17・#26・#28〜#31）
@@ -160,8 +161,9 @@ dotnet run --project tests/Axis.Core.Tests
 
 ### 次の段階
 1. **Windows 用の実装の中身**：`Axis.Platform.Windows` の各機能を実装する。
-   - `ICredentialStore`（Windows の資格情報マネージャー）は PR #66 で実装済み。残る `IFocusMonitor`・`IAutostart`・`IInputController`・`IScreenCapture`・`IUiAutomation` を順に実装する。
-   - `IFocusMonitor`・`IAutostart`・`IInputController`・`IScreenCapture`・`IUiAutomation` は画面のない CI では確かめられない。実装したら、オーナーの Windows 環境での確認が必要であることを PR に明記する。
+   - `ICredentialStore`（Windows の資格情報マネージャー）は PR #66 で実装済み。`IFocusMonitor` は呼び出し時の前景ウィンドウ情報を返す実装を追加済みだが、オーナーの対話デスクトップでの確認が残っている。残る `IInputController`・`IScreenCapture`・`IUiAutomation` を実装する。
+   - `IAutostart` は、トレイアプリと永続的な設定保存先ができるまで保留する。現在の CLI は `AXIS_MODEL_ENDPOINT` と `AXIS_MODEL_NAME` を必要とするが、`run-axis.ps1` が設定するのは起動中のプロセスだけで、Windows のスタートアップから直接起動しても設定を引き継げない。
+   - `IFocusMonitor`・`IInputController`・`IScreenCapture`・`IUiAutomation` は画面のない CI では確かめられない。実装したら、オーナーの Windows 環境での確認が必要であることを PR に明記する。
 2. **macOS 用の実装**：Windows 用が揃ってから `Axis.Platform.MacOS` を作る。
 
 ### 着手前に人への確認が必要なもの

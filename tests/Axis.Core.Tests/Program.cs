@@ -124,6 +124,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Windows credential store persists, replaces, and deletes Axis secrets", WindowsCredentialStoreRoundTripsSecrets),
     ("Windows credential store validates inputs and honors cancellation", WindowsCredentialStoreValidatesInputsAndCancellation),
     ("Windows credential store reports malformed stored UTF-16 as invalid data", WindowsCredentialStoreRejectsMalformedUtf16),
+    ("Windows focus monitor reads a bounded foreground snapshot on demand", WindowsFocusMonitorReadsForegroundSnapshot),
 #endif
     ("plugin registry persists manifests and explicit resource grants", PluginRegistryPersistsEntries),
     ("execution gateway validates full JSON Schema arguments", GatewayValidatesFullJsonSchema),
@@ -2390,6 +2391,27 @@ static Task WindowsCredentialStoreRejectsMalformedUtf16()
         WindowsCredentialStoreTestData.DeleteRaw(key);
     }
     return Task.CompletedTask;
+}
+
+static async Task WindowsFocusMonitorReadsForegroundSnapshot()
+{
+    var monitor = new Axis.Platform.Windows.WindowsFocusMonitor();
+    True(monitor.GetAvailability().IsAvailable);
+
+    using var canceled = new CancellationTokenSource();
+    canceled.Cancel();
+    Throws<OperationCanceledException>(() => monitor.GetActiveWindowAsync(canceled.Token));
+
+    var observedBefore = DateTimeOffset.UtcNow;
+    var snapshot = await monitor.GetActiveWindowAsync(CancellationToken.None);
+    if (snapshot is null)
+        return; // Headless Windows runners may not have a foreground window.
+
+    True(!string.IsNullOrWhiteSpace(snapshot.ApplicationName));
+    True(snapshot.ProcessId > 0);
+    True(snapshot.WindowTitle.Length <= 1024);
+    True(snapshot.ObservedUtc >= observedBefore);
+    True(snapshot.ObservedUtc <= DateTimeOffset.UtcNow);
 }
 #endif
 
