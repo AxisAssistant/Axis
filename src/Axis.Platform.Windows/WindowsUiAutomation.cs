@@ -96,6 +96,13 @@ public sealed class WindowsUiAutomation : IUiAutomation
         {
             if (!elements.TryGetValue(elementId, out var found) || activeActions >= 4)
                 return Task.FromResult(false);
+            // Numeric MSAA child IDs can be reused for a different control.
+            // Only a separately returned accessibility object can be invoked.
+            if (!CanInvokeChild(found.ChildId))
+            {
+                elements.Remove(elementId);
+                return Task.FromResult(false);
+            }
             item = found;
             elements.Remove(elementId);
             activeActions++;
@@ -136,6 +143,8 @@ public sealed class WindowsUiAutomation : IUiAutomation
         catch { lock (sync) activeActions--; throw; }
         return completion.Task;
     }
+
+    internal static bool CanInvokeChild(int childId) => childId == 0;
 
     private static int ReadInt(object obj, string property)
     {

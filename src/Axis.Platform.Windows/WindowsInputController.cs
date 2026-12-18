@@ -6,6 +6,7 @@ namespace Axis.Platform.Windows;
 
 public sealed class WindowsInputController : IInputController
 {
+    private static readonly object InputSync = new();
     public string CapabilityName => "input_controller";
     public PlatformCapabilityAvailability GetAvailability() => OperatingSystem.IsWindows()
         ? PlatformCapabilityAvailability.Available()
@@ -19,12 +20,22 @@ public sealed class WindowsInputController : IInputController
 
     public Task MovePointerAsync(int x, int y, CancellationToken cancellationToken)
     {
+        lock (InputSync) return MovePointer(x, y, cancellationToken);
+    }
+
+    private static Task MovePointer(int x, int y, CancellationToken cancellationToken)
+    {
         Check(cancellationToken);
         if (!SetCursorPos(x, y)) throw new Win32Exception();
         return Task.CompletedTask;
     }
 
     public Task ClickAsync(int x, int y, MouseButton button, CancellationToken cancellationToken)
+    {
+        lock (InputSync) return Click(x, y, button, cancellationToken);
+    }
+
+    private static Task Click(int x, int y, MouseButton button, CancellationToken cancellationToken)
     {
         Check(cancellationToken);
         (uint down, uint up) = button switch
@@ -50,6 +61,11 @@ public sealed class WindowsInputController : IInputController
 
     public Task TypeTextAsync(string text, CancellationToken cancellationToken)
     {
+        lock (InputSync) return TypeText(text, cancellationToken);
+    }
+
+    private static Task TypeText(string text, CancellationToken cancellationToken)
+    {
         Check(cancellationToken);
         ArgumentNullException.ThrowIfNull(text);
         if (text.Length > 16384) throw new ArgumentOutOfRangeException(nameof(text));
@@ -70,6 +86,11 @@ public sealed class WindowsInputController : IInputController
 
     public Task PressKeyAsync(string key, KeyModifiers modifiers, CancellationToken cancellationToken)
     {
+        lock (InputSync) return PressKey(key, modifiers, cancellationToken);
+    }
+
+    private static Task PressKey(string key, KeyModifiers modifiers, CancellationToken cancellationToken)
+    {
         Check(cancellationToken);
         ArgumentNullException.ThrowIfNull(key);
         if ((modifiers & ~(KeyModifiers.Shift | KeyModifiers.Control | KeyModifiers.Alt | KeyModifiers.Meta)) != 0)
@@ -84,7 +105,10 @@ public sealed class WindowsInputController : IInputController
             _ when key.Length is 2 or 3 && (key[0] is 'F' or 'f') && int.TryParse(key[1..], out int n) && n is >= 1 and <= 12 => (ushort)(0x6F + n),
             _ => throw new ArgumentException("Unsupported key name.", nameof(key))
         };
-        var events = BuildChordEvents(code, modifiers);
+        KeyModifiers alreadyHeld = ReadHeldModifiers();
+        if ((alreadyHeld & ~modifiers) != 0 || IsKeyDown(code))
+            throw new InvalidOperationException("A conflicting key is already held on the desktop.");
+        var events = BuildChordEvents(code, modifiers, alreadyHeld);
         // SendInput inserts one batch serially without interleaving other input.
         // A partial insertion still needs releases for every unmatched key-down.
         Input[] inputs = events.Select(e => Key(e.Code, ExtendedFlag(e.Code) | (e.Up ? 2u : 0u))).ToArray();
@@ -102,14 +126,15 @@ public sealed class WindowsInputController : IInputController
         throw failure;
     }
 
-    internal static List<(ushort Code, bool Up)> BuildChordEvents(ushort code, KeyModifiers modifiers)
+    internal static List<(ushort Code, bool Up)> BuildChordEvents(ushort code, KeyModifiers modifiers,
+        KeyModifiers alreadyHeld = KeyModifiers.None)
     {
         var events = new List<(ushort Code, bool Up)>();
         foreach (var (flag, vk) in new (KeyModifiers, ushort)[] {
             (KeyModifiers.Control, 0x11), (KeyModifiers.Shift, 0x10),
             (KeyModifiers.Alt, 0x12), (KeyModifiers.Meta, 0x5B) })
         {
-            if ((modifiers & flag) != 0) events.Add((vk, false));
+            if ((modifiers & flag) != 0 && (alreadyHeld & flag) == 0) events.Add((vk, false));
         }
         ushort[] heldModifiers = events.Select(e => e.Code).ToArray();
         events.Add((code, false));
@@ -117,6 +142,18 @@ public sealed class WindowsInputController : IInputController
         foreach (ushort modifier in heldModifiers.Reverse()) events.Add((modifier, true));
 
         return events;
+    }
+
+    private static bool IsKeyDown(ushort key) => (GetAsyncKeyState(key) & 0x8000) != 0;
+
+    private static KeyModifiers ReadHeldModifiers()
+    {
+        KeyModifiers held = KeyModifiers.None;
+        if (IsKeyDown(0x11)) held |= KeyModifiers.Control;
+        if (IsKeyDown(0x10)) held |= KeyModifiers.Shift;
+        if (IsKeyDown(0x12)) held |= KeyModifiers.Alt;
+        if (IsKeyDown(0x5B) || IsKeyDown(0x5C)) held |= KeyModifiers.Meta;
+        return held;
     }
 
     internal static List<ushort> UnreleasedKeys(IReadOnlyList<(ushort Code, bool Up)> events, int sent)
@@ -196,6 +233,7 @@ public sealed class WindowsInputController : IInputController
     [DllImport("user32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
+    [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll", ExactSpelling = true)] private static extern uint MapVirtualKeyW(uint code, uint mapType);
     [DllImport("user32.dll", SetLastError = true)]
     private static extern uint SendInput(uint count, Input[] inputs, int size);
