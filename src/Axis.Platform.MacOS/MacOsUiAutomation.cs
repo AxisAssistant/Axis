@@ -1,5 +1,4 @@
 using System.Runtime.InteropServices;
-using System.Text;
 using Axis.Core.Contracts.Platform;
 
 namespace Axis.Platform.MacOS;
@@ -89,6 +88,10 @@ public sealed class MacOsUiAutomation : IUiAutomation
                 if (current == 0 || snapshotWindow == 0 || !CFEqual(current, snapshotWindow) || !ReadBoolean(child, "AXEnabled"))
                     return Task.FromResult(false);
                 action = MakeString("AXPress");
+                nint latest = FocusedWindow();
+                bool stillFocused = latest != 0 && CFEqual(latest, snapshotWindow);
+                if (latest != 0) CFRelease(latest);
+                if (!stillFocused) return Task.FromResult(false);
                 cancellationToken.ThrowIfCancellationRequested();
                 return Task.FromResult(action != 0 && AXUIElementPerformAction(child, action) == 0);
             }
@@ -140,11 +143,11 @@ public sealed class MacOsUiAutomation : IUiAutomation
         try
         {
             if (CFGetTypeID(value) != CFStringGetTypeID()) return "";
-            byte[] bytes = new byte[4096];
-            if (!CFStringGetCString(value, bytes, bytes.Length, Utf8)) return "";
-            int end = Array.IndexOf(bytes, (byte)0);
-            string text = Encoding.UTF8.GetString(bytes, 0, end < 0 ? bytes.Length : end);
-            return text.Length > 1024 ? text[..1024] : text;
+            int count = (int)Math.Clamp((long)CFStringGetLength(value), 0, 1024);
+            char[] chars = new char[count];
+            CFStringGetCharacters(value, new Range(0, count), chars);
+            if (count > 0 && char.IsHighSurrogate(chars[count - 1])) count--;
+            return new string(chars, 0, count);
         }
         finally { CFRelease(value); }
     }
@@ -165,7 +168,10 @@ public sealed class MacOsUiAutomation : IUiAutomation
     [DllImport(Services)] private static extern int AXUIElementCopyAttributeValues(nint element, nint attribute, nint index, nint max, out nint values);
     [DllImport(Services)] private static extern int AXUIElementPerformAction(nint element, nint action);
     [DllImport(Foundation)] private static extern nint CFStringCreateWithCString(nint allocator, string text, uint encoding);
-    [DllImport(Foundation)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool CFStringGetCString(nint value, byte[] buffer, int size, uint encoding);
+    [StructLayout(LayoutKind.Sequential)] private readonly record struct Range(nint Location, nint Length);
+    [DllImport(Foundation)] private static extern nint CFStringGetLength(nint value);
+    [DllImport(Foundation)] private static extern void CFStringGetCharacters(nint value, Range range,
+        [Out, MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.U2)] char[] characters);
     [DllImport(Foundation)] private static extern nuint CFGetTypeID(nint value);
     [DllImport(Foundation)] private static extern nuint CFStringGetTypeID();
     [DllImport(Foundation)] private static extern nuint CFBooleanGetTypeID();

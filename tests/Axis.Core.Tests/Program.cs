@@ -129,6 +129,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Windows desktop backends validate and honor cancellation", WindowsDesktopBackendsValidate),
     ("Windows input coordinates and extended keys are encoded consistently", WindowsInputEncodingChecks),
     ("Windows modifier cleanup attempts every release after failures", WindowsModifierCleanupChecks),
+    ("Windows chords form one balanced batch and recover partial insertion", WindowsChordBatchChecks),
 #endif
     ("plugin registry persists manifests and explicit resource grants", PluginRegistryPersistsEntries),
     ("execution gateway validates full JSON Schema arguments", GatewayValidatesFullJsonSchema),
@@ -2460,6 +2461,20 @@ static Task WindowsInputEncodingChecks()
     Equal(1u, Axis.Platform.Windows.WindowsInputController.ExtendedFlag(0x25));
     Equal(1u, Axis.Platform.Windows.WindowsInputController.ExtendedFlag(0x2E));
     Equal(0u, Axis.Platform.Windows.WindowsInputController.ExtendedFlag(0x41));
+    return Task.CompletedTask;
+}
+
+static Task WindowsChordBatchChecks()
+{
+    var events = Axis.Platform.Windows.WindowsInputController.BuildChordEvents(0x41, KeyModifiers.Control | KeyModifiers.Shift);
+    True(events.SequenceEqual(new (ushort, bool)[] { (0x11, false), (0x10, false), (0x41, false),
+        (0x41, true), (0x10, true), (0x11, true) }));
+    True(Axis.Platform.Windows.WindowsInputController.UnreleasedKeys(events, 0).Count == 0);
+    True(Axis.Platform.Windows.WindowsInputController.UnreleasedKeys(events, 3).SequenceEqual(new ushort[] { 0x11, 0x10, 0x41 }));
+    True(Axis.Platform.Windows.WindowsInputController.UnreleasedKeys(events, 5).SequenceEqual(new ushort[] { 0x11 }));
+    True(Axis.Platform.Windows.WindowsInputController.UnreleasedKeys(events, 6).Count == 0);
+    var plain = Axis.Platform.Windows.WindowsInputController.BuildChordEvents(0x41, KeyModifiers.None);
+    True(plain.SequenceEqual(new (ushort, bool)[] { (0x41, false), (0x41, true) }));
     return Task.CompletedTask;
 }
 

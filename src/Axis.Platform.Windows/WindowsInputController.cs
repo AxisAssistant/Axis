@@ -1,5 +1,4 @@
 using System.ComponentModel;
-using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using Axis.Core.Contracts.Platform;
 
@@ -85,29 +84,50 @@ public sealed class WindowsInputController : IInputController
             _ when key.Length is 2 or 3 && (key[0] is 'F' or 'f') && int.TryParse(key[1..], out int n) && n is >= 1 and <= 12 => (ushort)(0x6F + n),
             _ => throw new ArgumentException("Unsupported key name.", nameof(key))
         };
-        var held = new List<ushort>();
-        Exception? failure = null;
-        try
-        {
-            foreach (var (flag, vk) in new (KeyModifiers, ushort)[] {
-                (KeyModifiers.Control, 0x11), (KeyModifiers.Shift, 0x10),
-                (KeyModifiers.Alt, 0x12), (KeyModifiers.Meta, 0x5B) })
-            {
-                if ((modifiers & flag) == 0) continue;
-                SendOne(Key(vk, ExtendedFlag(vk))); held.Add(vk);
-            }
-            uint extended = ExtendedFlag(code);
-            SendPair(Key(code, extended), Key(code, extended | 2));
-        }
-        catch (Exception ex) { failure = ex; }
+        var events = BuildChordEvents(code, modifiers);
+        // SendInput inserts one batch serially without interleaving other input.
+        // A partial insertion still needs releases for every unmatched key-down.
+        Input[] inputs = events.Select(e => Key(e.Code, ExtendedFlag(e.Code) | (e.Up ? 2u : 0u))).ToArray();
+        cancellationToken.ThrowIfCancellationRequested();
+        uint sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<Input>());
+        if (sent == inputs.Length) return Task.CompletedTask;
+        var failure = new Win32Exception(Marshal.GetLastWin32Error(), "Windows did not accept the complete key chord.");
+        var held = UnreleasedKeys(events, (int)sent);
         var cleanup = ReleaseModifiers(held, vk => SendOne(Key(vk, ExtendedFlag(vk) | 2)));
         if (cleanup.Count != 0)
         {
-            if (failure is not null) cleanup.Insert(0, failure);
-            throw new AggregateException("A modifier release failed. Desktop input state may be modified.", cleanup);
+            cleanup.Insert(0, failure);
+            throw new AggregateException("A key release failed. Desktop input state may be modified.", cleanup);
         }
-        if (failure is not null) ExceptionDispatchInfo.Capture(failure).Throw();
-        return Task.CompletedTask;
+        throw failure;
+    }
+
+    internal static List<(ushort Code, bool Up)> BuildChordEvents(ushort code, KeyModifiers modifiers)
+    {
+        var events = new List<(ushort Code, bool Up)>();
+        foreach (var (flag, vk) in new (KeyModifiers, ushort)[] {
+            (KeyModifiers.Control, 0x11), (KeyModifiers.Shift, 0x10),
+            (KeyModifiers.Alt, 0x12), (KeyModifiers.Meta, 0x5B) })
+        {
+            if ((modifiers & flag) != 0) events.Add((vk, false));
+        }
+        ushort[] heldModifiers = events.Select(e => e.Code).ToArray();
+        events.Add((code, false));
+        events.Add((code, true));
+        foreach (ushort modifier in heldModifiers.Reverse()) events.Add((modifier, true));
+
+        return events;
+    }
+
+    internal static List<ushort> UnreleasedKeys(IReadOnlyList<(ushort Code, bool Up)> events, int sent)
+    {
+        var held = new List<ushort>();
+        foreach (var (vk, up) in events.Take((int)sent))
+        {
+            if (up) held.Remove(vk);
+            else held.Add(vk);
+        }
+        return held;
     }
 
     internal static List<Exception> ReleaseModifiers(IReadOnlyList<ushort> held, Action<ushort> release)
