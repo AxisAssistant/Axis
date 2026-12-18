@@ -111,6 +111,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("search tools are registered only when explicitly enabled", SearchRegistrationIsOptional),
     ("external tool calls stop at a per-turn limit", ToolCallBudgetIsEnforced),
     ("platform capability availability reports OS status cleanly", PlatformCapabilityAvailabilityReportsStatus),
+    ("macOS adapter respects platform and permission boundaries", MacOsAdapterRespectsPlatform),
     ("plugins without new permissions install autonomously", PluginInstallAutonomousWhenCovered),
     ("plugins requesting new permissions require approval", PluginInstallRequiresApprovalForNewPermissions),
     ("plugin grants do not cover different risk categories by enum order", PluginGrantDoesNotCoverDifferentRiskCategory),
@@ -125,6 +126,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Windows credential store validates inputs and honors cancellation", WindowsCredentialStoreValidatesInputsAndCancellation),
     ("Windows credential store reports malformed stored UTF-16 as invalid data", WindowsCredentialStoreRejectsMalformedUtf16),
     ("Windows focus monitor reads a bounded foreground snapshot on demand", WindowsFocusMonitorReadsForegroundSnapshot),
+    ("Windows desktop backends validate and honor cancellation", WindowsDesktopBackendsValidate),
 #endif
     ("plugin registry persists manifests and explicit resource grants", PluginRegistryPersistsEntries),
     ("execution gateway validates full JSON Schema arguments", GatewayValidatesFullJsonSchema),
@@ -171,6 +173,42 @@ foreach (var (name, run) in tests)
 Console.WriteLine($"{tests.Length - failures - skips}/{tests.Length - skips} checks passed ({skips} skipped).");
 return failures == 0 ? 0 : 1;
 
+static async Task MacOsAdapterRespectsPlatform()
+{
+    var adapter = new Axis.Platform.MacOS.MacOsPlatformAdapter();
+    Equal("macOS", adapter.PlatformName);
+    True(!adapter.Input.GetAvailability().IsAvailable);
+    True(!adapter.ScreenCapture.GetAvailability().IsAvailable);
+    True(!adapter.UiAutomation.GetAvailability().IsAvailable);
+    True(!adapter.Autostart.GetAvailability().IsAvailable);
+    using var canceled = new CancellationTokenSource();
+    canceled.Cancel();
+    Throws<OperationCanceledException>(() => adapter.Credentials.GetSecretAsync("test", canceled.Token));
+    Throws<OperationCanceledException>(() => adapter.FocusMonitor.GetActiveWindowAsync(canceled.Token));
+    if (!OperatingSystem.IsMacOS())
+    {
+        True(!adapter.Credentials.GetAvailability().IsAvailable);
+        True(!adapter.FocusMonitor.GetAvailability().IsAvailable);
+        Throws<PlatformNotSupportedException>(() => adapter.Credentials.GetSecretAsync("test", default));
+        Throws<PlatformNotSupportedException>(() => adapter.FocusMonitor.GetActiveWindowAsync(default));
+        return;
+    }
+    True(adapter.Credentials.GetAvailability().IsAvailable);
+    if (adapter.FocusMonitor.GetAvailability().IsAvailable)
+        _ = await adapter.FocusMonitor.GetActiveWindowAsync(default);
+    if (Environment.GetEnvironmentVariable("AXIS_TEST_MACOS_KEYCHAIN") != "1") return;
+    string key = "tests/" + Guid.NewGuid().ToString("N");
+    try
+    {
+        await adapter.Credentials.SetSecretAsync(key, "test-one", default);
+        Equal("test-one", await adapter.Credentials.GetSecretAsync(key, default));
+        await adapter.Credentials.SetSecretAsync(key, "test-two", default);
+        Equal("test-two", await adapter.Credentials.GetSecretAsync(key, default));
+        True(await adapter.Credentials.DeleteSecretAsync(key, default));
+        True(await adapter.Credentials.GetSecretAsync(key, default) is null);
+    }
+    finally { await adapter.Credentials.DeleteSecretAsync(key, default); }
+}
 static Task ReadOnlyAllowed()
 {
     var policy = new DefaultPermissionPolicy();
@@ -2393,6 +2431,36 @@ static Task WindowsCredentialStoreRejectsMalformedUtf16()
     return Task.CompletedTask;
 }
 
+static async Task WindowsDesktopBackendsValidate()
+{
+    var platform = new Axis.Platform.Windows.WindowsPlatformAdapter();
+    True(platform.Input.GetAvailability().IsAvailable);
+    True(platform.ScreenCapture.GetAvailability().IsAvailable);
+    True(platform.UiAutomation.GetAvailability().IsAvailable);
+    using var canceled = new CancellationTokenSource();
+    canceled.Cancel();
+    Throws<OperationCanceledException>(() => platform.Input.MovePointerAsync(0, 0, canceled.Token));
+    Throws<OperationCanceledException>(() => platform.Input.ClickAsync(0, 0, MouseButton.Left, canceled.Token));
+    Throws<OperationCanceledException>(() => platform.Input.TypeTextAsync("test", canceled.Token));
+    Throws<OperationCanceledException>(() => platform.Input.PressKeyAsync("Enter", KeyModifiers.None, canceled.Token));
+    Throws<OperationCanceledException>(() => platform.ScreenCapture.CaptureScreenAsync(null, canceled.Token));
+    Throws<OperationCanceledException>(() => platform.UiAutomation.GetFocusedWindowElementsAsync(canceled.Token));
+    Throws<OperationCanceledException>(() => platform.UiAutomation.InvokeElementAsync("unknown", canceled.Token));
+    Throws<ArgumentOutOfRangeException>(() => platform.ScreenCapture.CaptureScreenAsync(new ScreenRegion(0, 0, 0, 1), CancellationToken.None));
+    Throws<ArgumentOutOfRangeException>(() => platform.Input.ClickAsync(0, 0, (MouseButton)99, CancellationToken.None));
+    Throws<ArgumentException>(() => platform.Input.PressKeyAsync("unsupported", KeyModifiers.None, CancellationToken.None));
+    True(!await platform.UiAutomation.InvokeElementAsync("unknown", CancellationToken.None));
+    if (Environment.GetEnvironmentVariable("AXIS_TEST_INTERACTIVE_DESKTOP") == "1")
+    {
+        var capture = await platform.ScreenCapture.CaptureScreenAsync(new ScreenRegion(0, 0, 1, 1), CancellationToken.None);
+        Equal("image/png", capture.MediaType);
+        Equal(1, capture.Width);
+        Equal(1, capture.Height);
+        True(capture.ImageBytes.Take(8).SequenceEqual(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }));
+        var elements = await platform.UiAutomation.GetFocusedWindowElementsAsync(CancellationToken.None);
+        True(elements.Count <= 256);
+    }
+}
 static async Task WindowsFocusMonitorReadsForegroundSnapshot()
 {
     var monitor = new Axis.Platform.Windows.WindowsFocusMonitor();

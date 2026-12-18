@@ -1,0 +1,132 @@
+using System.Reflection;
+using System.Runtime.InteropServices;
+using Axis.Core.Contracts.Platform;
+
+namespace Axis.Platform.Windows;
+
+/// <summary>On-demand Microsoft Active Accessibility snapshot of the foreground window's direct children.</summary>
+public sealed class WindowsUiAutomation : IUiAutomation
+{
+    private readonly object sync = new();
+    private readonly Dictionary<string, Element> elements = new();
+    private sealed record Element(IntPtr Window, uint ProcessId, object Accessible, int ChildId, string Name, string Role);
+    public string CapabilityName => "ui_automation";
+    public PlatformCapabilityAvailability GetAvailability() => OperatingSystem.IsWindows()
+        ? PlatformCapabilityAvailability.Available()
+        : PlatformCapabilityAvailability.Unavailable("UI automation requires Windows.");
+
+    public Task<IReadOnlyList<UiElementInfo>> GetFocusedWindowElementsAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
+        lock (sync)
+        {
+            elements.Clear();
+            var result = new List<UiElementInfo>();
+            IntPtr window = GetForegroundWindow();
+            if (window == IntPtr.Zero || GetWindowThreadProcessId(window, out uint pid) == 0)
+                return Task.FromResult<IReadOnlyList<UiElementInfo>>(result);
+            Guid iid = new("618736E0-3C3D-11CF-810C-00AA00389B71");
+            if (AccessibleObjectFromWindow(window, 0xFFFFFFFC, ref iid, out object root) < 0 || root is null)
+                return Task.FromResult<IReadOnlyList<UiElementInfo>>(result);
+
+            int count = Math.Clamp(ReadInt(root, "accChildCount"), 0, 256);
+            if (count == 0) return Task.FromResult<IReadOnlyList<UiElementInfo>>(result);
+            object[] children = new object[count];
+            if (AccessibleChildren(root, 0, count, children, out int obtained) < 0)
+                return Task.FromResult<IReadOnlyList<UiElementInfo>>(result);
+            for (int i = 0; i < Math.Min(obtained, count); i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                object? child = children[i];
+                if (child is null) continue;
+                object accessible = child is int ? root : child;
+                int childId = child is int childIndex ? childIndex : 0;
+                try
+                {
+                    string name = ReadString(accessible, "accName", childId);
+                    string role = ReadString(accessible, "accRole", childId);
+                    // MSAA can return the child HWND's window object. Its client object
+                    // exposes the control's actual role and default action.
+                    if (role == "9" && childId == 0 &&
+                        WindowFromAccessibleObject(accessible, out IntPtr childWindow) >= 0 &&
+                        childWindow != IntPtr.Zero && IsChild(window, childWindow))
+                    {
+                        Guid clientId = new("618736E0-3C3D-11CF-810C-00AA00389B71");
+                        if (AccessibleObjectFromWindow(childWindow, 0xFFFFFFFC, ref clientId, out object client) >= 0 && client is not null)
+                        {
+                            accessible = client;
+                            name = ReadString(accessible, "accName", childId);
+                            role = ReadString(accessible, "accRole", childId);
+                        }
+                    }
+                    int state = int.TryParse(ReadString(accessible, "accState", childId), out int s) ? s : 1;
+                    if (name.Length == 0) continue;
+                    string id = Guid.NewGuid().ToString("N");
+                    elements[id] = new Element(window, pid, accessible, childId, name, role);
+                    result.Add(new UiElementInfo(id, name, role, (state & 1) == 0));
+                }
+                catch (Exception ex) when (ex is COMException or TargetInvocationException or MissingMethodException) { }
+            }
+            if (GetForegroundWindow() != window)
+            {
+                elements.Clear();
+                result.Clear();
+            }
+            return Task.FromResult<IReadOnlyList<UiElementInfo>>(result);
+        }
+    }
+
+    public Task<bool> InvokeElementAsync(string elementId, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
+        ArgumentNullException.ThrowIfNull(elementId);
+        lock (sync)
+        {
+            if (!elements.Remove(elementId, out var item) || GetForegroundWindow() != item.Window ||
+                GetWindowThreadProcessId(item.Window, out uint pid) == 0 || pid != item.ProcessId)
+                return Task.FromResult(false);
+            try
+            {
+                if (ReadString(item.Accessible, "accName", item.ChildId) != item.Name ||
+                    ReadString(item.Accessible, "accRole", item.ChildId) != item.Role ||
+                    !int.TryParse(ReadString(item.Accessible, "accState", item.ChildId), out int state) ||
+                    (state & 1) != 0 || string.IsNullOrEmpty(ReadString(item.Accessible, "accDefaultAction", item.ChildId)))
+                    return Task.FromResult(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (GetForegroundWindow() != item.Window) return Task.FromResult(false);
+                item.Accessible.GetType().InvokeMember("accDoDefaultAction", BindingFlags.InvokeMethod,
+                    null, item.Accessible, [item.ChildId]);
+                return Task.FromResult(true);
+            }
+            catch (Exception ex) when (ex is COMException or TargetInvocationException or MissingMethodException)
+            { return Task.FromResult(false); }
+        }
+    }
+
+    private static int ReadInt(object obj, string property)
+    {
+        try { return Convert.ToInt32(obj.GetType().InvokeMember(property, BindingFlags.GetProperty, null, obj, null)); }
+        catch (Exception ex) when (ex is COMException or TargetInvocationException or MissingMethodException) { return 0; }
+    }
+
+    private static string ReadString(object obj, string property, int childId)
+    {
+        object? value = obj.GetType().InvokeMember(property, BindingFlags.GetProperty, null, obj, [childId]);
+        string text = Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture) ?? "";
+        return text.Length > 1024 ? text[..1024] : text;
+    }
+
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsChild(IntPtr parent, IntPtr child);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+    [DllImport("oleacc.dll")] private static extern int AccessibleObjectFromWindow(IntPtr window, uint objectId,
+        ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out object accessible);
+    [DllImport("oleacc.dll")] private static extern int WindowFromAccessibleObject(
+        [MarshalAs(UnmanagedType.Interface)] object accessible, out IntPtr window);
+    [DllImport("oleacc.dll")] private static extern int AccessibleChildren([MarshalAs(UnmanagedType.Interface)] object accessible,
+        int start, int count, [Out, MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.Struct, SizeParamIndex = 2)] object[] children,
+        out int obtained);
+}

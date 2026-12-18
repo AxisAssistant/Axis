@@ -1,8 +1,9 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <ItemGroup>
     <ProjectReference Include="..\Axis.Core\Axis.Core.csproj" />
     <ProjectReference Include="..\Axis.Platform.Unix\Axis.Platform.Unix.csproj" />
+    <ProjectReference Include="..\Axis.Platform.MacOS\Axis.Platform.MacOS.csproj" />
   </ItemGroup>
 
   <ItemGroup Condition="$([MSBuild]::IsOSPlatform('Windows'))">

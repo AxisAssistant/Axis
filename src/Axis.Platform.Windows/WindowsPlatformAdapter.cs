@@ -18,31 +18,6 @@ public sealed class WindowsPlatformAdapter : IPlatformAdapter
             ? PlatformCapabilityAvailability.NotImplemented($"Windows '{capability}' backend is not implemented yet.")
             : PlatformCapabilityAvailability.Unavailable($"Windows '{capability}' backend is only available on Windows.");
 
-    private sealed class WindowsInputController : IInputController
-    {
-        public string CapabilityName => "input_controller";
-        public PlatformCapabilityAvailability GetAvailability() => PendingAvailability(CapabilityName);
-        public Task MovePointerAsync(int x, int y, CancellationToken cancellationToken) => throw new PlatformNotSupportedException(GetAvailability().Reason);
-        public Task ClickAsync(int x, int y, MouseButton button, CancellationToken cancellationToken) => throw new PlatformNotSupportedException(GetAvailability().Reason);
-        public Task TypeTextAsync(string text, CancellationToken cancellationToken) => throw new PlatformNotSupportedException(GetAvailability().Reason);
-        public Task PressKeyAsync(string key, KeyModifiers modifiers, CancellationToken cancellationToken) => throw new PlatformNotSupportedException(GetAvailability().Reason);
-    }
-
-    private sealed class WindowsScreenCapture : IScreenCapture
-    {
-        public string CapabilityName => "screen_capture";
-        public PlatformCapabilityAvailability GetAvailability() => PendingAvailability(CapabilityName);
-        public Task<ScreenCaptureResult> CaptureScreenAsync(ScreenRegion? region, CancellationToken cancellationToken) => throw new PlatformNotSupportedException(GetAvailability().Reason);
-    }
-
-    private sealed class WindowsUiAutomation : IUiAutomation
-    {
-        public string CapabilityName => "ui_automation";
-        public PlatformCapabilityAvailability GetAvailability() => PendingAvailability(CapabilityName);
-        public Task<IReadOnlyList<UiElementInfo>> GetFocusedWindowElementsAsync(CancellationToken cancellationToken) => throw new PlatformNotSupportedException(GetAvailability().Reason);
-        public Task<bool> InvokeElementAsync(string elementId, CancellationToken cancellationToken) => throw new PlatformNotSupportedException(GetAvailability().Reason);
-    }
-
     private sealed class WindowsAutostart : IAutostart
     {
         public string CapabilityName => "autostart";
