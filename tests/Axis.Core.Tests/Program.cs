@@ -127,6 +127,8 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Windows credential store reports malformed stored UTF-16 as invalid data", WindowsCredentialStoreRejectsMalformedUtf16),
     ("Windows focus monitor reads a bounded foreground snapshot on demand", WindowsFocusMonitorReadsForegroundSnapshot),
     ("Windows desktop backends validate and honor cancellation", WindowsDesktopBackendsValidate),
+    ("Windows input coordinates and extended keys are encoded consistently", WindowsInputEncodingChecks),
+    ("Windows modifier cleanup attempts every release after failures", WindowsModifierCleanupChecks),
 #endif
     ("plugin registry persists manifests and explicit resource grants", PluginRegistryPersistsEntries),
     ("execution gateway validates full JSON Schema arguments", GatewayValidatesFullJsonSchema),
@@ -2447,6 +2449,30 @@ static Task WindowsCredentialStoreRejectsMalformedUtf16()
     {
         WindowsCredentialStoreTestData.DeleteRaw(key);
     }
+    return Task.CompletedTask;
+}
+
+static Task WindowsInputEncodingChecks()
+{
+    Equal(17, Axis.Platform.Windows.WindowsInputController.NormalizeCoordinate(-1920, -1920, 1920));
+    Equal(65518, Axis.Platform.Windows.WindowsInputController.NormalizeCoordinate(-1, -1920, 1920));
+    Equal(32785, Axis.Platform.Windows.WindowsInputController.NormalizeCoordinate(960, 0, 1920));
+    Equal(1u, Axis.Platform.Windows.WindowsInputController.ExtendedFlag(0x25));
+    Equal(1u, Axis.Platform.Windows.WindowsInputController.ExtendedFlag(0x2E));
+    Equal(0u, Axis.Platform.Windows.WindowsInputController.ExtendedFlag(0x41));
+    return Task.CompletedTask;
+}
+
+static Task WindowsModifierCleanupChecks()
+{
+    var attempted = new List<ushort>();
+    var errors = Axis.Platform.Windows.WindowsInputController.ReleaseModifiers([0x11, 0x10, 0x12], key =>
+    {
+        attempted.Add(key);
+        if (key == 0x10) throw new InvalidOperationException("release failed");
+    });
+    True(attempted.SequenceEqual(new ushort[] { 0x12, 0x10, 0x11 }));
+    Equal(1, errors.Count);
     return Task.CompletedTask;
 }
 

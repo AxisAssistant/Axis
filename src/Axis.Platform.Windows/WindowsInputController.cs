@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using Axis.Core.Contracts.Platform;
 
@@ -34,8 +35,17 @@ public sealed class WindowsInputController : IInputController
             MouseButton.Middle => (32u, 64u),
             _ => throw new ArgumentOutOfRangeException(nameof(button))
         };
-        if (!SetCursorPos(x, y)) throw new Win32Exception();
-        SendPair(Mouse(down), Mouse(up));
+        int left = GetSystemMetrics(76), top = GetSystemMetrics(77);
+        int width = GetSystemMetrics(78), height = GetSystemMetrics(79);
+        if (width <= 0 || height <= 0 || x < left || y < top ||
+            (long)x >= (long)left + width || (long)y >= (long)top + height)
+            throw new ArgumentOutOfRangeException(nameof(x), "Click must be inside the virtual desktop.");
+        int absoluteX = NormalizeCoordinate(x, left, width);
+        int absoluteY = NormalizeCoordinate(y, top, height);
+        // SendInput inserts the pair serially. Both events carry the requested
+        // position, so a separate cursor move cannot redirect the click.
+        SendPair(Mouse(down | 0x0001 | 0x4000 | 0x8000, absoluteX, absoluteY),
+            Mouse(up | 0x0001 | 0x4000 | 0x8000, absoluteX, absoluteY));
         return Task.CompletedTask;
     }
 
@@ -44,9 +54,16 @@ public sealed class WindowsInputController : IInputController
         Check(cancellationToken);
         ArgumentNullException.ThrowIfNull(text);
         if (text.Length > 16384) throw new ArgumentOutOfRangeException(nameof(text));
-        foreach (char c in text)
+        for (int i = 0; i < text.Length; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            char c = text[i];
+            if (c is '\r' or '\n')
+            {
+                if (c == '\r' && i + 1 < text.Length && text[i + 1] == '\n') i++;
+                SendPair(Key(0x0D, 0), Key(0x0D, 2));
+                continue;
+            }
             SendPair(Key(0, 4, c), Key(0, 6, c));
         }
         return Task.CompletedTask;
@@ -69,6 +86,7 @@ public sealed class WindowsInputController : IInputController
             _ => throw new ArgumentException("Unsupported key name.", nameof(key))
         };
         var held = new List<ushort>();
+        Exception? failure = null;
         try
         {
             foreach (var (flag, vk) in new (KeyModifiers, ushort)[] {
@@ -76,15 +94,31 @@ public sealed class WindowsInputController : IInputController
                 (KeyModifiers.Alt, 0x12), (KeyModifiers.Meta, 0x5B) })
             {
                 if ((modifiers & flag) == 0) continue;
-                SendOne(Key(vk, 0)); held.Add(vk);
+                SendOne(Key(vk, ExtendedFlag(vk))); held.Add(vk);
             }
-            SendPair(Key(code, 0), Key(code, 2));
+            uint extended = ExtendedFlag(code);
+            SendPair(Key(code, extended), Key(code, extended | 2));
         }
-        finally
+        catch (Exception ex) { failure = ex; }
+        var cleanup = ReleaseModifiers(held, vk => SendOne(Key(vk, ExtendedFlag(vk) | 2)));
+        if (cleanup.Count != 0)
         {
-            for (int i = held.Count - 1; i >= 0; i--) _ = SendInput(1, [Key(held[i], 2)], Marshal.SizeOf<Input>());
+            if (failure is not null) cleanup.Insert(0, failure);
+            throw new AggregateException("A modifier release failed. Desktop input state may be modified.", cleanup);
         }
+        if (failure is not null) ExceptionDispatchInfo.Capture(failure).Throw();
         return Task.CompletedTask;
+    }
+
+    internal static List<Exception> ReleaseModifiers(IReadOnlyList<ushort> held, Action<ushort> release)
+    {
+        var errors = new List<Exception>();
+        for (int i = held.Count - 1; i >= 0; i--)
+        {
+            try { release(held[i]); }
+            catch (Exception ex) { errors.Add(ex); }
+        }
+        return errors;
     }
 
     private static void SendPair(Input down, Input up)
@@ -92,7 +126,15 @@ public sealed class WindowsInputController : IInputController
         uint sent = SendInput(2, [down, up], Marshal.SizeOf<Input>());
         if (sent == 2) return;
         int error = Marshal.GetLastWin32Error();
-        if (sent == 1) _ = SendInput(1, [up], Marshal.SizeOf<Input>());
+        if (sent == 1)
+        {
+            try { SendOne(up); }
+            catch (Exception cleanup)
+            {
+                throw new AggregateException("Input dispatch and recovery release failed. Desktop input state may be modified.",
+                    new Win32Exception(error, "Windows accepted only the first input event."), cleanup);
+            }
+        }
         throw new Win32Exception(error, "Windows did not accept the input. The target may have higher privileges.");
     }
 
@@ -101,9 +143,21 @@ public sealed class WindowsInputController : IInputController
         if (SendInput(1, [input], Marshal.SizeOf<Input>()) != 1) throw new Win32Exception();
     }
 
-    private static Input Mouse(uint flags) => new() { Type = 0, Data = new Union { Mouse = new MouseInput { Flags = flags } } };
-    private static Input Key(ushort vk, uint flags, ushort scan = 0) =>
-        new() { Type = 1, Data = new Union { Keyboard = new KeyboardInput { VirtualKey = vk, Scan = scan, Flags = flags } } };
+    internal static int NormalizeCoordinate(int value, int origin, int size) =>
+        (int)Math.Clamp(((long)value - origin) * 65536 / size + 32768 / size, 0, 65535);
+    internal static uint ExtendedFlag(ushort code) => code is >= 0x21 and <= 0x28 or 0x2E or 0x5B ? 1u : 0u;
+    private static Input Mouse(uint flags, int x, int y) => new() { Type = 0, Data = new Union { Mouse = new MouseInput { X = x, Y = y, Flags = flags } } };
+    private static Input Key(ushort vk, uint flags, ushort scan = 0)
+    {
+        if ((flags & 1) != 0 && vk != 0)
+        {
+            scan = checked((ushort)MapVirtualKeyW(vk, 0));
+            if (scan == 0) throw new Win32Exception("Could not map the extended key to a scan code.");
+            vk = 0;
+            flags |= 8; // KEYEVENTF_SCANCODE
+        }
+        return new() { Type = 1, Data = new Union { Keyboard = new KeyboardInput { VirtualKey = vk, Scan = scan, Flags = flags } } };
+    }
 
     [StructLayout(LayoutKind.Sequential)] private struct Input { public uint Type; public Union Data; }
     [StructLayout(LayoutKind.Explicit)] private struct Union
@@ -121,6 +175,8 @@ public sealed class WindowsInputController : IInputController
     }
     [DllImport("user32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
+    [DllImport("user32.dll", ExactSpelling = true)] private static extern uint MapVirtualKeyW(uint code, uint mapType);
     [DllImport("user32.dll", SetLastError = true)]
     private static extern uint SendInput(uint count, Input[] inputs, int size);
 }

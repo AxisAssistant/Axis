@@ -9,6 +9,8 @@ public sealed class WindowsUiAutomation : IUiAutomation
 {
     private readonly object sync = new();
     private readonly Dictionary<string, Element> elements = new();
+    private long generation;
+    private int activeActions;
     private sealed record Element(IntPtr Window, uint ProcessId, object Accessible, int ChildId, string Name, string Role);
     public string CapabilityName => "ui_automation";
     public PlatformCapabilityAvailability GetAvailability() => OperatingSystem.IsWindows()
@@ -19,9 +21,14 @@ public sealed class WindowsUiAutomation : IUiAutomation
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
+        long snapshot;
         lock (sync)
         {
             elements.Clear();
+            snapshot = ++generation;
+        }
+        var discovered = new Dictionary<string, Element>();
+        {
             var result = new List<UiElementInfo>();
             IntPtr window = GetForegroundWindow();
             if (window == IntPtr.Zero || GetWindowThreadProcessId(window, out uint pid) == 0)
@@ -63,15 +70,17 @@ public sealed class WindowsUiAutomation : IUiAutomation
                     int state = int.TryParse(ReadString(accessible, "accState", childId), out int s) ? s : 1;
                     if (name.Length == 0) continue;
                     string id = Guid.NewGuid().ToString("N");
-                    elements[id] = new Element(window, pid, accessible, childId, name, role);
+                    discovered[id] = new Element(window, pid, accessible, childId, name, role);
                     result.Add(new UiElementInfo(id, name, role, (state & 1) == 0));
                 }
                 catch (Exception ex) when (ex is COMException or TargetInvocationException or MissingMethodException) { }
             }
-            if (GetForegroundWindow() != window)
+            lock (sync)
             {
-                elements.Clear();
-                result.Clear();
+                if (generation != snapshot || GetForegroundWindow() != window)
+                    result.Clear();
+                else
+                    foreach (var entry in discovered) elements.Add(entry.Key, entry.Value);
             }
             return Task.FromResult<IReadOnlyList<UiElementInfo>>(result);
         }
@@ -82,27 +91,50 @@ public sealed class WindowsUiAutomation : IUiAutomation
         cancellationToken.ThrowIfCancellationRequested();
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
         ArgumentNullException.ThrowIfNull(elementId);
+        Element item;
         lock (sync)
         {
-            if (!elements.Remove(elementId, out var item) || GetForegroundWindow() != item.Window ||
-                GetWindowThreadProcessId(item.Window, out uint pid) == 0 || pid != item.ProcessId)
+            if (!elements.TryGetValue(elementId, out var found) || activeActions >= 4)
                 return Task.FromResult(false);
+            item = found;
+            elements.Remove(elementId);
+            activeActions++;
+        }
+        var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        // Some MSAA providers block until a modal dialog closes. Use a dedicated
+        // STA so enumeration and actions on that dialog can continue.
+        var worker = new Thread(() =>
+        {
             try
             {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (GetForegroundWindow() != item.Window ||
+                    GetWindowThreadProcessId(item.Window, out uint pid) == 0 || pid != item.ProcessId)
+                { completion.TrySetResult(false); return; }
                 if (ReadString(item.Accessible, "accName", item.ChildId) != item.Name ||
                     ReadString(item.Accessible, "accRole", item.ChildId) != item.Role ||
                     !int.TryParse(ReadString(item.Accessible, "accState", item.ChildId), out int state) ||
                     (state & 1) != 0 || string.IsNullOrEmpty(ReadString(item.Accessible, "accDefaultAction", item.ChildId)))
-                    return Task.FromResult(false);
+                { completion.TrySetResult(false); return; }
                 cancellationToken.ThrowIfCancellationRequested();
-                if (GetForegroundWindow() != item.Window) return Task.FromResult(false);
+                if (GetForegroundWindow() != item.Window) { completion.TrySetResult(false); return; }
                 item.Accessible.GetType().InvokeMember("accDoDefaultAction", BindingFlags.InvokeMethod,
                     null, item.Accessible, [item.ChildId]);
-                return Task.FromResult(true);
+                completion.TrySetResult(true);
             }
             catch (Exception ex) when (ex is COMException or TargetInvocationException or MissingMethodException)
-            { return Task.FromResult(false); }
+            { completion.TrySetResult(false); }
+            catch (OperationCanceledException) { completion.TrySetCanceled(cancellationToken); }
+            catch (Exception ex) { completion.TrySetException(ex); }
+            finally { lock (sync) activeActions--; }
+        }) { IsBackground = true, Name = "Axis MSAA action" };
+        try
+        {
+            worker.SetApartmentState(ApartmentState.STA);
+            worker.Start();
         }
+        catch { lock (sync) activeActions--; throw; }
+        return completion.Task;
     }
 
     private static int ReadInt(object obj, string property)
@@ -124,9 +156,36 @@ public sealed class WindowsUiAutomation : IUiAutomation
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
     [DllImport("oleacc.dll")] private static extern int AccessibleObjectFromWindow(IntPtr window, uint objectId,
         ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out object accessible);
-    [DllImport("oleacc.dll")] private static extern int WindowFromAccessibleObject(
-        [MarshalAs(UnmanagedType.Interface)] object accessible, out IntPtr window);
-    [DllImport("oleacc.dll")] private static extern int AccessibleChildren([MarshalAs(UnmanagedType.Interface)] object accessible,
+    private static int WindowFromAccessibleObject(object accessible, out IntPtr window)
+    {
+        using var pointer = new AccessiblePointer(accessible);
+        return WindowFromAccessibleObjectNative(pointer.Value, out window);
+    }
+    private static int AccessibleChildren(object accessible, int start, int count, object[] children, out int obtained)
+    {
+        using var pointer = new AccessiblePointer(accessible);
+        return AccessibleChildrenNative(pointer.Value, start, count, children, out obtained);
+    }
+    private sealed class AccessiblePointer : IDisposable
+    {
+        public IntPtr Value { get; }
+        public AccessiblePointer(object accessible)
+        {
+            IntPtr unknown = Marshal.GetIUnknownForObject(accessible);
+            try
+            {
+                Guid iid = new("618736E0-3C3D-11CF-810C-00AA00389B71");
+                Marshal.ThrowExceptionForHR(Marshal.QueryInterface(unknown, in iid, out IntPtr pointer));
+                Value = pointer;
+            }
+            finally { Marshal.Release(unknown); }
+        }
+        public void Dispose() => Marshal.Release(Value);
+    }
+    [DllImport("oleacc.dll", EntryPoint = "WindowFromAccessibleObject")]
+    private static extern int WindowFromAccessibleObjectNative(IntPtr accessible, out IntPtr window);
+    [DllImport("oleacc.dll", EntryPoint = "AccessibleChildren")]
+    private static extern int AccessibleChildrenNative(IntPtr accessible,
         int start, int count, [Out, MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.Struct, SizeParamIndex = 2)] object[] children,
         out int obtained);
 }

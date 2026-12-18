@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
-using System.Text;
 using Axis.Core.Contracts.Platform;
 
 namespace Axis.Platform.MacOS;
@@ -39,12 +38,16 @@ public sealed class MacOsFocusMonitor : IFocusMonitor
             string name = "";
             try
             {
-                if (title != 0)
+                if (title != 0 && CFGetTypeID(title) == CFStringGetTypeID())
                 {
-                    byte[] buffer = new byte[4096];
-                    if (CFStringGetCString(title, buffer, buffer.Length, Utf8))
-                        name = Encoding.UTF8.GetString(buffer, 0, Array.IndexOf(buffer, (byte)0));
-                    if (name.Length > 1024) name = name[..1024];
+                    // Copy at most 1024 UTF-16 code units. Leave out a trailing
+                    // high surrogate if the limit splits a Unicode scalar.
+                    nint length = CFStringGetLength(title);
+                    int count = (int)Math.Clamp((long)length, 0, 1024);
+                    char[] chars = new char[count];
+                    CFStringGetCharacters(title, new Range(0, count), chars);
+                    if (count > 0 && char.IsHighSurrogate(chars[count - 1])) count--;
+                    name = new string(chars, 0, count);
                 }
             }
             finally { if (title != 0) CFRelease(title); }
@@ -78,7 +81,11 @@ public sealed class MacOsFocusMonitor : IFocusMonitor
     [DllImport(ApplicationServices)] private static extern int AXUIElementGetPid(nint element, out int pid);
     [DllImport(ApplicationServices)] private static extern int AXUIElementCopyAttributeValue(nint element, nint attribute, out nint value);
     [DllImport(CoreFoundation)] private static extern nint CFStringCreateWithCString(nint allocator, string value, uint encoding);
-    [DllImport(CoreFoundation)] [return: MarshalAs(UnmanagedType.I1)]
-    private static extern bool CFStringGetCString(nint value, byte[] buffer, int size, uint encoding);
+    [StructLayout(LayoutKind.Sequential)] private readonly record struct Range(nint Location, nint Length);
+    [DllImport(CoreFoundation)] private static extern nint CFStringGetLength(nint value);
+    [DllImport(CoreFoundation)] private static extern nuint CFGetTypeID(nint value);
+    [DllImport(CoreFoundation)] private static extern nuint CFStringGetTypeID();
+    [DllImport(CoreFoundation)] private static extern void CFStringGetCharacters(nint value, Range range,
+        [Out, MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.U2)] char[] characters);
     [DllImport(CoreFoundation)] private static extern void CFRelease(nint value);
 }

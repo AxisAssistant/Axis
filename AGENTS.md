@@ -37,7 +37,7 @@ src/
     Contracts/Plugins/       ← プラグインのマニフェスト・ホスト契約（権限判定は Axis.Security）
   Axis.Platform.Windows/     ← Windows 用の実装（ファイルシステム（IPlatformFileSystem）、資格情報マネージャー（ICredentialStore）、前景ウィンドウ情報（IFocusMonitor）、プラグインを AppContainer で起動する仲介役）
   Axis.Platform.Unix/        ← macOS と Linux で共通の POSIX 実装（現在はファイルシステム（IPlatformFileSystem）のみ）。限定的な Linux 互換処理を含めても、Linux 全体の対応決定とはしない
-  Axis.Platform.MacOS/       ← macOS 用の実装（未作成）
+  Axis.Platform.MacOS/       ← macOS 用の Keychain、前景ウィンドウ、入力、画面取得、UI 操作の実装
   Axis.Desktop/              ← UI（Avalonia、未作成）
   Axis.Cli/                  ← 起動時に OS を判定し、該当する Platform を登録（PlatformRegistration.cs）
 tests/
