@@ -2504,16 +2504,16 @@ static async Task WindowsDesktopBackendsValidate()
     True(platform.UiAutomation.GetAvailability().IsAvailable);
     using var canceled = new CancellationTokenSource();
     canceled.Cancel();
-    Throws<OperationCanceledException>(() => platform.Input.MovePointerAsync(0, 0, canceled.Token));
-    Throws<OperationCanceledException>(() => platform.Input.ClickAsync(0, 0, MouseButton.Left, canceled.Token));
-    Throws<OperationCanceledException>(() => platform.Input.TypeTextAsync("test", canceled.Token));
-    Throws<OperationCanceledException>(() => platform.Input.PressKeyAsync("Enter", KeyModifiers.None, canceled.Token));
+    Throws<TaskCanceledException>(() => platform.Input.MovePointerAsync(0, 0, canceled.Token).GetAwaiter().GetResult());
+    Throws<TaskCanceledException>(() => platform.Input.ClickAsync(0, 0, MouseButton.Left, canceled.Token).GetAwaiter().GetResult());
+    Throws<TaskCanceledException>(() => platform.Input.TypeTextAsync("test", canceled.Token).GetAwaiter().GetResult());
+    Throws<TaskCanceledException>(() => platform.Input.PressKeyAsync("Enter", KeyModifiers.None, canceled.Token).GetAwaiter().GetResult());
     Throws<OperationCanceledException>(() => platform.ScreenCapture.CaptureScreenAsync(null, canceled.Token));
     Throws<OperationCanceledException>(() => platform.UiAutomation.GetFocusedWindowElementsAsync(canceled.Token));
     Throws<OperationCanceledException>(() => platform.UiAutomation.InvokeElementAsync("unknown", canceled.Token));
     Throws<ArgumentOutOfRangeException>(() => platform.ScreenCapture.CaptureScreenAsync(new ScreenRegion(0, 0, 0, 1), CancellationToken.None));
-    Throws<ArgumentOutOfRangeException>(() => platform.Input.ClickAsync(0, 0, (MouseButton)99, CancellationToken.None));
-    Throws<ArgumentException>(() => platform.Input.PressKeyAsync("unsupported", KeyModifiers.None, CancellationToken.None));
+    Throws<ArgumentOutOfRangeException>(() => platform.Input.ClickAsync(0, 0, (MouseButton)99, CancellationToken.None).GetAwaiter().GetResult());
+    Throws<ArgumentException>(() => platform.Input.PressKeyAsync("unsupported", KeyModifiers.None, CancellationToken.None).GetAwaiter().GetResult());
     True(!await platform.UiAutomation.InvokeElementAsync("unknown", CancellationToken.None));
     if (Environment.GetEnvironmentVariable("AXIS_TEST_INTERACTIVE_DESKTOP") == "1")
     {

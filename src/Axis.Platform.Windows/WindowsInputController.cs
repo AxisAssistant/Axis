@@ -6,7 +6,8 @@ namespace Axis.Platform.Windows;
 
 public sealed class WindowsInputController : IInputController
 {
-    private static readonly object InputSync = new();
+    private static readonly SemaphoreSlim InputGate = new(1, 1);
+    private static bool inputStateUncertain;
     public string CapabilityName => "input_controller";
     public PlatformCapabilityAvailability GetAvailability() => OperatingSystem.IsWindows()
         ? PlatformCapabilityAvailability.Available()
@@ -18,9 +19,9 @@ public sealed class WindowsInputController : IInputController
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
     }
 
-    public Task MovePointerAsync(int x, int y, CancellationToken cancellationToken)
+    public async Task MovePointerAsync(int x, int y, CancellationToken cancellationToken)
     {
-        lock (InputSync) return MovePointer(x, y, cancellationToken);
+        await WithInputGate(() => MovePointer(x, y, cancellationToken), cancellationToken).ConfigureAwait(false);
     }
 
     private static Task MovePointer(int x, int y, CancellationToken cancellationToken)
@@ -30,9 +31,9 @@ public sealed class WindowsInputController : IInputController
         return Task.CompletedTask;
     }
 
-    public Task ClickAsync(int x, int y, MouseButton button, CancellationToken cancellationToken)
+    public async Task ClickAsync(int x, int y, MouseButton button, CancellationToken cancellationToken)
     {
-        lock (InputSync) return Click(x, y, button, cancellationToken);
+        await WithInputGate(() => Click(x, y, button, cancellationToken), cancellationToken).ConfigureAwait(false);
     }
 
     private static Task Click(int x, int y, MouseButton button, CancellationToken cancellationToken)
@@ -59,9 +60,9 @@ public sealed class WindowsInputController : IInputController
         return Task.CompletedTask;
     }
 
-    public Task TypeTextAsync(string text, CancellationToken cancellationToken)
+    public async Task TypeTextAsync(string text, CancellationToken cancellationToken)
     {
-        lock (InputSync) return TypeText(text, cancellationToken);
+        await WithInputGate(() => TypeText(text, cancellationToken), cancellationToken).ConfigureAwait(false);
     }
 
     private static Task TypeText(string text, CancellationToken cancellationToken)
@@ -84,9 +85,22 @@ public sealed class WindowsInputController : IInputController
         return Task.CompletedTask;
     }
 
-    public Task PressKeyAsync(string key, KeyModifiers modifiers, CancellationToken cancellationToken)
+    public async Task PressKeyAsync(string key, KeyModifiers modifiers, CancellationToken cancellationToken)
     {
-        lock (InputSync) return PressKey(key, modifiers, cancellationToken);
+        await WithInputGate(() => PressKey(key, modifiers, cancellationToken), cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task WithInputGate(Func<Task> operation, CancellationToken token)
+    {
+        await InputGate.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            token.ThrowIfCancellationRequested();
+            if (inputStateUncertain)
+                throw new InvalidOperationException("A previous input release failed. Restart the host after restoring desktop input state.");
+            await operation().ConfigureAwait(false);
+        }
+        finally { InputGate.Release(); }
     }
 
     private static Task PressKey(string key, KeyModifiers modifiers, CancellationToken cancellationToken)
@@ -106,9 +120,11 @@ public sealed class WindowsInputController : IInputController
             _ => throw new ArgumentException("Unsupported key name.", nameof(key))
         };
         KeyModifiers alreadyHeld = ReadHeldModifiers();
-        if ((alreadyHeld & ~modifiers) != 0 || IsKeyDown(code))
+        // GetAsyncKeyState can lag queued SendInput events. A down state may
+        // belong to the user or to an earlier queued chord, so never release it.
+        if (alreadyHeld != KeyModifiers.None || IsKeyDown(code))
             throw new InvalidOperationException("A conflicting key is already held on the desktop.");
-        var events = BuildChordEvents(code, modifiers, alreadyHeld);
+        var events = BuildChordEvents(code, modifiers);
         // SendInput inserts one batch serially without interleaving other input.
         // A partial insertion still needs releases for every unmatched key-down.
         Input[] inputs = events.Select(e => Key(e.Code, ExtendedFlag(e.Code) | (e.Up ? 2u : 0u))).ToArray();
@@ -120,6 +136,7 @@ public sealed class WindowsInputController : IInputController
         var cleanup = ReleaseModifiers(held, vk => SendOne(Key(vk, ExtendedFlag(vk) | 2)));
         if (cleanup.Count != 0)
         {
+            inputStateUncertain = true;
             cleanup.Insert(0, failure);
             throw new AggregateException("A key release failed. Desktop input state may be modified.", cleanup);
         }
@@ -188,6 +205,7 @@ public sealed class WindowsInputController : IInputController
             try { SendOne(up); }
             catch (Exception cleanup)
             {
+                inputStateUncertain = true;
                 throw new AggregateException("Input dispatch and recovery release failed. Desktop input state may be modified.",
                     new Win32Exception(error, "Windows accepted only the first input event."), cleanup);
             }

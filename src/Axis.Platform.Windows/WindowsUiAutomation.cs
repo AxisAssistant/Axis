@@ -11,6 +11,7 @@ public sealed class WindowsUiAutomation : IUiAutomation
     private readonly Dictionary<string, Element> elements = new();
     private long generation;
     private int activeActions;
+    private int activeDiscoveries;
     private sealed record Element(IntPtr Window, uint ProcessId, object Accessible, int ChildId, string Name, string Role);
     public string CapabilityName => "ui_automation";
     public PlatformCapabilityAvailability GetAvailability() => OperatingSystem.IsWindows()
@@ -24,24 +25,42 @@ public sealed class WindowsUiAutomation : IUiAutomation
         long snapshot;
         lock (sync)
         {
+            if (activeDiscoveries >= 4)
+                throw new InvalidOperationException("Accessibility discovery workers are busy.");
             elements.Clear();
             snapshot = ++generation;
+            activeDiscoveries++;
         }
+        var completion = new TaskCompletionSource<IReadOnlyList<UiElementInfo>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var worker = new Thread(() =>
+        {
+            try { completion.TrySetResult(Enumerate(snapshot, cancellationToken)); }
+            catch (OperationCanceledException) { completion.TrySetCanceled(cancellationToken); }
+            catch (Exception ex) { completion.TrySetException(ex); }
+            finally { lock (sync) activeDiscoveries--; }
+        }) { IsBackground = true, Name = "Axis MSAA discovery" };
+        try { worker.SetApartmentState(ApartmentState.MTA); worker.Start(); }
+        catch { lock (sync) activeDiscoveries--; throw; }
+        return completion.Task.WaitAsync(cancellationToken);
+    }
+
+    private IReadOnlyList<UiElementInfo> Enumerate(long snapshot, CancellationToken cancellationToken)
+    {
         var discovered = new Dictionary<string, Element>();
         {
             var result = new List<UiElementInfo>();
             IntPtr window = GetForegroundWindow();
             if (window == IntPtr.Zero || GetWindowThreadProcessId(window, out uint pid) == 0)
-                return Task.FromResult<IReadOnlyList<UiElementInfo>>(result);
+                return result;
             Guid iid = new("618736E0-3C3D-11CF-810C-00AA00389B71");
             if (AccessibleObjectFromWindow(window, 0xFFFFFFFC, ref iid, out object root) < 0 || root is null)
-                return Task.FromResult<IReadOnlyList<UiElementInfo>>(result);
+                return result;
 
             int count = Math.Clamp(ReadInt(root, "accChildCount"), 0, 256);
-            if (count == 0) return Task.FromResult<IReadOnlyList<UiElementInfo>>(result);
+            if (count == 0) return result;
             object[] children = new object[count];
             if (AccessibleChildren(root, 0, count, children, out int obtained) < 0)
-                return Task.FromResult<IReadOnlyList<UiElementInfo>>(result);
+                return result;
             for (int i = 0; i < Math.Min(obtained, count); i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -77,12 +96,13 @@ public sealed class WindowsUiAutomation : IUiAutomation
             }
             lock (sync)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 if (generation != snapshot || GetForegroundWindow() != window)
                     result.Clear();
                 else
                     foreach (var entry in discovered) elements.Add(entry.Key, entry.Value);
             }
-            return Task.FromResult<IReadOnlyList<UiElementInfo>>(result);
+            return result;
         }
     }
 
@@ -141,7 +161,9 @@ public sealed class WindowsUiAutomation : IUiAutomation
             worker.Start();
         }
         catch { lock (sync) activeActions--; throw; }
-        return completion.Task;
+        // Cancellation stops waiting. A native action already dispatched may
+        // still complete, and its worker retains its slot until it returns.
+        return completion.Task.WaitAsync(cancellationToken);
     }
 
     internal static bool CanInvokeChild(int childId) => childId == 0;
