@@ -143,10 +143,6 @@ Dependency rule: Layer 1 depends on public application contracts; Layer 2 depend
 
 **Current Windows platform work:** `ICredentialStore` is complete. `IFocusMonitor` now has an on-demand backend, with owner-session verification still required. The remaining adapters are `IInputController`, `IScreenCapture`, and `IUiAutomation`; screen-dependent behavior needs confirmation on the owner's Windows environment. Defer `IAutostart` until the tray app and persistent configuration exist: today's CLI requires `AXIS_MODEL_ENDPOINT` and `AXIS_MODEL_NAME`, which `run-axis.ps1` sets only in its own process, so a direct Windows startup entry would not have the configuration it needs. GitHub Issue #70 still describes `ICredentialStore` as unimplemented, but that conflicts with merged PR #66 and the current `main` code, so reconcile the issue before using it as an open implementation task.
 
-**PR documentation process:** The PR template and contributing guide require current implementation-plan status and explicit manual verification steps when needed.
-
-The Windows-hosted build passed. Local checks passed 158/159; the brokered MCP executable check timed out. Native macOS behavior remains unverified.
-
 **Current decisions and follow-ups from open issues:**
 
 - **External AI delegation (Issues #3 and #69):** The owner approved the initial design in the Issue #69 comment. On Windows, launch Codex CLI through the AppContainer broker; work in a new scratch copy under the Axis data directory and copy in only selected files; present the resulting diff without applying it. Require confirmation for every delegation and show the full prompt, copied-file list, provider, and budget decision. Use the existing `ExternalSensitiveDisclosure` risk; add no `ToolRisk` and do not change `Axis.Security`. Before implementation, verify that Codex CLI can run on Windows without WSL if possible and inside the AppContainer; keep the capability unavailable if isolation cannot be demonstrated.
@@ -184,6 +180,10 @@ Acceptance at each stage must be tied to demonstrated behavior. The spec's roadm
 6. **Remote reachability:** a home PC that is off or disconnected cannot serve requests without additional always-on relay, network configuration or wake infrastructure; each introduces cost and security exposure.
 7. **Plugin/API drift:** service permissions, API quotas and endpoints change. Each integration needs versioning, scoped credentials, structured failures and maintenance; Gmail send is consequential and must honor confirmation policy.
 8. **Persistence and secrets:** searchable memory and logs can expose sensitive context. Credentials must stay outside ordinary memory; encryption, backup, retention and deletion behavior need deliberate design.
+
+### PR documentation process
+
+The PR template and contributing guide require current implementation-plan status and explicit manual verification steps when needed. The Windows-hosted build passed. Local checks passed 158/159, with the brokered MCP executable check timing out.
 
 ## 7. Decisions intentionally left open
 
