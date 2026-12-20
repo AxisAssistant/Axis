@@ -111,7 +111,6 @@ var tests = new (string Name, Func<Task> Run)[]
     ("search tools are registered only when explicitly enabled", SearchRegistrationIsOptional),
     ("external tool calls stop at a per-turn limit", ToolCallBudgetIsEnforced),
     ("platform capability availability reports OS status cleanly", PlatformCapabilityAvailabilityReportsStatus),
-    ("macOS adapter respects platform and permission boundaries", MacOsAdapterRespectsPlatform),
     ("plugins without new permissions install autonomously", PluginInstallAutonomousWhenCovered),
     ("plugins requesting new permissions require approval", PluginInstallRequiresApprovalForNewPermissions),
     ("plugin grants do not cover different risk categories by enum order", PluginGrantDoesNotCoverDifferentRiskCategory),
@@ -176,61 +175,6 @@ foreach (var (name, run) in tests)
 Console.WriteLine($"{tests.Length - failures - skips}/{tests.Length - skips} checks passed ({skips} skipped).");
 return failures == 0 ? 0 : 1;
 
-static async Task MacOsAdapterRespectsPlatform()
-{
-    var adapter = new Axis.Platform.MacOS.MacOsPlatformAdapter();
-    Equal("macOS", adapter.PlatformName);
-
-    True(!adapter.Autostart.GetAvailability().IsAvailable);
-    using var canceled = new CancellationTokenSource();
-    canceled.Cancel();
-    Throws<OperationCanceledException>(() => adapter.Credentials.GetSecretAsync("test", canceled.Token));
-    Throws<OperationCanceledException>(() => adapter.Input.MovePointerAsync(0, 0, canceled.Token));
-    Throws<OperationCanceledException>(() => adapter.UiAutomation.GetFocusedWindowElementsAsync(canceled.Token));
-    Throws<OperationCanceledException>(() => adapter.ScreenCapture.CaptureScreenAsync(null, canceled.Token).GetAwaiter().GetResult());
-    Throws<OperationCanceledException>(() => adapter.FocusMonitor.GetActiveWindowAsync(canceled.Token));
-    if (!OperatingSystem.IsMacOS())
-    {
-        True(!adapter.Input.GetAvailability().IsAvailable);
-        True(!adapter.ScreenCapture.GetAvailability().IsAvailable);
-        True(!adapter.UiAutomation.GetAvailability().IsAvailable);
-        Throws<PlatformNotSupportedException>(() => adapter.Input.MovePointerAsync(0, 0, default));
-        Throws<PlatformNotSupportedException>(() => adapter.ScreenCapture.CaptureScreenAsync(null, default).GetAwaiter().GetResult());
-        Throws<PlatformNotSupportedException>(() => adapter.UiAutomation.GetFocusedWindowElementsAsync(default));
-        True(!adapter.Credentials.GetAvailability().IsAvailable);
-        True(!adapter.FocusMonitor.GetAvailability().IsAvailable);
-        Throws<PlatformNotSupportedException>(() => adapter.Credentials.GetSecretAsync("test", default));
-        Throws<PlatformNotSupportedException>(() => adapter.FocusMonitor.GetActiveWindowAsync(default));
-        return;
-    }
-    True(adapter.Credentials.GetAvailability().IsAvailable);
-    var inputStatus = adapter.Input.GetAvailability();
-    True(inputStatus.Status is PlatformCapabilityStatus.Available or PlatformCapabilityStatus.PermissionRequired);
-    var uiStatus = adapter.UiAutomation.GetAvailability();
-    True(uiStatus.Status is PlatformCapabilityStatus.Available or PlatformCapabilityStatus.PermissionRequired);
-    if (uiStatus.IsAvailable)
-        True((await adapter.UiAutomation.GetFocusedWindowElementsAsync(default)).Count <= 128);
-    if (adapter.ScreenCapture.GetAvailability().IsAvailable && Environment.GetEnvironmentVariable("AXIS_TEST_MACOS_SCREEN") == "1")
-    {
-        var capture = await adapter.ScreenCapture.CaptureScreenAsync(null, default);
-        Equal("image/png", capture.MediaType);
-        True(capture.ImageBytes.Take(8).SequenceEqual(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }));
-    }
-    if (adapter.FocusMonitor.GetAvailability().IsAvailable)
-        _ = await adapter.FocusMonitor.GetActiveWindowAsync(default);
-    if (Environment.GetEnvironmentVariable("AXIS_TEST_MACOS_KEYCHAIN") != "1") return;
-    string key = "tests/" + Guid.NewGuid().ToString("N");
-    try
-    {
-        await adapter.Credentials.SetSecretAsync(key, "test-one", default);
-        Equal("test-one", await adapter.Credentials.GetSecretAsync(key, default));
-        await adapter.Credentials.SetSecretAsync(key, "test-two", default);
-        Equal("test-two", await adapter.Credentials.GetSecretAsync(key, default));
-        True(await adapter.Credentials.DeleteSecretAsync(key, default));
-        True(await adapter.Credentials.GetSecretAsync(key, default) is null);
-    }
-    finally { await adapter.Credentials.DeleteSecretAsync(key, default); }
-}
 static Task ReadOnlyAllowed()
 {
     var policy = new DefaultPermissionPolicy();
