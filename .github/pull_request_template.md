@@ -10,6 +10,8 @@
 ## Checklist / チェックリスト
 
 - [ ] `dotnet build Axis.sln` and `dotnet run --project tests/Axis.Core.Tests` pass locally / ローカルでビルドとテストが通る
+- [ ] `docs/IMPLEMENTATION_PLAN.md` and other affected docs reflect current progress and verification, including for AI-assisted PRs / AI が作業した場合も進捗と検証結果を関連文書に反映した
+- [ ] Human testing was requested where needed, with steps and expected results recorded above / 必要な手動確認を依頼し、手順と期待結果を上に記載した
 - [ ] New behavior has tests in `tests/Axis.Core.Tests` / 新しい動作にテストを追加した
 - [ ] Every new action is an `ITool` that goes through `ExecutionGateway` / 新しい操作はすべて `ITool` として `ExecutionGateway` を通る
 - [ ] No OS-specific code in `Axis.Core` / `Axis.Core` に OS 依存のコードを入れていない
