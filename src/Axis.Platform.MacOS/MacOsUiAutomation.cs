@@ -31,8 +31,15 @@ public sealed class MacOsUiAutomation : IUiAutomation
     public Task<IReadOnlyList<UiElementInfo>> GetFocusedWindowElementsAsync(CancellationToken cancellationToken)
     {
         Check(cancellationToken);
+        return MacOsAccessibilityWorker.Run(t => Enumerate(t).GetAwaiter().GetResult(), cancellationToken);
+    }
+
+    private Task<IReadOnlyList<UiElementInfo>> Enumerate(CancellationToken cancellationToken)
+    {
+        Check(cancellationToken);
         lock (sync)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             Clear();
             var result = new List<UiElementInfo>();
             snapshotWindow = FocusedWindow();
@@ -49,7 +56,7 @@ public sealed class MacOsUiAutomation : IUiAutomation
                     cancellationToken.ThrowIfCancellationRequested();
                     nint child = CFArrayGetValueAtIndex(children, i);
                     if (child == 0 || CFGetTypeID(child) != AXUIElementGetTypeID()) continue;
-                    _ = AXUIElementSetMessagingTimeout(child, 1);
+                    _ = AXUIElementSetMessagingTimeout(child, 0.5f);
                     string name = ReadString(child, "AXTitle");
                     if (name.Length == 0) name = ReadString(child, "AXDescription");
                     string role = ReadString(child, "AXRole");
@@ -78,8 +85,16 @@ public sealed class MacOsUiAutomation : IUiAutomation
     {
         Check(cancellationToken);
         ArgumentNullException.ThrowIfNull(elementId);
+        return MacOsAccessibilityWorker.Run(t => Invoke(elementId, t).GetAwaiter().GetResult(), cancellationToken);
+    }
+
+    private Task<bool> Invoke(string elementId, CancellationToken cancellationToken)
+    {
+        Check(cancellationToken);
+        ArgumentNullException.ThrowIfNull(elementId);
         lock (sync)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (!elements.Remove(elementId, out nint child)) return Task.FromResult(false);
             nint current = 0, action = 0;
             try
@@ -120,8 +135,9 @@ public sealed class MacOsUiAutomation : IUiAutomation
         if (system == 0) return 0;
         try
         {
-            _ = AXUIElementSetMessagingTimeout(system, 1);
+            _ = AXUIElementSetMessagingTimeout(system, 0.5f);
             app = CopyAttribute(system, "AXFocusedApplication");
+            if (app != 0) _ = AXUIElementSetMessagingTimeout(app, 0.5f);
             return app == 0 ? 0 : CopyAttribute(app, "AXFocusedWindow");
         }
         finally { if (app != 0) CFRelease(app); CFRelease(system); }

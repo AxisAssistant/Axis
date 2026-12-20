@@ -85,23 +85,39 @@ public sealed class WindowsScreenCapture : IScreenCapture
         BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(0, 4), width);
         BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(4, 4), height);
         header[8] = 8; header[9] = 2;
-        WriteChunk(output, "IHDR", header);
-        WriteChunk(output, "IDAT", compressed.ToArray());
-        WriteChunk(output, "IEND", []);
+        WriteChunk(output, "IHDR", header, token);
+        WriteChunk(output, "IDAT", compressed.GetBuffer().AsSpan(0, checked((int)compressed.Length)), token);
+        WriteChunk(output, "IEND", [], token);
         return output.ToArray();
     }
 
-    private static void WriteChunk(Stream output, string type, byte[] data)
+    private static readonly uint[] CrcTable = CreateCrcTable();
+
+    private static uint[] CreateCrcTable()
+    {
+        var table = new uint[256];
+        for (uint n = 0; n < table.Length; n++)
+        {
+            uint crc = n;
+            for (int bit = 0; bit < 8; bit++)
+                crc = (crc >> 1) ^ ((crc & 1) != 0 ? 0xEDB88320u : 0);
+            table[n] = crc;
+        }
+        return table;
+    }
+
+    private static void WriteChunk(Stream output, string type, ReadOnlySpan<byte> data, CancellationToken token)
     {
         Span<byte> number = stackalloc byte[4];
         BinaryPrimitives.WriteInt32BigEndian(number, data.Length); output.Write(number);
         byte[] name = System.Text.Encoding.ASCII.GetBytes(type);
         output.Write(name); output.Write(data);
         uint crc = uint.MaxValue;
-        foreach (byte b in name.Concat(data))
+        foreach (byte b in name) crc = (crc >> 8) ^ CrcTable[(crc ^ b) & 255];
+        for (int i = 0; i < data.Length; i++)
         {
-            crc ^= b;
-            for (int i = 0; i < 8; i++) crc = (crc >> 1) ^ ((crc & 1) != 0 ? 0xEDB88320u : 0);
+            if ((i & 65535) == 0) token.ThrowIfCancellationRequested();
+            crc = (crc >> 8) ^ CrcTable[(crc ^ data[i]) & 255];
         }
         BinaryPrimitives.WriteUInt32BigEndian(number, ~crc); output.Write(number);
     }

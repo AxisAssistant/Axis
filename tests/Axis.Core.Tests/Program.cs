@@ -2475,9 +2475,9 @@ static Task WindowsChordBatchChecks()
     True(Axis.Platform.Windows.WindowsInputController.UnreleasedKeys(events, 6).Count == 0);
     var plain = Axis.Platform.Windows.WindowsInputController.BuildChordEvents(0x41, KeyModifiers.None);
     True(plain.SequenceEqual(new (ushort, bool)[] { (0x41, false), (0x41, true) }));
-    var heldShift = Axis.Platform.Windows.WindowsInputController.BuildChordEvents(0x41,
-        KeyModifiers.Control | KeyModifiers.Shift, KeyModifiers.Shift);
-    True(heldShift.SequenceEqual(new (ushort, bool)[] { (0x11, false), (0x41, false), (0x41, true), (0x11, true) }));
+    Equal("Button", Axis.Platform.Windows.WindowsUiAutomation.DisplayRole("43"));
+    Equal("CheckBox", Axis.Platform.Windows.WindowsUiAutomation.DisplayRole("44"));
+    Equal("MSAA:999", Axis.Platform.Windows.WindowsUiAutomation.DisplayRole("999"));
     True(Axis.Platform.Windows.WindowsUiAutomation.CanInvokeChild(0));
     True(!Axis.Platform.Windows.WindowsUiAutomation.CanInvokeChild(1));
     return Task.CompletedTask;

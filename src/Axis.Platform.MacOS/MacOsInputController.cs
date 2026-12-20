@@ -54,8 +54,19 @@ public sealed class MacOsInputController : IInputController
         for (int offset = 0; offset < text.Length;)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            int length = Math.Min(20, text.Length - offset);
-            if (offset + length < text.Length && char.IsHighSurrogate(text[offset + length - 1])) length--;
+            char current = text[offset];
+            if (current is '\r' or '\n' or '\t')
+            {
+                ushort code = current == '\t' ? (ushort)48 : (ushort)36;
+                PostPair(CGEventCreateKeyboardEvent(0, code, true), CGEventCreateKeyboardEvent(0, code, false));
+                offset += current == '\r' && offset + 1 < text.Length && text[offset + 1] == '\n' ? 2 : 1;
+                continue;
+            }
+            int length = 0;
+            while (length < 20 && offset + length < text.Length && text[offset + length] is not ('\r' or '\n' or '\t'))
+                length++;
+            if (offset + length < text.Length && char.IsHighSurrogate(text[offset + length - 1]) &&
+                char.IsLowSurrogate(text[offset + length])) length--;
             string part = text.Substring(offset, length);
             nint down = CGEventCreateKeyboardEvent(0, 0, true);
             nint up = CGEventCreateKeyboardEvent(0, 0, false);

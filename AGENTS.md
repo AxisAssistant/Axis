@@ -37,7 +37,7 @@ src/
     Contracts/Plugins/       ← プラグインのマニフェスト・ホスト契約（権限判定は Axis.Security）
   Axis.Platform.Windows/     ← Windows 用の実装（ファイルシステム（IPlatformFileSystem）、資格情報マネージャー（ICredentialStore）、前景ウィンドウ情報（IFocusMonitor）、プラグインを AppContainer で起動する仲介役）
   Axis.Platform.Unix/        ← macOS と Linux で共通の POSIX 実装（現在はファイルシステム（IPlatformFileSystem）のみ）。限定的な Linux 互換処理を含めても、Linux 全体の対応決定とはしない
-  Axis.Platform.MacOS/       ← macOS 用の Keychain、前景ウィンドウ、入力、画面取得、UI 操作の実装
+  Axis.Platform.MacOS/       ← macOS 用の Keychain、前景ウィンドウ取得、入力、画面取得、UI 操作の実装
   Axis.Desktop/              ← UI（Avalonia、未作成）
   Axis.Cli/                  ← 起動時に OS を判定し、該当する Platform を登録（PlatformRegistration.cs）
 tests/
@@ -166,7 +166,7 @@ dotnet run --project tests/Axis.Core.Tests
 
 ### 次の段階
 1. **Windows 用の実装の中身**：`Axis.Platform.Windows` の各機能を実装する。
-   - `ICredentialStore`（Windows の資格情報マネージャー）は PR #66 で実装済み。`IFocusMonitor` は呼び出し時の前景ウィンドウ情報を返す実装を追加済みだが、オーナーの対話デスクトップのテストウィンドウで基本動作を確認済み。他のアプリでの確認は残っている。`IInputController`・`IScreenCapture`・`IUiAutomation` の Windows バックエンドを追加済み。対話デスクトップのテストウィンドウで基本動作を確認済み。他のアプリでの確認は残っている。
+   - `ICredentialStore`（Windows の資格情報マネージャー）は PR #66 で実装済み。`IFocusMonitor` は呼び出し時の前景ウィンドウ情報を返す実装を追加済みで、オーナーの対話デスクトップのテストウィンドウで基本動作を確認済み。他のアプリでの確認は残っている。`IInputController`・`IScreenCapture`・`IUiAutomation` の Windows バックエンドを追加済み。対話デスクトップのテストウィンドウで基本動作を確認済み。他のアプリでの確認は残っている。
    - `IAutostart` は、トレイアプリと永続的な設定保存先ができるまで保留する。現在の CLI は `AXIS_MODEL_ENDPOINT` と `AXIS_MODEL_NAME` を必要とするが、`run-axis.ps1` が設定するのは起動中のプロセスだけで、Windows のスタートアップから直接起動しても設定を引き継げない。
    - `IFocusMonitor`・`IInputController`・`IScreenCapture`・`IUiAutomation` は画面のない CI では確かめられない。実装したら、オーナーの Windows 環境での確認が必要であることを PR に明記する。
 2. **macOS 用の実装**：`Axis.Platform.MacOS` の雛形、Keychain、前景ウィンドウ取得を追加済み。入力・画面取得・UI 操作のバックエンドを追加。macOS 実機確認が必要。

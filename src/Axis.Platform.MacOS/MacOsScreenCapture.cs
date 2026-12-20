@@ -39,7 +39,7 @@ public sealed class MacOsScreenCapture : IScreenCapture
         nint manager = objc_getClass("SCScreenshotManager");
         if (manager == 0) throw new PlatformNotSupportedException("ScreenCaptureKit is unavailable.");
         var completion = new TaskCompletionSource<ScreenCaptureResult>(TaskCreationOptions.RunContinuationsAsynchronously);
-        GCHandle handle = GCHandle.Alloc(completion);
+        GCHandle handle = GCHandle.Alloc(new CaptureRequest(completion, (int)area.Width, (int)area.Height));
         nint block = 0;
         try
         {
@@ -73,37 +73,52 @@ public sealed class MacOsScreenCapture : IScreenCapture
         return new(left, top, right - left, bottom - top);
     }
 
+    private sealed record CaptureRequest(TaskCompletionSource<ScreenCaptureResult> Completion, int Width, int Height);
+
     private static void OnCapture(nint block, nint image, nint error)
     {
         GCHandle handle = GCHandle.FromIntPtr(Marshal.PtrToStructure<Block>(block).Context);
-        var completion = (TaskCompletionSource<ScreenCaptureResult>)handle.Target!;
+        var request = (CaptureRequest)handle.Target!;
+        var completion = request.Completion;
         try
         {
             if (image == 0) throw new IOException("ScreenCaptureKit could not capture the screen.");
             nuint width = CGImageGetWidth(image), height = CGImageGetHeight(image);
-            if (width == 0 || height == 0 || width > MaxPixels || height > MaxPixels || width * height > MaxPixels)
+            if (width == 0 || height == 0 || (double)width * height > MaxPixels * 4)
                 throw new InvalidDataException("Captured image exceeds the supported size.");
+            // Return one image pixel per desktop point, matching input coordinates.
+            nint color = CGColorSpaceCreateDeviceRGB(), context = 0, scaled = 0;
             nint data = CFDataCreateMutable(0, 0), type = 0, destination = 0;
             try
             {
+                if (color == 0) throw new OutOfMemoryException();
+                context = CGBitmapContextCreate(0, (nuint)request.Width, (nuint)request.Height, 8,
+                    (nuint)checked(request.Width * 4), color, 1);
+                if (context == 0) throw new IOException("Could not create screenshot bitmap.");
+                CGContextDrawImage(context, new Rect(0, 0, request.Width, request.Height), image);
+                scaled = CGBitmapContextCreateImage(context);
+                if (scaled == 0) throw new IOException("Could not scale screenshot.");
                 if (data == 0) throw new OutOfMemoryException();
                 type = CFStringCreateWithCString(0, "public.png", 0x08000100);
                 if (type == 0) throw new OutOfMemoryException();
                 destination = CGImageDestinationCreateWithData(data, type, 1, 0);
                 if (destination == 0) throw new IOException("Could not create PNG encoder.");
-                CGImageDestinationAddImage(destination, image, 0);
+                CGImageDestinationAddImage(destination, scaled, 0);
                 if (!CGImageDestinationFinalize(destination)) throw new IOException("PNG encoding failed.");
                 nint length = CFDataGetLength(data);
                 if (length <= 0 || length > 160 * 1024 * 1024) throw new InvalidDataException("Invalid PNG length.");
                 byte[] bytes = new byte[(int)length];
                 Marshal.Copy(CFDataGetBytePtr(data), bytes, 0, bytes.Length);
-                completion.TrySetResult(new(bytes, "image/png", (int)width, (int)height, DateTimeOffset.UtcNow));
+                completion.TrySetResult(new(bytes, "image/png", request.Width, request.Height, DateTimeOffset.UtcNow));
             }
             finally
             {
                 if (destination != 0) CFRelease(destination);
                 if (type != 0) CFRelease(type);
                 if (data != 0) CFRelease(data);
+                if (scaled != 0) CFRelease(scaled);
+                if (context != 0) CFRelease(context);
+                if (color != 0) CFRelease(color);
             }
         }
         catch (Exception ex) { completion.TrySetException(ex); }
@@ -162,6 +177,11 @@ public sealed class MacOsScreenCapture : IScreenCapture
     [DllImport(Graphics)] private static extern Rect CGDisplayBounds(uint display);
     [DllImport(Graphics)] private static extern nuint CGImageGetWidth(nint image);
     [DllImport(Graphics)] private static extern nuint CGImageGetHeight(nint image);
+    [DllImport(Graphics)] private static extern nint CGColorSpaceCreateDeviceRGB();
+    [DllImport(Graphics)] private static extern nint CGBitmapContextCreate(nint data, nuint width, nuint height,
+        nuint bitsPerComponent, nuint bytesPerRow, nint colorSpace, uint bitmapInfo);
+    [DllImport(Graphics)] private static extern void CGContextDrawImage(nint context, Rect rect, nint image);
+    [DllImport(Graphics)] private static extern nint CGBitmapContextCreateImage(nint context);
     [DllImport(ObjC)] private static extern nint objc_getClass(string name);
     [DllImport(ObjC)] private static extern nint sel_registerName(string name);
     [DllImport(ObjC, EntryPoint = "objc_msgSend")] private static extern void objc_msgSend(nint receiver, nint selector, Rect rect, nint block);

@@ -90,7 +90,7 @@ public sealed class WindowsUiAutomation : IUiAutomation
                     if (name.Length == 0) continue;
                     string id = Guid.NewGuid().ToString("N");
                     discovered[id] = new Element(window, pid, accessible, childId, name, role);
-                    result.Add(new UiElementInfo(id, name, role, (state & 1) == 0));
+                    result.Add(new UiElementInfo(id, name, DisplayRole(role), (state & 1) == 0));
                 }
                 catch (Exception ex) when (ex is COMException or TargetInvocationException or MissingMethodException) { }
             }
@@ -165,6 +165,18 @@ public sealed class WindowsUiAutomation : IUiAutomation
         // still complete, and its worker retains its slot until it returns.
         return completion.Task.WaitAsync(cancellationToken);
     }
+
+    internal static string DisplayRole(string role) => role switch
+    {
+        "9" => "Window", "10" => "Client", "12" => "MenuItem", "15" => "Document",
+        "16" => "Pane", "18" => "Dialog", "21" => "Separator", "22" => "ToolBar",
+        "23" => "StatusBar", "24" => "Table", "28" => "Row", "29" => "Cell",
+        "30" => "Link", "33" => "List", "34" => "ListItem", "35" => "Tree",
+        "36" => "TreeItem", "37" => "Tab", "40" => "Graphic", "41" => "StaticText",
+        "42" => "Text", "43" => "Button", "44" => "CheckBox", "45" => "RadioButton",
+        "46" => "ComboBox", "48" => "ProgressBar", "51" => "Slider", "52" => "SpinButton",
+        "60" => "TabList", _ => int.TryParse(role, out _) ? "MSAA:" + role : role
+    };
 
     internal static bool CanInvokeChild(int childId) => childId == 0;
 

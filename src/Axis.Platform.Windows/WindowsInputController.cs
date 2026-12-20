@@ -46,6 +46,10 @@ public sealed class WindowsInputController : IInputController
             MouseButton.Middle => (32u, 64u),
             _ => throw new ArgumentOutOfRangeException(nameof(button))
         };
+        if (ReadHeldModifiers() != KeyModifiers.None)
+            throw new InvalidOperationException("A modifier is already held on the desktop.");
+        if (GetSystemMetrics(23) != 0 && button != MouseButton.Middle)
+            (down, up) = button == MouseButton.Left ? (8u, 16u) : (2u, 4u);
         int left = GetSystemMetrics(76), top = GetSystemMetrics(77);
         int width = GetSystemMetrics(78), height = GetSystemMetrics(79);
         if (width <= 0 || height <= 0 || x < left || y < top ||
@@ -70,6 +74,8 @@ public sealed class WindowsInputController : IInputController
         Check(cancellationToken);
         ArgumentNullException.ThrowIfNull(text);
         if (text.Length > 16384) throw new ArgumentOutOfRangeException(nameof(text));
+        if (ReadHeldModifiers() != KeyModifiers.None)
+            throw new InvalidOperationException("A modifier is already held on the desktop.");
         for (int i = 0; i < text.Length; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -116,7 +122,7 @@ public sealed class WindowsInputController : IInputController
             "LEFT" => 0x25, "UP" => 0x26, "RIGHT" => 0x27, "DOWN" => 0x28,
             "HOME" => 0x24, "END" => 0x23, "PAGEUP" => 0x21, "PAGEDOWN" => 0x22,
             _ when key.Length == 1 && char.IsAsciiLetterOrDigit(key[0]) => (ushort)char.ToUpperInvariant(key[0]),
-            _ when key.Length is 2 or 3 && (key[0] is 'F' or 'f') && int.TryParse(key[1..], out int n) && n is >= 1 and <= 12 => (ushort)(0x6F + n),
+            _ when key.Length is 2 or 3 && (key[0] is 'F' or 'f') && key.Skip(1).All(char.IsAsciiDigit) && int.TryParse(key[1..], out int n) && n is >= 1 and <= 12 => (ushort)(0x6F + n),
             _ => throw new ArgumentException("Unsupported key name.", nameof(key))
         };
         KeyModifiers alreadyHeld = ReadHeldModifiers();
@@ -143,15 +149,14 @@ public sealed class WindowsInputController : IInputController
         throw failure;
     }
 
-    internal static List<(ushort Code, bool Up)> BuildChordEvents(ushort code, KeyModifiers modifiers,
-        KeyModifiers alreadyHeld = KeyModifiers.None)
+    internal static List<(ushort Code, bool Up)> BuildChordEvents(ushort code, KeyModifiers modifiers)
     {
         var events = new List<(ushort Code, bool Up)>();
         foreach (var (flag, vk) in new (KeyModifiers, ushort)[] {
             (KeyModifiers.Control, 0x11), (KeyModifiers.Shift, 0x10),
             (KeyModifiers.Alt, 0x12), (KeyModifiers.Meta, 0x5B) })
         {
-            if ((modifiers & flag) != 0 && (alreadyHeld & flag) == 0) events.Add((vk, false));
+            if ((modifiers & flag) != 0) events.Add((vk, false));
         }
         ushort[] heldModifiers = events.Select(e => e.Code).ToArray();
         events.Add((code, false));
