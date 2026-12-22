@@ -112,6 +112,16 @@ var tests = new (string Name, Func<Task> Run)[]
     ("external tool calls stop at a per-turn limit", ToolCallBudgetIsEnforced),
     ("platform capability availability reports OS status cleanly", PlatformCapabilityAvailabilityReportsStatus),
     ("macOS adapter respects platform and permission boundaries", MacOsAdapterRespectsPlatform),
+    ("macOS element discovery finds named controls inside unnamed containers", MacOsTreeFindsNestedElements),
+    ("macOS element discovery stops at its result, visit and depth limits", MacOsTreeHonorsLimits),
+    ("macOS element discovery returns partial results when time runs out", MacOsTreeReturnsPartialResults),
+    ("macOS element discovery stops when canceled", MacOsTreeHonorsCancellation),
+    ("macOS focus fallback considers normal windows from front to back", MacOsFocusFallbackCandidates),
+    ("macOS input is refused while a modifier key is held", MacOsInputRefusesHeldModifiers),
+    ("macOS input waits briefly for its own modifiers to clear", MacOsInputWaitsForModifiersToClear),
+    ("macOS key chords press and release their modifiers", MacOsChordReleasesModifiers),
+    ("macOS key events carry only the flags of their own key", MacOsKeyFlagsAreNotInherited),
+    ("macOS clicks are accepted only on a display", MacOsClickRequiresDisplay),
     ("plugins without new permissions install autonomously", PluginInstallAutonomousWhenCovered),
     ("plugins requesting new permissions require approval", PluginInstallRequiresApprovalForNewPermissions),
     ("plugin grants do not cover different risk categories by enum order", PluginGrantDoesNotCoverDifferentRiskCategory),
@@ -205,7 +215,7 @@ static async Task MacOsAdapterRespectsPlatform()
     var uiStatus = adapter.UiAutomation.GetAvailability();
     True(uiStatus.Status is PlatformCapabilityStatus.Available or PlatformCapabilityStatus.PermissionRequired);
     if (uiStatus.IsAvailable)
-        True((await adapter.UiAutomation.GetFocusedWindowElementsAsync(default)).Count <= 128);
+        True((await adapter.UiAutomation.GetFocusedWindowElementsAsync(default)).Count <= 256);
     if (adapter.ScreenCapture.GetAvailability().IsAvailable && Environment.GetEnvironmentVariable("AXIS_TEST_MACOS_SCREEN") == "1")
     {
         var capture = await adapter.ScreenCapture.CaptureScreenAsync(null, default);
@@ -227,6 +237,126 @@ static async Task MacOsAdapterRespectsPlatform()
     }
     finally { await adapter.Credentials.DeleteSecretAsync(key, default); }
 }
+// Node n has children n*10+1 .. n*10+width while n is below the bound. Only leaves are named, like controls in panes.
+static IReadOnlyList<int> MacOsTreeChildren(int node, int width, int bound) =>
+    node >= bound ? [] : Enumerable.Range(1, width).Select(i => node * 10 + i).ToArray();
+
+static Task MacOsTreeFindsNestedElements()
+{
+    var found = Axis.Platform.MacOS.AccessibilityTree.Collect(1, n => MacOsTreeChildren(n, 2, 100),
+        n => n >= 100 ? n.ToString() : null, new(256, 2000, 32), () => false, default);
+    True(found.SequenceEqual(new[] { "111", "112", "121", "122" }));
+    return Task.CompletedTask;
+}
+
+static Task MacOsTreeHonorsLimits()
+{
+    var results = Axis.Platform.MacOS.AccessibilityTree.Collect(1, n => MacOsTreeChildren(n, 3, 1000),
+        n => n.ToString(), new(5, 2000, 32), () => false, default);
+    Equal(5, results.Count);
+
+    int visited = 0;
+    Axis.Platform.MacOS.AccessibilityTree.Collect(1, n => MacOsTreeChildren(n, 3, 1000),
+        n => { visited++; return (string?)null; }, new(256, 7, 32), () => false, default);
+    Equal(7, visited);
+
+    // A provider that reports itself as its own child must not loop forever.
+    int cycle = 0;
+    Axis.Platform.MacOS.AccessibilityTree.Collect(1, n => new[] { n },
+        n => { cycle++; return (string?)null; }, new(256, 2000, 4), () => false, default);
+    Equal(4, cycle);
+    return Task.CompletedTask;
+}
+
+static Task MacOsTreeReturnsPartialResults()
+{
+    int visited = 0;
+    var found = Axis.Platform.MacOS.AccessibilityTree.Collect(1, n => MacOsTreeChildren(n, 3, 1000),
+        n => { visited++; return n.ToString(); }, new(256, 2000, 32), () => visited >= 2, default);
+    True(found.SequenceEqual(new[] { "11", "12" }));
+    return Task.CompletedTask;
+}
+
+static Task MacOsTreeHonorsCancellation()
+{
+    using var source = new CancellationTokenSource();
+    Throws<OperationCanceledException>(() => Axis.Platform.MacOS.AccessibilityTree.Collect(1, n => MacOsTreeChildren(n, 3, 1000),
+        n => { source.Cancel(); return n.ToString(); }, new(256, 2000, 32), () => false, source.Token));
+    return Task.CompletedTask;
+}
+
+static Task MacOsFocusFallbackCandidates()
+{
+    // Menu bar items and overlays use other layers. One application can own several windows.
+    var owners = Axis.Platform.MacOS.MacOsFocusedApplication.CandidateOwners(
+        [(25, 10), (0, 20), (0, 20), (3, 30), (0, 0), (0, 40), (0, 20)]);
+    True(owners.SequenceEqual(new[] { 20, 40 }));
+    // Each candidate can cost one messaging timeout, so the list is short.
+    Equal(4, Axis.Platform.MacOS.MacOsFocusedApplication.CandidateOwners(Enumerable.Range(1, 50).Select(pid => (0, pid))).Count);
+    return Task.CompletedTask;
+}
+
+static Task MacOsInputRefusesHeldModifiers()
+{
+    foreach (int bit in new[] { 17, 18, 19, 20 }) // Shift, Control, Option, Command
+        Throws<InvalidOperationException>(() => Axis.Platform.MacOS.MacOsInputController.RejectHeldModifiers(1UL << bit));
+    // Caps Lock, numeric pad, Fn and non-coalesced bits do not turn text into shortcuts.
+    Axis.Platform.MacOS.MacOsInputController.RejectHeldModifiers(1UL << 16 | 1UL << 21 | 1UL << 23 | 1UL << 29);
+    return Task.CompletedTask;
+}
+
+static async Task MacOsInputWaitsForModifiersToClear()
+{
+    // The state read right after a chord can still show the modifiers of that chord.
+    int reads = 0;
+    await Axis.Platform.MacOS.MacOsInputController.EnsureNoHeldModifiersAsync(
+        () => ++reads < 3 ? 1UL << 17 : 0, TimeSpan.FromSeconds(30), default);
+    Equal(3, reads);
+    Throws<InvalidOperationException>(() => Axis.Platform.MacOS.MacOsInputController.EnsureNoHeldModifiersAsync(
+        () => 1UL << 17, TimeSpan.FromMilliseconds(30), default).GetAwaiter().GetResult());
+}
+
+static Task MacOsChordReleasesModifiers()
+{
+    const ushort shift = 56, control = 59, a = 0;
+    True(Axis.Platform.MacOS.MacOsInputController.ChordEvents(a, KeyModifiers.Control | KeyModifiers.Shift).SequenceEqual(new[]
+    {
+        (control, true, KeyModifiers.Control), (shift, true, KeyModifiers.Control | KeyModifiers.Shift),
+        (a, true, KeyModifiers.Control | KeyModifiers.Shift), (a, false, KeyModifiers.Control | KeyModifiers.Shift),
+        // The last event carries no modifier, so the desktop does not keep one after the chord.
+        (shift, false, KeyModifiers.Control), (control, false, KeyModifiers.None)
+    }));
+    True(Axis.Platform.MacOS.MacOsInputController.ChordEvents(a, KeyModifiers.None).SequenceEqual(new[]
+        { (a, true, KeyModifiers.None), (a, false, KeyModifiers.None) }));
+    return Task.CompletedTask;
+}
+
+static Task MacOsKeyFlagsAreNotInherited()
+{
+    const ushort a = 0, left = 123, f5 = 96;
+    const ulong nonCoalesced = 1UL << 29, numericPad = 1UL << 21, fn = 1UL << 23, command = 1UL << 20;
+    Equal(nonCoalesced | numericPad | fn, Axis.Platform.MacOS.MacOsInputController.ChordFlags(nonCoalesced, left, KeyModifiers.None));
+    Equal(numericPad | fn | 1UL << 18, Axis.Platform.MacOS.MacOsInputController.ChordFlags(0, left, KeyModifiers.Control));
+    Equal(fn, Axis.Platform.MacOS.MacOsInputController.ChordFlags(0, f5, KeyModifiers.None));
+    // A new event inherits the flags of the previous one. Fn left over from an arrow key would turn a letter into
+    // a system shortcut, and a modifier that was not requested would change the chord.
+    Equal(0UL, Axis.Platform.MacOS.MacOsInputController.ChordFlags(numericPad | fn | command, a, KeyModifiers.None));
+    Equal(command, Axis.Platform.MacOS.MacOsInputController.ChordFlags(numericPad | fn, a, KeyModifiers.Meta));
+    return Task.CompletedTask;
+}
+
+static Task MacOsClickRequiresDisplay()
+{
+    // A second display to the left and lower than the first leaves gaps inside the bounding rectangle.
+    var displays = new Axis.Platform.MacOS.DisplayRect[] { new(0, 0, 1512, 982), new(-1920, 200, 1920, 1080) };
+    foreach (var (x, y) in new[] { (0, 0), (1511, 981), (-1920, 200), (-1, 1279) })
+        True(Axis.Platform.MacOS.MacOsDisplays.Contains(displays, x, y));
+    foreach (var (x, y) in new[] { (1512, 0), (0, 982), (-1, 0), (-1921, 300), (int.MaxValue, 0), (int.MinValue, int.MinValue) })
+        True(!Axis.Platform.MacOS.MacOsDisplays.Contains(displays, x, y));
+    True(!Axis.Platform.MacOS.MacOsDisplays.Contains([], 0, 0));
+    return Task.CompletedTask;
+}
+
 static Task ReadOnlyAllowed()
 {
     var policy = new DefaultPermissionPolicy();

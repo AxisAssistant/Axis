@@ -5,6 +5,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="Axis.Core.Tests" />
     <ProjectReference Include="../Axis.Core/Axis.Core.csproj" />
   </ItemGroup>
 </Project>

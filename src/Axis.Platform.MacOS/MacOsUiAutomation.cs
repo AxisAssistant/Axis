@@ -1,14 +1,18 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Axis.Core.Contracts.Platform;
 
 namespace Axis.Platform.MacOS;
 
-/// <summary>Reads the focused window's accessible children and supports their AXPress action.</summary>
+/// <summary>Reads the focused window's named accessible elements and supports their AXPress action.</summary>
 public sealed class MacOsUiAutomation : IUiAutomation
 {
     private const string Services = "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices";
     private const string Foundation = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation";
     private const uint Utf8 = 0x08000100;
+    private static readonly AccessibilityTree.Limits Limits = new(MaxResults: 256, MaxVisited: 2000, MaxDepth: 32);
+    // Leave time inside the worker deadline to return what a slow application has provided so far.
+    private static readonly TimeSpan WalkBudget = TimeSpan.FromSeconds(1.5);
     private readonly object sync = new();
     private readonly Dictionary<string, nint> elements = new();
     private nint snapshotWindow;
@@ -41,31 +45,17 @@ public sealed class MacOsUiAutomation : IUiAutomation
         {
             cancellationToken.ThrowIfCancellationRequested();
             Clear();
-            var result = new List<UiElementInfo>();
             snapshotWindow = FocusedWindow();
-            if (snapshotWindow == 0) return Task.FromResult<IReadOnlyList<UiElementInfo>>(result);
+            if (snapshotWindow == 0) return Task.FromResult<IReadOnlyList<UiElementInfo>>([]);
             nint key = MakeString("AXChildren");
-            nint children = 0;
+            // The arrays keep their elements alive, so hold them until the walk is over.
+            var arrays = new List<nint>();
             try
             {
-                if (key == 0 || AXUIElementCopyAttributeValues(snapshotWindow, key, 0, 128, out children) != 0 || children == 0)
-                    return Task.FromResult<IReadOnlyList<UiElementInfo>>(result);
-                nint count = Math.Min(CFArrayGetCount(children), 128);
-                for (int i = 0; i < count; i++)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    nint child = CFArrayGetValueAtIndex(children, i);
-                    if (child == 0 || CFGetTypeID(child) != AXUIElementGetTypeID()) continue;
-                    _ = AXUIElementSetMessagingTimeout(child, 0.5f);
-                    string name = ReadString(child, "AXTitle");
-                    if (name.Length == 0) name = ReadString(child, "AXDescription");
-                    string role = ReadString(child, "AXRole");
-                    if (name.Length == 0 || role.Length == 0) continue;
-                    bool enabled = ReadBoolean(child, "AXEnabled");
-                    string id = Guid.NewGuid().ToString("N");
-                    elements[id] = CFRetain(child);
-                    result.Add(new(id, name, role, enabled));
-                }
+                if (key == 0) return Task.FromResult<IReadOnlyList<UiElementInfo>>([]);
+                var elapsed = Stopwatch.StartNew();
+                List<UiElementInfo> result = AccessibilityTree.Collect(snapshotWindow, node => Children(node, key, arrays),
+                    Describe, Limits, () => elapsed.Elapsed >= WalkBudget, cancellationToken);
                 nint current = FocusedWindow();
                 bool same = current != 0 && CFEqual(snapshotWindow, current);
                 if (current != 0) CFRelease(current);
@@ -75,10 +65,37 @@ public sealed class MacOsUiAutomation : IUiAutomation
             catch { Clear(); throw; }
             finally
             {
-                if (children != 0) CFRelease(children);
+                foreach (nint array in arrays) CFRelease(array);
                 if (key != 0) CFRelease(key);
             }
         }
+    }
+
+    private static List<nint> Children(nint node, nint key, List<nint> arrays)
+    {
+        var children = new List<nint>();
+        if (AXUIElementCopyAttributeValues(node, key, 0, Limits.MaxVisited, out nint array) != 0 || array == 0) return children;
+        arrays.Add(array);
+        nint count = CFArrayGetCount(array);
+        for (nint i = 0; i < count; i++)
+        {
+            nint child = CFArrayGetValueAtIndex(array, i);
+            if (child != 0 && CFGetTypeID(child) == AXUIElementGetTypeID()) children.Add(child);
+        }
+        return children;
+    }
+
+    private UiElementInfo? Describe(nint element)
+    {
+        string name = ReadString(element, "AXTitle");
+        if (name.Length == 0) name = ReadString(element, "AXDescription");
+        if (name.Length == 0) return null;
+        string role = ReadString(element, "AXRole");
+        if (role.Length == 0) return null;
+        string id = Guid.NewGuid().ToString("N");
+        var info = new UiElementInfo(id, name, role, ReadBoolean(element, "AXEnabled"));
+        elements[id] = CFRetain(element);
+        return info;
     }
 
     public Task<bool> InvokeElementAsync(string elementId, CancellationToken cancellationToken)
@@ -131,16 +148,10 @@ public sealed class MacOsUiAutomation : IUiAutomation
 
     private static nint FocusedWindow()
     {
-        nint system = AXUIElementCreateSystemWide(), app = 0;
-        if (system == 0) return 0;
-        try
-        {
-            _ = AXUIElementSetMessagingTimeout(system, 0.5f);
-            app = CopyAttribute(system, "AXFocusedApplication");
-            if (app != 0) _ = AXUIElementSetMessagingTimeout(app, 0.5f);
-            return app == 0 ? 0 : CopyAttribute(app, "AXFocusedWindow");
-        }
-        finally { if (app != 0) CFRelease(app); CFRelease(system); }
+        nint app = MacOsFocusedApplication.Copy();
+        if (app == 0) return 0;
+        try { return CopyAttribute(app, "AXFocusedWindow"); }
+        finally { CFRelease(app); }
     }
 
     private static nint MakeString(string text) => CFStringCreateWithCString(0, text, Utf8);
@@ -177,9 +188,7 @@ public sealed class MacOsUiAutomation : IUiAutomation
     }
 
     [DllImport(Services)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool AXIsProcessTrusted();
-    [DllImport(Services)] private static extern nint AXUIElementCreateSystemWide();
     [DllImport(Services)] private static extern nuint AXUIElementGetTypeID();
-    [DllImport(Services)] private static extern int AXUIElementSetMessagingTimeout(nint element, float timeout);
     [DllImport(Services)] private static extern int AXUIElementCopyAttributeValue(nint element, nint attribute, out nint value);
     [DllImport(Services)] private static extern int AXUIElementCopyAttributeValues(nint element, nint attribute, nint index, nint max, out nint values);
     [DllImport(Services)] private static extern int AXUIElementPerformAction(nint element, nint action);

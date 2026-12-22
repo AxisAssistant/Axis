@@ -27,8 +27,8 @@ public sealed class MacOsScreenCapture : IScreenCapture
         cancellationToken.ThrowIfCancellationRequested();
         if (!OperatingSystem.IsMacOSVersionAtLeast(15, 2)) throw new PlatformNotSupportedException();
         if (!CGPreflightScreenCaptureAccess()) throw new UnauthorizedAccessException("macOS Screen Recording permission is required.");
-        Rect bounds = DesktopBounds();
-        Rect area = region is null ? bounds : new(region.X, region.Y, region.Width, region.Height);
+        DisplayRect bounds = DesktopBounds();
+        DisplayRect area = region is null ? bounds : new(region.X, region.Y, region.Width, region.Height);
         if (area.Width <= 0 || area.Height <= 0 || area.Width * area.Height > MaxPixels ||
             area.X < bounds.X || area.Y < bounds.Y || area.X + area.Width > bounds.X + bounds.Width ||
             area.Y + area.Height > bounds.Y + bounds.Height)
@@ -57,16 +57,12 @@ public sealed class MacOsScreenCapture : IScreenCapture
         return await completion.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    private static Rect DesktopBounds()
+    private static DisplayRect DesktopBounds()
     {
-        uint[] displays = new uint[64];
-        if (CGGetActiveDisplayList((uint)displays.Length, displays, out uint count) != 0 || count == 0)
-            throw new InvalidOperationException("No active displays.");
         double left = double.PositiveInfinity, top = double.PositiveInfinity;
         double right = double.NegativeInfinity, bottom = double.NegativeInfinity;
-        for (int i = 0; i < count; i++)
+        foreach (DisplayRect r in MacOsDisplays.Active())
         {
-            Rect r = CGDisplayBounds(displays[i]);
             left = Math.Min(left, r.X); top = Math.Min(top, r.Y);
             right = Math.Max(right, r.X + r.Width); bottom = Math.Max(bottom, r.Y + r.Height);
         }
@@ -95,7 +91,7 @@ public sealed class MacOsScreenCapture : IScreenCapture
                 context = CGBitmapContextCreate(0, (nuint)request.Width, (nuint)request.Height, 8,
                     (nuint)checked(request.Width * 4), color, 1);
                 if (context == 0) throw new IOException("Could not create screenshot bitmap.");
-                CGContextDrawImage(context, new Rect(0, 0, request.Width, request.Height), image);
+                CGContextDrawImage(context, new DisplayRect(0, 0, request.Width, request.Height), image);
                 scaled = CGBitmapContextCreateImage(context);
                 if (scaled == 0) throw new IOException("Could not scale screenshot.");
                 if (data == 0) throw new OutOfMemoryException();
@@ -124,9 +120,6 @@ public sealed class MacOsScreenCapture : IScreenCapture
         catch (Exception ex) { completion.TrySetException(ex); }
         finally { handle.Free(); }
     }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private readonly record struct Rect(double X, double Y, double Width, double Height);
 
     // Objective-C blocks carry the managed completion handle until the callback runs.
     // The framework copies the block for its asynchronous operation.
@@ -173,18 +166,16 @@ public sealed class MacOsScreenCapture : IScreenCapture
     }
 
     [DllImport(Graphics)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool CGPreflightScreenCaptureAccess();
-    [DllImport(Graphics)] private static extern int CGGetActiveDisplayList(uint max, [Out] uint[] displays, out uint count);
-    [DllImport(Graphics)] private static extern Rect CGDisplayBounds(uint display);
     [DllImport(Graphics)] private static extern nuint CGImageGetWidth(nint image);
     [DllImport(Graphics)] private static extern nuint CGImageGetHeight(nint image);
     [DllImport(Graphics)] private static extern nint CGColorSpaceCreateDeviceRGB();
     [DllImport(Graphics)] private static extern nint CGBitmapContextCreate(nint data, nuint width, nuint height,
         nuint bitsPerComponent, nuint bytesPerRow, nint colorSpace, uint bitmapInfo);
-    [DllImport(Graphics)] private static extern void CGContextDrawImage(nint context, Rect rect, nint image);
+    [DllImport(Graphics)] private static extern void CGContextDrawImage(nint context, DisplayRect rect, nint image);
     [DllImport(Graphics)] private static extern nint CGBitmapContextCreateImage(nint context);
     [DllImport(ObjC)] private static extern nint objc_getClass(string name);
     [DllImport(ObjC)] private static extern nint sel_registerName(string name);
-    [DllImport(ObjC, EntryPoint = "objc_msgSend")] private static extern void objc_msgSend(nint receiver, nint selector, Rect rect, nint block);
+    [DllImport(ObjC, EntryPoint = "objc_msgSend")] private static extern void objc_msgSend(nint receiver, nint selector, DisplayRect rect, nint block);
     [DllImport(SystemLibrary)] private static extern nint _Block_copy(nint block);
     [DllImport(SystemLibrary)] private static extern void _Block_release(nint block);
     [DllImport(ImageIO)] private static extern nint CGImageDestinationCreateWithData(nint data, nint type, nuint count, nint options);

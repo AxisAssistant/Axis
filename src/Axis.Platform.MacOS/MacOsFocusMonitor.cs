@@ -29,19 +29,13 @@ public sealed class MacOsFocusMonitor : IFocusMonitor
 
     private static FocusedWindowInfo? ReadActiveWindow(CancellationToken cancellationToken)
     {
-        nint system = AXUIElementCreateSystemWide();
-        if (system == 0) return null;
-        nint app = 0, window = 0;
+        nint app = MacOsFocusedApplication.Copy(), window = 0;
         try
         {
-            _ = AXUIElementSetMessagingTimeout(system, 0.5f);
-            app = CopyAttribute(system, "AXFocusedApplication");
-            if (app != 0) _ = AXUIElementSetMessagingTimeout(app, 0.5f);
             if (app == 0 || AXUIElementGetPid(app, out int pid) != 0 || pid <= 0)
                 return null;
             window = CopyAttribute(app, "AXFocusedWindow");
             if (window == 0) return null;
-            _ = AXUIElementSetMessagingTimeout(window, 0.5f);
             nint title = CopyAttribute(window, "AXTitle");
             string name = "";
             try
@@ -72,7 +66,6 @@ public sealed class MacOsFocusMonitor : IFocusMonitor
         {
             if (window != 0) CFRelease(window);
             if (app != 0) CFRelease(app);
-            CFRelease(system);
         }
     }
 
@@ -85,8 +78,6 @@ public sealed class MacOsFocusMonitor : IFocusMonitor
     }
 
     [DllImport(ApplicationServices)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool AXIsProcessTrusted();
-    [DllImport(ApplicationServices)] private static extern nint AXUIElementCreateSystemWide();
-    [DllImport(ApplicationServices)] private static extern int AXUIElementSetMessagingTimeout(nint element, float timeout);
     [DllImport(ApplicationServices)] private static extern int AXUIElementGetPid(nint element, out int pid);
     [DllImport(ApplicationServices)] private static extern int AXUIElementCopyAttributeValue(nint element, nint attribute, out nint value);
     [DllImport(CoreFoundation)] private static extern nint CFStringCreateWithCString(nint allocator, string value, uint encoding);
