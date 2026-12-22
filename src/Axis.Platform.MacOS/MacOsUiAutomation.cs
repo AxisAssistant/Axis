@@ -14,7 +14,7 @@ public sealed class MacOsUiAutomation : IUiAutomation
     // Leave time inside the worker deadline to return what a slow application has provided so far.
     private static readonly TimeSpan WalkBudget = TimeSpan.FromSeconds(1.5);
     private readonly object sync = new();
-    private readonly Dictionary<string, nint> elements = new();
+    private readonly Dictionary<string, (nint Handle, UiElementInfo Info)> elements = new();
     private nint snapshotWindow;
     public string CapabilityName => "ui_automation";
 
@@ -54,7 +54,7 @@ public sealed class MacOsUiAutomation : IUiAutomation
             {
                 if (key == 0) return Task.FromResult<IReadOnlyList<UiElementInfo>>([]);
                 var elapsed = Stopwatch.StartNew();
-                List<UiElementInfo> result = AccessibilityTree.Collect(snapshotWindow, node => Children(node, key, arrays),
+                List<UiElementInfo> result = AccessibilityTree.Collect(snapshotWindow, (node, max) => Children(node, key, max, arrays),
                     Describe, Limits, () => elapsed.Elapsed >= WalkBudget, cancellationToken);
                 nint current = FocusedWindow();
                 bool same = current != 0 && CFEqual(snapshotWindow, current);
@@ -71,10 +71,10 @@ public sealed class MacOsUiAutomation : IUiAutomation
         }
     }
 
-    private static List<nint> Children(nint node, nint key, List<nint> arrays)
+    private static List<nint> Children(nint node, nint key, int max, List<nint> arrays)
     {
         var children = new List<nint>();
-        if (AXUIElementCopyAttributeValues(node, key, 0, Limits.MaxVisited, out nint array) != 0 || array == 0) return children;
+        if (AXUIElementCopyAttributeValues(node, key, 0, max, out nint array) != 0 || array == 0) return children;
         arrays.Add(array);
         nint count = CFArrayGetCount(array);
         for (nint i = 0; i < count; i++)
@@ -85,17 +85,27 @@ public sealed class MacOsUiAutomation : IUiAutomation
         return children;
     }
 
+    // An application can change a control between discovery and the press. Pressing it anyway could do
+    // something other than what the caller chose.
+    internal static bool IsUnchanged(UiElementInfo listed, string name, string role, bool enabled) =>
+        enabled && name == listed.Name && role == listed.Role;
+
     private UiElementInfo? Describe(nint element)
     {
-        string name = ReadString(element, "AXTitle");
-        if (name.Length == 0) name = ReadString(element, "AXDescription");
+        string name = ReadName(element);
         if (name.Length == 0) return null;
         string role = ReadString(element, "AXRole");
         if (role.Length == 0) return null;
         string id = Guid.NewGuid().ToString("N");
         var info = new UiElementInfo(id, name, role, ReadBoolean(element, "AXEnabled"));
-        elements[id] = CFRetain(element);
+        elements[id] = (CFRetain(element), info);
         return info;
+    }
+
+    private static string ReadName(nint element)
+    {
+        string name = ReadString(element, "AXTitle");
+        return name.Length != 0 ? name : ReadString(element, "AXDescription");
     }
 
     public Task<bool> InvokeElementAsync(string elementId, CancellationToken cancellationToken)
@@ -112,12 +122,14 @@ public sealed class MacOsUiAutomation : IUiAutomation
         lock (sync)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (!elements.Remove(elementId, out nint child)) return Task.FromResult(false);
+            if (!elements.Remove(elementId, out var element)) return Task.FromResult(false);
+            nint child = element.Handle;
             nint current = 0, action = 0;
             try
             {
                 current = FocusedWindow();
-                if (current == 0 || snapshotWindow == 0 || !CFEqual(current, snapshotWindow) || !ReadBoolean(child, "AXEnabled"))
+                if (current == 0 || snapshotWindow == 0 || !CFEqual(current, snapshotWindow) ||
+                    !IsUnchanged(element.Info, ReadName(child), ReadString(child, "AXRole"), ReadBoolean(child, "AXEnabled")))
                     return Task.FromResult(false);
                 action = MakeString("AXPress");
                 nint latest = FocusedWindow();
@@ -138,7 +150,7 @@ public sealed class MacOsUiAutomation : IUiAutomation
 
     private void Clear()
     {
-        foreach (nint child in elements.Values) CFRelease(child);
+        foreach (var (handle, _) in elements.Values) CFRelease(handle);
         elements.Clear();
         if (snapshotWindow != 0) CFRelease(snapshotWindow);
         snapshotWindow = 0;

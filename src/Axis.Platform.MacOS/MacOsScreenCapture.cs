@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using Axis.Core.Contracts.Platform;
 
@@ -12,6 +13,8 @@ public sealed class MacOsScreenCapture : IScreenCapture
     private const string ObjC = "/usr/lib/libobjc.A.dylib";
     private const string SystemLibrary = "/usr/lib/libSystem.B.dylib";
     private const long MaxPixels = 33_177_600;
+    private static readonly ConcurrentDictionary<nint, CaptureRequest> Requests = new();
+    private static long lastRequestId;
     public string CapabilityName => "screen_capture";
 
     public PlatformCapabilityAvailability GetAvailability()
@@ -38,23 +41,20 @@ public sealed class MacOsScreenCapture : IScreenCapture
         _ = ScreenCaptureFramework.Handle;
         nint manager = objc_getClass("SCScreenshotManager");
         if (manager == 0) throw new PlatformNotSupportedException("ScreenCaptureKit is unavailable.");
-        var completion = new TaskCompletionSource<ScreenCaptureResult>(TaskCreationOptions.RunContinuationsAsynchronously);
-        GCHandle handle = GCHandle.Alloc(new CaptureRequest(completion, (int)area.Width, (int)area.Height));
+        var (id, result) = Register((int)area.Width, (int)area.Height);
         nint block = 0;
         try
         {
-            block = Blocks.Create(GCHandle.ToIntPtr(handle));
+            block = Blocks.Create(id);
             cancellationToken.ThrowIfCancellationRequested();
             objc_msgSend(manager, sel_registerName("captureImageInRect:completionHandler:"), area, block);
-            // The callback owns the GCHandle after the message is sent.
-            handle = default;
+            return await result.WaitAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
         {
+            Requests.TryRemove(id, out _);
             if (block != 0) _Block_release(block);
-            if (handle.IsAllocated) handle.Free();
         }
-        return await completion.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private static DisplayRect DesktopBounds()
@@ -71,10 +71,26 @@ public sealed class MacOsScreenCapture : IScreenCapture
 
     private sealed record CaptureRequest(TaskCompletionSource<ScreenCaptureResult> Completion, int Width, int Height);
 
+    // The callback comes from native code, so it gets an id instead of a pointer to a managed object. An id that
+    // is unknown, already completed or abandoned by the caller is ignored instead of crashing the process.
+    internal static (nint Id, Task<ScreenCaptureResult> Result) Register(int width, int height)
+    {
+        nint id = (nint)Interlocked.Increment(ref lastRequestId);
+        var completion = new TaskCompletionSource<ScreenCaptureResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Requests[id] = new CaptureRequest(completion, width, height);
+        return (id, completion.Task);
+    }
+
     private static void OnCapture(nint block, nint image, nint error)
     {
-        GCHandle handle = GCHandle.FromIntPtr(Marshal.PtrToStructure<Block>(block).Context);
-        var request = (CaptureRequest)handle.Target!;
+        // An exception must not cross into native code.
+        try { Complete(Marshal.PtrToStructure<Block>(block).Context, image); }
+        catch (Exception) { }
+    }
+
+    internal static void Complete(nint id, nint image)
+    {
+        if (!Requests.TryRemove(id, out CaptureRequest? request)) return;
         var completion = request.Completion;
         try
         {
@@ -118,10 +134,9 @@ public sealed class MacOsScreenCapture : IScreenCapture
             }
         }
         catch (Exception ex) { completion.TrySetException(ex); }
-        finally { handle.Free(); }
     }
 
-    // Objective-C blocks carry the managed completion handle until the callback runs.
+    // Objective-C blocks carry the request id until the callback runs.
     // The framework copies the block for its asynchronous operation.
     [StructLayout(LayoutKind.Sequential)]
     private struct Block

@@ -11,9 +11,10 @@ internal static class AccessibilityTree
     /// <summary>
     /// Collects what <paramref name="describe"/> returns for the descendants of <paramref name="root"/>.
     /// A null description skips that element but still walks its children: controls usually sit inside
-    /// unnamed containers. When a limit is reached or time runs out, the results so far are returned.
+    /// unnamed containers. <paramref name="children"/> gets the most children it may return, so an
+    /// application cannot make the walk hold far more elements than it visits. When a limit is reached or time runs out, the results so far are returned.
     /// </summary>
-    internal static List<TResult> Collect<TNode, TResult>(TNode root, Func<TNode, IReadOnlyList<TNode>> children,
+    internal static List<TResult> Collect<TNode, TResult>(TNode root, Func<TNode, int, IReadOnlyList<TNode>> children,
         Func<TNode, TResult?> describe, Limits limits, Func<bool> outOfTime, CancellationToken token)
         where TResult : class
     {
@@ -25,8 +26,8 @@ internal static class AccessibilityTree
         {
             if (parent.Depth >= limits.MaxDepth) continue;
             token.ThrowIfCancellationRequested();
-            if (outOfTime()) return results;
-            foreach (TNode child in children(parent.Node))
+            if (visited >= limits.MaxVisited || outOfTime()) return results;
+            foreach (TNode child in children(parent.Node, limits.MaxVisited - visited))
             {
                 token.ThrowIfCancellationRequested();
                 if (visited >= limits.MaxVisited || results.Count >= limits.MaxResults || outOfTime()) return results;

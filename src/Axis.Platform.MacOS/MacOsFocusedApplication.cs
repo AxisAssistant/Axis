@@ -9,7 +9,7 @@ internal static class MacOsFocusedApplication
     private const string Graphics = "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics";
     private const string Foundation = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation";
     private const uint Utf8 = 0x08000100, OnScreenOnly = 1, ExcludeDesktopElements = 16;
-    private const int NumberSInt32 = 3, MaxCandidates = 4;
+    private const int NumberSInt32 = 3;
     private const float MessagingTimeoutSeconds = 0.5f;
 
     /// <summary>Returns the application's accessibility element, which the caller must release, or 0.</summary>
@@ -27,20 +27,18 @@ internal static class MacOsFocusedApplication
         finally { CFRelease(system); }
 
         // The system-wide query can keep failing with kAXErrorCannotComplete while the application itself
-        // still answers. Ask the owners of the front windows whether they are the active application.
-        foreach (int pid in CandidateOwners(OnScreenWindows()))
-        {
-            nint app = AXUIElementCreateApplication(pid);
-            if (app == 0) continue;
-            if (IsFrontmost(app)) return app;
-            CFRelease(app);
-        }
+        // still answers. Use the owner of the front window if it says it is active. An application reports that
+        // about itself, so do not ask any application whose window is behind another one.
+        int pid = FrontWindowOwner(OnScreenWindows());
+        nint candidate = pid > 0 ? AXUIElementCreateApplication(pid) : 0;
+        if (candidate == 0 || IsFrontmost(candidate)) return candidate;
+        CFRelease(candidate);
         return 0;
     }
 
-    /// <summary>Owners of normal-layer windows, given windows from front to back.</summary>
-    internal static IReadOnlyList<int> CandidateOwners(IEnumerable<(int Layer, int ProcessId)> windows) =>
-        windows.Where(w => w.Layer == 0 && w.ProcessId > 0).Select(w => w.ProcessId).Distinct().Take(MaxCandidates).ToArray();
+    /// <summary>Owner of the first normal-layer window, given windows from front to back, or 0.</summary>
+    internal static int FrontWindowOwner(IEnumerable<(int Layer, int ProcessId)> windows) =>
+        windows.FirstOrDefault(w => w.Layer == 0).ProcessId;
 
     private static List<(int Layer, int ProcessId)> OnScreenWindows()
     {

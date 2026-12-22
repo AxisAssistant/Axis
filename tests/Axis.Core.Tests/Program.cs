@@ -116,7 +116,10 @@ var tests = new (string Name, Func<Task> Run)[]
     ("macOS element discovery stops at its result, visit and depth limits", MacOsTreeHonorsLimits),
     ("macOS element discovery returns partial results when time runs out", MacOsTreeReturnsPartialResults),
     ("macOS element discovery stops when canceled", MacOsTreeHonorsCancellation),
-    ("macOS focus fallback considers normal windows from front to back", MacOsFocusFallbackCandidates),
+    ("macOS element discovery never asks for more children than it can visit", MacOsTreeBoundsChildRequests),
+    ("macOS elements that changed after discovery are not pressed", MacOsChangedElementIsNotPressed),
+    ("macOS screenshot callbacks complete a request once and ignore unknown ones", MacOsCaptureCallbackIsSafe),
+    ("macOS focus fallback considers only the frontmost normal window", MacOsFocusFallbackCandidate),
     ("macOS input is refused while a modifier key is held", MacOsInputRefusesHeldModifiers),
     ("macOS input waits briefly for its own modifiers to clear", MacOsInputWaitsForModifiersToClear),
     ("macOS key chords press and release their modifiers", MacOsChordReleasesModifiers),
@@ -243,7 +246,7 @@ static IReadOnlyList<int> MacOsTreeChildren(int node, int width, int bound) =>
 
 static Task MacOsTreeFindsNestedElements()
 {
-    var found = Axis.Platform.MacOS.AccessibilityTree.Collect(1, n => MacOsTreeChildren(n, 2, 100),
+    var found = Axis.Platform.MacOS.AccessibilityTree.Collect(1, (n, _) => MacOsTreeChildren(n, 2, 100),
         n => n >= 100 ? n.ToString() : null, new(256, 2000, 32), () => false, default);
     True(found.SequenceEqual(new[] { "111", "112", "121", "122" }));
     return Task.CompletedTask;
@@ -251,18 +254,18 @@ static Task MacOsTreeFindsNestedElements()
 
 static Task MacOsTreeHonorsLimits()
 {
-    var results = Axis.Platform.MacOS.AccessibilityTree.Collect(1, n => MacOsTreeChildren(n, 3, 1000),
+    var results = Axis.Platform.MacOS.AccessibilityTree.Collect(1, (n, _) => MacOsTreeChildren(n, 3, 1000),
         n => n.ToString(), new(5, 2000, 32), () => false, default);
     Equal(5, results.Count);
 
     int visited = 0;
-    Axis.Platform.MacOS.AccessibilityTree.Collect(1, n => MacOsTreeChildren(n, 3, 1000),
+    Axis.Platform.MacOS.AccessibilityTree.Collect(1, (n, _) => MacOsTreeChildren(n, 3, 1000),
         n => { visited++; return (string?)null; }, new(256, 7, 32), () => false, default);
     Equal(7, visited);
 
     // A provider that reports itself as its own child must not loop forever.
     int cycle = 0;
-    Axis.Platform.MacOS.AccessibilityTree.Collect(1, n => new[] { n },
+    Axis.Platform.MacOS.AccessibilityTree.Collect(1, (n, _) => new[] { n },
         n => { cycle++; return (string?)null; }, new(256, 2000, 4), () => false, default);
     Equal(4, cycle);
     return Task.CompletedTask;
@@ -271,7 +274,7 @@ static Task MacOsTreeHonorsLimits()
 static Task MacOsTreeReturnsPartialResults()
 {
     int visited = 0;
-    var found = Axis.Platform.MacOS.AccessibilityTree.Collect(1, n => MacOsTreeChildren(n, 3, 1000),
+    var found = Axis.Platform.MacOS.AccessibilityTree.Collect(1, (n, _) => MacOsTreeChildren(n, 3, 1000),
         n => { visited++; return n.ToString(); }, new(256, 2000, 32), () => visited >= 2, default);
     True(found.SequenceEqual(new[] { "11", "12" }));
     return Task.CompletedTask;
@@ -280,19 +283,51 @@ static Task MacOsTreeReturnsPartialResults()
 static Task MacOsTreeHonorsCancellation()
 {
     using var source = new CancellationTokenSource();
-    Throws<OperationCanceledException>(() => Axis.Platform.MacOS.AccessibilityTree.Collect(1, n => MacOsTreeChildren(n, 3, 1000),
+    Throws<OperationCanceledException>(() => Axis.Platform.MacOS.AccessibilityTree.Collect(1, (n, _) => MacOsTreeChildren(n, 3, 1000),
         n => { source.Cancel(); return n.ToString(); }, new(256, 2000, 32), () => false, source.Token));
     return Task.CompletedTask;
 }
 
-static Task MacOsFocusFallbackCandidates()
+static Task MacOsFocusFallbackCandidate()
 {
-    // Menu bar items and overlays use other layers. One application can own several windows.
-    var owners = Axis.Platform.MacOS.MacOsFocusedApplication.CandidateOwners(
-        [(25, 10), (0, 20), (0, 20), (3, 30), (0, 0), (0, 40), (0, 20)]);
-    True(owners.SequenceEqual(new[] { 20, 40 }));
-    // Each candidate can cost one messaging timeout, so the list is short.
-    Equal(4, Axis.Platform.MacOS.MacOsFocusedApplication.CandidateOwners(Enumerable.Range(1, 50).Select(pid => (0, pid))).Count);
+    // Menu bar items and overlays use other layers.
+    Equal(20, Axis.Platform.MacOS.MacOsFocusedApplication.FrontWindowOwner([(25, 10), (0, 20), (0, 30)]));
+    // An application behind the front window must not be able to claim focus, so there is no second candidate.
+    Equal(0, Axis.Platform.MacOS.MacOsFocusedApplication.FrontWindowOwner([(0, 0), (0, 30)]));
+    Equal(0, Axis.Platform.MacOS.MacOsFocusedApplication.FrontWindowOwner([(25, 10)]));
+    return Task.CompletedTask;
+}
+
+static Task MacOsTreeBoundsChildRequests()
+{
+    // A hostile application can report a huge child list for every element.
+    var requested = new List<int>();
+    Axis.Platform.MacOS.AccessibilityTree.Collect(1,
+        (n, max) => { requested.Add(max); return Enumerable.Range(1, Math.Min(max, 4)).ToArray(); },
+        _ => (string?)null, new(256, 10, 32), () => false, default);
+    True(requested.SequenceEqual(new[] { 10, 6, 2 }));
+    return Task.CompletedTask;
+}
+
+static Task MacOsChangedElementIsNotPressed()
+{
+    var listed = new UiElementInfo("id", "Cancel", "AXButton", true);
+    True(Axis.Platform.MacOS.MacOsUiAutomation.IsUnchanged(listed, "Cancel", "AXButton", true));
+    True(!Axis.Platform.MacOS.MacOsUiAutomation.IsUnchanged(listed, "Delete", "AXButton", true));
+    True(!Axis.Platform.MacOS.MacOsUiAutomation.IsUnchanged(listed, "Cancel", "AXLink", true));
+    True(!Axis.Platform.MacOS.MacOsUiAutomation.IsUnchanged(listed, "Cancel", "AXButton", false));
+    True(!Axis.Platform.MacOS.MacOsUiAutomation.IsUnchanged(listed, "", "", true));
+    return Task.CompletedTask;
+}
+
+static Task MacOsCaptureCallbackIsSafe()
+{
+    var (id, result) = Axis.Platform.MacOS.MacOsScreenCapture.Register(10, 10);
+    Axis.Platform.MacOS.MacOsScreenCapture.Complete(id + 1000, 0); // unknown request
+    True(!result.IsCompleted);
+    Axis.Platform.MacOS.MacOsScreenCapture.Complete(id, 0); // the framework reports a failure as a null image
+    Throws<IOException>(() => result.GetAwaiter().GetResult());
+    Axis.Platform.MacOS.MacOsScreenCapture.Complete(id, 0); // a repeated callback must not crash the process
     return Task.CompletedTask;
 }
 
