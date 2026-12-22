@@ -24,7 +24,7 @@ src/
     Contracts/Plugins/       ← Out-of-process plugin manifest and host contracts
   Axis.Platform.Windows/     ← net10.0-windows
   Axis.Platform.Unix/        ← net10.0, POSIX pieces shared by macOS and Linux (IPlatformFileSystem); not a commitment to full Linux support
-  Axis.Platform.MacOS/       ← net10.0 / P/Invoke (planned)
+  Axis.Platform.MacOS/       ← net10.0 / P/Invoke
   Axis.Desktop/              ← Avalonia UI (planned)
   Axis.Cli/                  ← Detects OS at startup and registers the matching Platform adapter
 ```

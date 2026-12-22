@@ -164,7 +164,7 @@ dotnet run --project tests/Axis.Core.Tests
    - `ICredentialStore`（Windows の資格情報マネージャー）は PR #66 で実装済み。`IFocusMonitor` は呼び出し時の前景ウィンドウ情報を返す実装を追加済みだが、オーナーの対話デスクトップでの確認が残っている。残る `IInputController`・`IScreenCapture`・`IUiAutomation` を実装する。
    - `IAutostart` は、トレイアプリと永続的な設定保存先ができるまで保留する。現在の CLI は `AXIS_MODEL_ENDPOINT` と `AXIS_MODEL_NAME` を必要とするが、`run-axis.ps1` が設定するのは起動中のプロセスだけで、Windows のスタートアップから直接起動しても設定を引き継げない。
    - `IFocusMonitor`・`IInputController`・`IScreenCapture`・`IUiAutomation` は画面のない CI では確かめられない。実装したら、オーナーの Windows 環境での確認が必要であることを PR に明記する。
-2. **macOS 用の実装**：`Axis.Platform.MacOS` の雛形、Keychain、前景ウィンドウ取得を追加済み。入力・画面取得・UI 操作のバックエンドを追加。macOS 実機確認が必要。
+2. **macOS 用の実装**：`Axis.Platform.MacOS` に Keychain、前景ウィンドウ取得、入力、画面取得、UI 操作のバックエンドを追加済み。画面取得以外は、macOS の実機のテストウィンドウで基本動作を確認済み。画面取得、複数の画面、他のアプリでの入力の確認は残っている。`IAutostart` は Windows と同じ理由で保留する。
 
 ### 着手前に人への確認が必要なもの
 - **外部 AI への委譲（Issue #3・#69）**：初期設計は承認済み。実装前に Windows 上で Codex CLI が直接起動できるか（WSL が必要か）と AppContainer 内で動作するかを確認する。隔離を確かめられない場合は起動しない。
