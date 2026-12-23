@@ -12,7 +12,7 @@ By submitting a contribution, you confirm that you have the necessary rights to 
 
 ## Pull requests and manual verification
 
-When creating a PR, always update the progress, remaining work, and verification status in [the implementation plan](docs/IMPLEMENTATION_PLAN.md). Update the README, architecture documentation, and other relevant docs when affected. This is mandatory for AI-assisted work as well.
+Update [the implementation plan](docs/IMPLEMENTATION_PLAN.md) when a PR changes progress, completed scope, remaining work, or verification status. Update the README, architecture documentation, and other relevant docs when affected. This is mandatory for AI-assisted work as well.
 
 If a feature requires human testing, ask the maintainer to perform it. Include the environment, steps, expected results, and any outstanding checks in the PR. Mark checks as pending until a person has verified them.
 

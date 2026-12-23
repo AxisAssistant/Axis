@@ -10,7 +10,7 @@
 ## Checklist / チェックリスト
 
 - [ ] `dotnet build Axis.sln` and `dotnet run --project tests/Axis.Core.Tests` pass locally / ローカルでビルドとテストが通る
-- [ ] `docs/IMPLEMENTATION_PLAN.md` and other affected docs reflect current progress and verification, including for AI-assisted PRs / AI が作業した場合も進捗と検証結果を関連文書に反映した
+- [ ] Update `docs/IMPLEMENTATION_PLAN.md` if progress, completed scope, remaining work, or verification status changes, and update other affected docs / 進捗、完了範囲、残作業、検証状況が変わる場合は計画書を更新し、関連文書も必要に応じて更新した
 - [ ] Human testing was requested where needed, with steps and expected results recorded above / 必要な手動確認を依頼し、手順と期待結果を上に記載した
 - [ ] New behavior has tests in `tests/Axis.Core.Tests` / 新しい動作にテストを追加した
 - [ ] Every new action is an `ITool` that goes through `ExecutionGateway` / 新しい操作はすべて `ITool` として `ExecutionGateway` を通る

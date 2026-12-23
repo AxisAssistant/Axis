@@ -181,10 +181,6 @@ Acceptance at each stage must be tied to demonstrated behavior. The spec's roadm
 7. **Plugin/API drift:** service permissions, API quotas and endpoints change. Each integration needs versioning, scoped credentials, structured failures and maintenance; Gmail send is consequential and must honor confirmation policy.
 8. **Persistence and secrets:** searchable memory and logs can expose sensitive context. Credentials must stay outside ordinary memory; encryption, backup, retention and deletion behavior need deliberate design.
 
-### PR documentation process
-
-The PR template and contributing guide require current implementation-plan status and explicit manual verification steps when needed. The Windows-hosted build passed. Local checks passed 158/159, with the brokered MCP executable check timing out.
-
 ## 7. Decisions intentionally left open
 
 Multi-platform architecture (shared `Axis.Core` with per-OS adapters: Windows first, then macOS; full Linux support deferred, with shared POSIX components or limited Linux compatibility allowed when needed), C#/.NET 10, Avalonia for the desktop UI, official SDK MCP stdio for plugin hosting, and provider-independent delegation (Codex CLI first, unlimited budget by default) are decided in `AI_ASSISTANT_SPEC.md` and the approved Issue #34 design. Still open: local model benchmarking and final runtime selection, ambient/remote privacy and authentication policies, external side-effect scopes and confirmation thresholds, and memory encryption/retention policies.
