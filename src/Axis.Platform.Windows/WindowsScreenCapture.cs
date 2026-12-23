@@ -17,6 +17,7 @@ public sealed class WindowsScreenCapture : IScreenCapture
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
+        using var dpi = WindowsDpiScope.Enter();
         // Virtual desktop coordinates include monitors to the left or above the primary display.
         int left = GetSystemMetrics(76), top = GetSystemMetrics(77);
         int width = GetSystemMetrics(78), height = GetSystemMetrics(79);

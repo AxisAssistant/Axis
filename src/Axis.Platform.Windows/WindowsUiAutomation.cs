@@ -1,10 +1,11 @@
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Diagnostics;
 using Axis.Core.Contracts.Platform;
 
 namespace Axis.Platform.Windows;
 
-/// <summary>On-demand Microsoft Active Accessibility snapshot of the foreground window's direct children.</summary>
+/// <summary>On-demand, bounded Microsoft Active Accessibility snapshot of the foreground window.</summary>
 public sealed class WindowsUiAutomation : IUiAutomation
 {
     private readonly object sync = new();
@@ -12,6 +13,10 @@ public sealed class WindowsUiAutomation : IUiAutomation
     private long generation;
     private int activeActions;
     private int activeDiscoveries;
+    private static readonly TimeSpan DiscoveryDeadline = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan DiscoveryWorkBudget = TimeSpan.FromSeconds(2);
+    internal const int MaxDiscoveryNodes = 256;
+    internal const int MaxDiscoveryDepth = 8;
     private sealed record Element(IntPtr Window, uint ProcessId, object Accessible, int ChildId, string Name, string Role);
     public string CapabilityName => "ui_automation";
     public PlatformCapabilityAvailability GetAvailability() => OperatingSystem.IsWindows()
@@ -31,79 +36,119 @@ public sealed class WindowsUiAutomation : IUiAutomation
             snapshot = ++generation;
             activeDiscoveries++;
         }
+        long started = Stopwatch.GetTimestamp();
         var completion = new TaskCompletionSource<IReadOnlyList<UiElementInfo>>(TaskCreationOptions.RunContinuationsAsynchronously);
         var worker = new Thread(() =>
         {
-            try { completion.TrySetResult(Enumerate(snapshot, cancellationToken)); }
+            try { completion.TrySetResult(Enumerate(snapshot, started, cancellationToken)); }
             catch (OperationCanceledException) { completion.TrySetCanceled(cancellationToken); }
             catch (Exception ex) { completion.TrySetException(ex); }
             finally { lock (sync) activeDiscoveries--; }
         }) { IsBackground = true, Name = "Axis MSAA discovery" };
         try { worker.SetApartmentState(ApartmentState.MTA); worker.Start(); }
         catch { lock (sync) activeDiscoveries--; throw; }
-        return completion.Task.WaitAsync(cancellationToken);
+        return completion.Task.WaitAsync(DiscoveryDeadline, cancellationToken);
     }
 
-    private IReadOnlyList<UiElementInfo> Enumerate(long snapshot, CancellationToken cancellationToken)
+    private IReadOnlyList<UiElementInfo> Enumerate(long snapshot, long started, CancellationToken cancellationToken)
     {
+        var result = new List<UiElementInfo>();
         var discovered = new Dictionary<string, Element>();
-        {
-            var result = new List<UiElementInfo>();
-            IntPtr window = GetForegroundWindow();
-            if (window == IntPtr.Zero || GetWindowThreadProcessId(window, out uint pid) == 0)
-                return result;
-            Guid iid = new("618736E0-3C3D-11CF-810C-00AA00389B71");
-            if (AccessibleObjectFromWindow(window, 0xFFFFFFFC, ref iid, out object root) < 0 || root is null)
-                return result;
-
-            int count = Math.Clamp(ReadInt(root, "accChildCount"), 0, 256);
-            if (count == 0) return result;
-            object[] children = new object[count];
-            if (AccessibleChildren(root, 0, count, children, out int obtained) < 0)
-                return result;
-            for (int i = 0; i < Math.Min(obtained, count); i++)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                object? child = children[i];
-                if (child is null) continue;
-                object accessible = child is int ? root : child;
-                int childId = child is int childIndex ? childIndex : 0;
-                try
-                {
-                    string name = ReadString(accessible, "accName", childId);
-                    string role = ReadString(accessible, "accRole", childId);
-                    // MSAA can return the child HWND's window object. Its client object
-                    // exposes the control's actual role and default action.
-                    if (role == "9" && childId == 0 &&
-                        WindowFromAccessibleObject(accessible, out IntPtr childWindow) >= 0 &&
-                        childWindow != IntPtr.Zero && IsChild(window, childWindow))
-                    {
-                        Guid clientId = new("618736E0-3C3D-11CF-810C-00AA00389B71");
-                        if (AccessibleObjectFromWindow(childWindow, 0xFFFFFFFC, ref clientId, out object client) >= 0 && client is not null)
-                        {
-                            accessible = client;
-                            name = ReadString(accessible, "accName", childId);
-                            role = ReadString(accessible, "accRole", childId);
-                        }
-                    }
-                    int state = int.TryParse(ReadString(accessible, "accState", childId), out int s) ? s : 1;
-                    if (name.Length == 0) continue;
-                    string id = Guid.NewGuid().ToString("N");
-                    discovered[id] = new Element(window, pid, accessible, childId, name, role);
-                    result.Add(new UiElementInfo(id, name, DisplayRole(role), (state & 1) == 0));
-                }
-                catch (Exception ex) when (ex is COMException or TargetInvocationException or MissingMethodException) { }
-            }
-            lock (sync)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (generation != snapshot || GetForegroundWindow() != window)
-                    result.Clear();
-                else
-                    foreach (var entry in discovered) elements.Add(entry.Key, entry.Value);
-            }
+        IntPtr window = GetForegroundWindow();
+        if (window == IntPtr.Zero || GetWindowThreadProcessId(window, out uint pid) == 0)
             return result;
+        Guid iid = new("618736E0-3C3D-11CF-810C-00AA00389B71");
+        if (AccessibleObjectFromWindow(window, 0xFFFFFFFC, ref iid, out object root) < 0 || root is null)
+            return result;
+
+        var pending = new Queue<(object Accessible, int Depth)>();
+        var identities = new HashSet<IntPtr>();
+        // Keep RCWs alive until discovery ends so their COM identities cannot be reused.
+        var retained = new List<object>();
+        bool Visit(object accessible, int depth)
+        {
+            IntPtr identity = Marshal.GetIUnknownForObject(accessible);
+            try
+            {
+                if (!identities.Add(identity)) return false;
+                retained.Add(accessible);
+                if (depth < MaxDiscoveryDepth) pending.Enqueue((accessible, depth));
+                return true;
+            }
+            finally { Marshal.Release(identity); }
         }
+
+        Visit(root, 0);
+        int inspected = 0;
+        while (inspected < MaxDiscoveryNodes && Stopwatch.GetElapsedTime(started) < DiscoveryWorkBudget &&
+            pending.TryDequeue(out var current))
+        {
+            CheckDiscoveryDeadline(started, cancellationToken);
+            int count = Math.Max(0, ReadInt(current.Accessible, "accChildCount"));
+            for (int offset = 0; offset < count && inspected < MaxDiscoveryNodes;)
+            {
+                if (Stopwatch.GetElapsedTime(started) >= DiscoveryWorkBudget) break;
+                CheckDiscoveryDeadline(started, cancellationToken);
+                int take = Math.Min(32, Math.Min(count - offset, MaxDiscoveryNodes - inspected));
+                object[] children = new object[take];
+                if (AccessibleChildren(current.Accessible, offset, take, children, out int obtained) < 0 || obtained <= 0)
+                    break;
+                offset += Math.Min(obtained, take);
+                for (int i = 0; i < Math.Min(obtained, take); i++)
+                {
+                    if (Stopwatch.GetElapsedTime(started) >= DiscoveryWorkBudget) break;
+                    CheckDiscoveryDeadline(started, cancellationToken);
+                    inspected++;
+                    object? child = children[i];
+                    if (child is null) continue;
+                    try
+                    {
+                        // Numeric child IDs may be reused. Resolve them to their own
+                        // accessibility object before exposing or traversing them.
+                        if (child is int childId)
+                            child = current.Accessible.GetType().InvokeMember("accChild", BindingFlags.GetProperty,
+                                null, current.Accessible, [childId]);
+                        if (child is null || !Marshal.IsComObject(child)) continue;
+                        object accessible = child;
+                        string role = ReadString(accessible, "accRole", 0);
+                        if (role == "9" && WindowFromAccessibleObject(accessible, out IntPtr childWindow) >= 0 &&
+                            childWindow != IntPtr.Zero && IsChild(window, childWindow))
+                        {
+                            Guid clientId = new("618736E0-3C3D-11CF-810C-00AA00389B71");
+                            if (AccessibleObjectFromWindow(childWindow, 0xFFFFFFFC, ref clientId, out object client) >= 0 && client is not null)
+                                accessible = client;
+                        }
+                        int depth = current.Depth + 1;
+                        if (!Visit(accessible, depth)) continue;
+                        string name = ReadString(accessible, "accName", 0);
+                        role = ReadString(accessible, "accRole", 0);
+                        int state = int.TryParse(ReadString(accessible, "accState", 0), out int s) ? s : 1;
+                        if (name.Length == 0) continue;
+                        string id = Guid.NewGuid().ToString("N");
+                        discovered[id] = new Element(window, pid, accessible, 0, name, role);
+                        result.Add(new UiElementInfo(id, name, DisplayRole(role), (state & 1) == 0));
+                    }
+                    catch (Exception ex) when (ex is COMException or TargetInvocationException or MissingMethodException) { }
+                }
+            }
+        }
+        lock (sync)
+        {
+            CheckDiscoveryDeadline(started, cancellationToken);
+            if (generation != snapshot || GetForegroundWindow() != window)
+                result.Clear();
+            else
+                foreach (var entry in discovered) elements.Add(entry.Key, entry.Value);
+        }
+        GC.KeepAlive(retained);
+        return result;
+    }
+
+    private static void CheckDiscoveryDeadline(long started, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (Stopwatch.GetElapsedTime(started) >= DiscoveryDeadline)
+            throw new TimeoutException("Accessibility discovery exceeded its deadline.");
     }
 
     public Task<bool> InvokeElementAsync(string elementId, CancellationToken cancellationToken)

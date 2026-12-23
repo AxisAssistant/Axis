@@ -2405,6 +2405,12 @@ static Task WindowsInputEncodingChecks()
     Equal(1u, Axis.Platform.Windows.WindowsInputController.ExtendedFlag(0x25));
     Equal(1u, Axis.Platform.Windows.WindowsInputController.ExtendedFlag(0x2E));
     Equal(0u, Axis.Platform.Windows.WindowsInputController.ExtendedFlag(0x41));
+    Equal((ushort)0x09, Axis.Platform.Windows.WindowsInputController.TextControlKey("\t", 0)!.Value.Key);
+    Equal(2, Axis.Platform.Windows.WindowsInputController.TextControlKey("\r\n", 0)!.Value.Length);
+    Equal((ushort)0x0D, Axis.Platform.Windows.WindowsInputController.TextControlKey("\n", 0)!.Value.Key);
+    True(Axis.Platform.Windows.WindowsInputController.TextControlKey("a", 0) is null);
+    Equal(8, Axis.Platform.Windows.WindowsUiAutomation.MaxDiscoveryDepth);
+    Equal(256, Axis.Platform.Windows.WindowsUiAutomation.MaxDiscoveryNodes);
     return Task.CompletedTask;
 }
 

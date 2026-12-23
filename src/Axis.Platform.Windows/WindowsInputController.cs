@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Axis.Core.Contracts.Platform;
 
@@ -27,6 +28,7 @@ public sealed class WindowsInputController : IInputController
     private static Task MovePointer(int x, int y, CancellationToken cancellationToken)
     {
         Check(cancellationToken);
+        using var dpi = WindowsDpiScope.Enter();
         if (!SetCursorPos(x, y)) throw new Win32Exception();
         return Task.CompletedTask;
     }
@@ -36,7 +38,7 @@ public sealed class WindowsInputController : IInputController
         await WithInputGate(() => Click(x, y, button, cancellationToken), cancellationToken).ConfigureAwait(false);
     }
 
-    private static Task Click(int x, int y, MouseButton button, CancellationToken cancellationToken)
+    private static async Task Click(int x, int y, MouseButton button, CancellationToken cancellationToken)
     {
         Check(cancellationToken);
         (uint down, uint up) = button switch
@@ -46,8 +48,8 @@ public sealed class WindowsInputController : IInputController
             MouseButton.Middle => (32u, 64u),
             _ => throw new ArgumentOutOfRangeException(nameof(button))
         };
-        if (ReadHeldModifiers() != KeyModifiers.None)
-            throw new InvalidOperationException("A modifier is already held on the desktop.");
+        await WaitForClearKeysAsync(null, cancellationToken).ConfigureAwait(false);
+        using var dpi = WindowsDpiScope.Enter();
         if (GetSystemMetrics(23) != 0 && button != MouseButton.Middle)
             (down, up) = button == MouseButton.Left ? (8u, 16u) : (2u, 4u);
         int left = GetSystemMetrics(76), top = GetSystemMetrics(77);
@@ -61,7 +63,6 @@ public sealed class WindowsInputController : IInputController
         // position, so a separate cursor move cannot redirect the click.
         SendPair(Mouse(down | 0x0001 | 0x4000 | 0x8000, absoluteX, absoluteY),
             Mouse(up | 0x0001 | 0x4000 | 0x8000, absoluteX, absoluteY));
-        return Task.CompletedTask;
     }
 
     public async Task TypeTextAsync(string text, CancellationToken cancellationToken)
@@ -69,26 +70,26 @@ public sealed class WindowsInputController : IInputController
         await WithInputGate(() => TypeText(text, cancellationToken), cancellationToken).ConfigureAwait(false);
     }
 
-    private static Task TypeText(string text, CancellationToken cancellationToken)
+    private static async Task TypeText(string text, CancellationToken cancellationToken)
     {
         Check(cancellationToken);
         ArgumentNullException.ThrowIfNull(text);
         if (text.Length > 16384) throw new ArgumentOutOfRangeException(nameof(text));
-        if (ReadHeldModifiers() != KeyModifiers.None)
-            throw new InvalidOperationException("A modifier is already held on the desktop.");
+        await WaitForClearKeysAsync(null, cancellationToken).ConfigureAwait(false);
         for (int i = 0; i < text.Length; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (ReadHeldModifiers() != KeyModifiers.None)
+                throw new InvalidOperationException("A modifier was pressed during text entry.");
             char c = text[i];
-            if (c is '\r' or '\n')
+            if (TextControlKey(text, i) is { } control)
             {
-                if (c == '\r' && i + 1 < text.Length && text[i + 1] == '\n') i++;
-                SendPair(Key(0x0D, 0), Key(0x0D, 2));
+                SendPair(Key(control.Key, 0), Key(control.Key, 2));
+                i += control.Length - 1;
                 continue;
             }
             SendPair(Key(0, 4, c), Key(0, 6, c));
         }
-        return Task.CompletedTask;
     }
 
     public async Task PressKeyAsync(string key, KeyModifiers modifiers, CancellationToken cancellationToken)
@@ -109,7 +110,7 @@ public sealed class WindowsInputController : IInputController
         finally { InputGate.Release(); }
     }
 
-    private static Task PressKey(string key, KeyModifiers modifiers, CancellationToken cancellationToken)
+    private static async Task PressKey(string key, KeyModifiers modifiers, CancellationToken cancellationToken)
     {
         Check(cancellationToken);
         ArgumentNullException.ThrowIfNull(key);
@@ -125,18 +126,14 @@ public sealed class WindowsInputController : IInputController
             _ when key.Length is 2 or 3 && (key[0] is 'F' or 'f') && key.Skip(1).All(char.IsAsciiDigit) && int.TryParse(key[1..], out int n) && n is >= 1 and <= 12 => (ushort)(0x6F + n),
             _ => throw new ArgumentException("Unsupported key name.", nameof(key))
         };
-        KeyModifiers alreadyHeld = ReadHeldModifiers();
-        // GetAsyncKeyState can lag queued SendInput events. A down state may
-        // belong to the user or to an earlier queued chord, so never release it.
-        if (alreadyHeld != KeyModifiers.None || IsKeyDown(code))
-            throw new InvalidOperationException("A conflicting key is already held on the desktop.");
+        await WaitForClearKeysAsync(code, cancellationToken).ConfigureAwait(false);
         var events = BuildChordEvents(code, modifiers);
         // SendInput inserts one batch serially without interleaving other input.
         // A partial insertion still needs releases for every unmatched key-down.
         Input[] inputs = events.Select(e => Key(e.Code, ExtendedFlag(e.Code) | (e.Up ? 2u : 0u))).ToArray();
         cancellationToken.ThrowIfCancellationRequested();
         uint sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<Input>());
-        if (sent == inputs.Length) return Task.CompletedTask;
+        if (sent == inputs.Length) return;
         var failure = new Win32Exception(Marshal.GetLastWin32Error(), "Windows did not accept the complete key chord.");
         var held = UnreleasedKeys(events, (int)sent);
         var cleanup = ReleaseModifiers(held, vk => SendOne(Key(vk, ExtendedFlag(vk) | 2)));
@@ -167,6 +164,28 @@ public sealed class WindowsInputController : IInputController
     }
 
     private static bool IsKeyDown(ushort key) => (GetAsyncKeyState(key) & 0x8000) != 0;
+
+    internal static (ushort Key, int Length)? TextControlKey(string text, int index) => text[index] switch
+    {
+        '\t' => (0x09, 1),
+        '\r' when index + 1 < text.Length && text[index + 1] == '\n' => (0x0D, 2),
+        '\r' or '\n' => (0x0D, 1),
+        _ => null
+    };
+
+    private static async Task WaitForClearKeysAsync(ushort? key, CancellationToken token)
+    {
+        // Input state can lag a previous SendInput batch. Never release a key
+        // observed down, and stop waiting if the user continues holding it.
+        long start = Stopwatch.GetTimestamp();
+        while (ReadHeldModifiers() != KeyModifiers.None || (key.HasValue && IsKeyDown(key.Value)))
+        {
+            token.ThrowIfCancellationRequested();
+            if (Stopwatch.GetElapsedTime(start) >= TimeSpan.FromMilliseconds(100))
+                throw new InvalidOperationException("A conflicting key is held on the desktop.");
+            await Task.Delay(10, token).ConfigureAwait(false);
+        }
+    }
 
     private static KeyModifiers ReadHeldModifiers()
     {
