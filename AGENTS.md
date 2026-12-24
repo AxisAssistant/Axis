@@ -37,7 +37,7 @@ src/
     Contracts/Plugins/       ← プラグインのマニフェスト・ホスト契約（権限判定は Axis.Security）
   Axis.Platform.Windows/     ← Windows 用の実装（ファイルシステム（IPlatformFileSystem）、資格情報マネージャー（ICredentialStore）、前景ウィンドウ情報（IFocusMonitor）、プラグインを AppContainer で起動する仲介役）
   Axis.Platform.Unix/        ← macOS と Linux で共通の POSIX 実装（現在はファイルシステム（IPlatformFileSystem）のみ）。限定的な Linux 互換処理を含めても、Linux 全体の対応決定とはしない
-  Axis.Platform.MacOS/       ← macOS 用の実装（未作成）
+  Axis.Platform.MacOS/       ← macOS 用の Keychain、前景ウィンドウ取得、入力、画面取得、UI 操作の実装
   Axis.Desktop/              ← UI（Avalonia、未作成）
   Axis.Cli/                  ← 起動時に OS を判定し、該当する Platform を登録（PlatformRegistration.cs）
 tests/
@@ -164,7 +164,7 @@ dotnet run --project tests/Axis.Core.Tests
    - `ICredentialStore`（Windows の資格情報マネージャー）は PR #66 で実装済み。`IFocusMonitor` は呼び出し時の前景ウィンドウ情報を返す実装を追加済みだが、オーナーの対話デスクトップでの確認が残っている。残る `IInputController`・`IScreenCapture`・`IUiAutomation` を実装する。
    - `IAutostart` は、トレイアプリと永続的な設定保存先ができるまで保留する。現在の CLI は `AXIS_MODEL_ENDPOINT` と `AXIS_MODEL_NAME` を必要とするが、`run-axis.ps1` が設定するのは起動中のプロセスだけで、Windows のスタートアップから直接起動しても設定を引き継げない。
    - `IFocusMonitor`・`IInputController`・`IScreenCapture`・`IUiAutomation` は画面のない CI では確かめられない。実装したら、オーナーの Windows 環境での確認が必要であることを PR に明記する。
-2. **macOS 用の実装**：Windows 用が揃ってから `Axis.Platform.MacOS` を作る。
+2. **macOS 用の実装**：`Axis.Platform.MacOS` に Keychain、前景ウィンドウ取得、入力、画面取得、UI 操作のバックエンドを追加済み。画面取得以外は、macOS の実機のテストウィンドウで基本動作を確認済み。画面取得、複数の画面、他のアプリでの入力の確認は残っている。`IAutostart` は Windows と同じ理由で保留する。
 
 ### 着手前に人への確認が必要なもの
 - **外部 AI への委譲（Issue #3・#69）**：初期設計は承認済み。実装前に Windows 上で Codex CLI が直接起動できるか（WSL が必要か）と AppContainer 内で動作するかを確認する。隔離を確かめられない場合は起動しない。
