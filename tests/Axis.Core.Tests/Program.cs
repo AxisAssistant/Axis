@@ -139,6 +139,10 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Windows credential store validates inputs and honors cancellation", WindowsCredentialStoreValidatesInputsAndCancellation),
     ("Windows credential store reports malformed stored UTF-16 as invalid data", WindowsCredentialStoreRejectsMalformedUtf16),
     ("Windows focus monitor reads a bounded foreground snapshot on demand", WindowsFocusMonitorReadsForegroundSnapshot),
+    ("Windows desktop backends validate and honor cancellation", WindowsDesktopBackendsValidate),
+    ("Windows input coordinates and extended keys are encoded consistently", WindowsInputEncodingChecks),
+    ("Windows modifier cleanup attempts every release after failures", WindowsModifierCleanupChecks),
+    ("Windows chords form one balanced batch and recover partial insertion", WindowsChordBatchChecks),
 #endif
     ("plugin registry persists manifests and explicit resource grants", PluginRegistryPersistsEntries),
     ("execution gateway validates full JSON Schema arguments", GatewayValidatesFullJsonSchema),
@@ -2614,6 +2618,85 @@ static Task WindowsCredentialStoreRejectsMalformedUtf16()
     return Task.CompletedTask;
 }
 
+static Task WindowsInputEncodingChecks()
+{
+    Equal(17, Axis.Platform.Windows.WindowsInputController.NormalizeCoordinate(-1920, -1920, 1920));
+    Equal(65518, Axis.Platform.Windows.WindowsInputController.NormalizeCoordinate(-1, -1920, 1920));
+    Equal(32785, Axis.Platform.Windows.WindowsInputController.NormalizeCoordinate(960, 0, 1920));
+    Equal(1u, Axis.Platform.Windows.WindowsInputController.ExtendedFlag(0x25));
+    Equal(1u, Axis.Platform.Windows.WindowsInputController.ExtendedFlag(0x2E));
+    Equal(0u, Axis.Platform.Windows.WindowsInputController.ExtendedFlag(0x41));
+    Equal((ushort)0x09, Axis.Platform.Windows.WindowsInputController.TextControlKey("\t", 0)!.Value.Key);
+    Equal(2, Axis.Platform.Windows.WindowsInputController.TextControlKey("\r\n", 0)!.Value.Length);
+    Equal((ushort)0x0D, Axis.Platform.Windows.WindowsInputController.TextControlKey("\n", 0)!.Value.Key);
+    True(Axis.Platform.Windows.WindowsInputController.TextControlKey("a", 0) is null);
+    Equal(8, Axis.Platform.Windows.WindowsUiAutomation.MaxDiscoveryDepth);
+    Equal(256, Axis.Platform.Windows.WindowsUiAutomation.MaxDiscoveryNodes);
+    return Task.CompletedTask;
+}
+
+static Task WindowsChordBatchChecks()
+{
+    var events = Axis.Platform.Windows.WindowsInputController.BuildChordEvents(0x41, KeyModifiers.Control | KeyModifiers.Shift);
+    True(events.SequenceEqual(new (ushort, bool)[] { (0x11, false), (0x10, false), (0x41, false),
+        (0x41, true), (0x10, true), (0x11, true) }));
+    True(Axis.Platform.Windows.WindowsInputController.UnreleasedKeys(events, 0).Count == 0);
+    True(Axis.Platform.Windows.WindowsInputController.UnreleasedKeys(events, 3).SequenceEqual(new ushort[] { 0x11, 0x10, 0x41 }));
+    True(Axis.Platform.Windows.WindowsInputController.UnreleasedKeys(events, 5).SequenceEqual(new ushort[] { 0x11 }));
+    True(Axis.Platform.Windows.WindowsInputController.UnreleasedKeys(events, 6).Count == 0);
+    var plain = Axis.Platform.Windows.WindowsInputController.BuildChordEvents(0x41, KeyModifiers.None);
+    True(plain.SequenceEqual(new (ushort, bool)[] { (0x41, false), (0x41, true) }));
+    Equal("Button", Axis.Platform.Windows.WindowsUiAutomation.DisplayRole("43"));
+    Equal("CheckBox", Axis.Platform.Windows.WindowsUiAutomation.DisplayRole("44"));
+    Equal("MSAA:999", Axis.Platform.Windows.WindowsUiAutomation.DisplayRole("999"));
+    True(Axis.Platform.Windows.WindowsUiAutomation.CanInvokeChild(0));
+    True(!Axis.Platform.Windows.WindowsUiAutomation.CanInvokeChild(1));
+    return Task.CompletedTask;
+}
+
+static Task WindowsModifierCleanupChecks()
+{
+    var attempted = new List<ushort>();
+    var errors = Axis.Platform.Windows.WindowsInputController.ReleaseModifiers([0x11, 0x10, 0x12], key =>
+    {
+        attempted.Add(key);
+        if (key == 0x10) throw new InvalidOperationException("release failed");
+    });
+    True(attempted.SequenceEqual(new ushort[] { 0x12, 0x10, 0x11 }));
+    Equal(1, errors.Count);
+    return Task.CompletedTask;
+}
+
+static async Task WindowsDesktopBackendsValidate()
+{
+    var platform = new Axis.Platform.Windows.WindowsPlatformAdapter();
+    True(platform.Input.GetAvailability().IsAvailable);
+    True(platform.ScreenCapture.GetAvailability().IsAvailable);
+    True(platform.UiAutomation.GetAvailability().IsAvailable);
+    using var canceled = new CancellationTokenSource();
+    canceled.Cancel();
+    Throws<TaskCanceledException>(() => platform.Input.MovePointerAsync(0, 0, canceled.Token).GetAwaiter().GetResult());
+    Throws<TaskCanceledException>(() => platform.Input.ClickAsync(0, 0, MouseButton.Left, canceled.Token).GetAwaiter().GetResult());
+    Throws<TaskCanceledException>(() => platform.Input.TypeTextAsync("test", canceled.Token).GetAwaiter().GetResult());
+    Throws<TaskCanceledException>(() => platform.Input.PressKeyAsync("Enter", KeyModifiers.None, canceled.Token).GetAwaiter().GetResult());
+    Throws<OperationCanceledException>(() => platform.ScreenCapture.CaptureScreenAsync(null, canceled.Token));
+    Throws<OperationCanceledException>(() => platform.UiAutomation.GetFocusedWindowElementsAsync(canceled.Token));
+    Throws<OperationCanceledException>(() => platform.UiAutomation.InvokeElementAsync("unknown", canceled.Token));
+    Throws<ArgumentOutOfRangeException>(() => platform.ScreenCapture.CaptureScreenAsync(new ScreenRegion(0, 0, 0, 1), CancellationToken.None));
+    Throws<ArgumentOutOfRangeException>(() => platform.Input.ClickAsync(0, 0, (MouseButton)99, CancellationToken.None).GetAwaiter().GetResult());
+    Throws<ArgumentException>(() => platform.Input.PressKeyAsync("unsupported", KeyModifiers.None, CancellationToken.None).GetAwaiter().GetResult());
+    True(!await platform.UiAutomation.InvokeElementAsync("unknown", CancellationToken.None));
+    if (Environment.GetEnvironmentVariable("AXIS_TEST_INTERACTIVE_DESKTOP") == "1")
+    {
+        var capture = await platform.ScreenCapture.CaptureScreenAsync(new ScreenRegion(0, 0, 1, 1), CancellationToken.None);
+        Equal("image/png", capture.MediaType);
+        Equal(1, capture.Width);
+        Equal(1, capture.Height);
+        True(capture.ImageBytes.Take(8).SequenceEqual(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }));
+        var elements = await platform.UiAutomation.GetFocusedWindowElementsAsync(CancellationToken.None);
+        True(elements.Count <= 256);
+    }
+}
 static async Task WindowsFocusMonitorReadsForegroundSnapshot()
 {
     var monitor = new Axis.Platform.Windows.WindowsFocusMonitor();

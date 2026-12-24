@@ -161,7 +161,7 @@ dotnet run --project tests/Axis.Core.Tests
 
 ### 次の段階
 1. **Windows 用の実装の中身**：`Axis.Platform.Windows` の各機能を実装する。
-   - `ICredentialStore`（Windows の資格情報マネージャー）は PR #66 で実装済み。`IFocusMonitor` は呼び出し時の前景ウィンドウ情報を返す実装を追加済みだが、オーナーの対話デスクトップでの確認が残っている。残る `IInputController`・`IScreenCapture`・`IUiAutomation` を実装する。
+   - `ICredentialStore`（Windows の資格情報マネージャー）は PR #66 で実装済み。`IFocusMonitor` は呼び出し時の前景ウィンドウ情報を返す実装を追加済みで、オーナーの対話デスクトップのテストウィンドウで基本動作を確認済み。他のアプリでの確認は残っている。`IInputController`・`IScreenCapture`・`IUiAutomation` の Windows バックエンドを追加済み。対話デスクトップのテストウィンドウで基本動作を確認済み。他のアプリでの確認は残っている。
    - `IAutostart` は、トレイアプリと永続的な設定保存先ができるまで保留する。現在の CLI は `AXIS_MODEL_ENDPOINT` と `AXIS_MODEL_NAME` を必要とするが、`run-axis.ps1` が設定するのは起動中のプロセスだけで、Windows のスタートアップから直接起動しても設定を引き継げない。
    - `IFocusMonitor`・`IInputController`・`IScreenCapture`・`IUiAutomation` は画面のない CI では確かめられない。実装したら、オーナーの Windows 環境での確認が必要であることを PR に明記する。
 2. **macOS 用の実装**：`Axis.Platform.MacOS` に Keychain、前景ウィンドウ取得、入力、画面取得、UI 操作のバックエンドを追加済み。画面取得以外は、macOS の実機のテストウィンドウで基本動作を確認済み。画面取得、複数の画面、他のアプリでの入力の確認は残っている。`IAutostart` は Windows と同じ理由で保留する。
